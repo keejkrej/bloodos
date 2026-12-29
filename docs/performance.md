@@ -23,7 +23,7 @@ Timing starts immediately before launching `scripts/run`. The first timestamp re
 
 ## Typing and idle cost
 
-[Stress](../tests/stress.py) opens one set of three tabs and then adds 20 background sets. Each set has a 100 KiB text buffer, a live shell that printed 1,000 lines and a chat with an unsent draft. An independent read-only connection [checks every conversation](../tests/stress_history.py) for one distinct prompt and 99 ordered offline replies. No inference or WebView runs. Keep earlier draft-only measurements separate.
+[Stress](../tests/stress.py) opens one set of three tabs and then adds 20 background sets. Each set has a 100 KiB text buffer, a live shell that printed 1,000 lines and a chat with an unsent draft. Before timing and again after the idle sample, an independent read-only connection [checks every conversation](../tests/stress_history.py) for one distinct prompt and 99 ordered offline replies. No inference or WebView runs. Keep earlier draft-only measurements separate.
 
 | Output | How to interpret it |
 | --- | --- |
@@ -32,7 +32,11 @@ Timing starts immediately before launching `scripts/run`. The first timestamp re
 | Desktop growth | Compare the desktop's proportional set size (PSS) from `/proc/PID/smaps_rollup` after 60 s idle in each workload. The target is **at most 128 MiB** of additional PSS. |
 | Idle CPU | Over the next 60 s, divide the change in user and system ticks from `/proc/PID/stat` by ticks per second and wall time. The desktop target is **under 1% of one core** in each workload. The second PSS reading is at the end of this interval. |
 
-[Process accounting](../tests/desktop.py) separates the desktop from its local relay and host tree, including shells and provider fixtures. Check for excluded PIDs. CPU deltas only cover processes present at both endpoints. Xvfb and test-driver costs are separate. To isolate scene work during development, use the following command. This test uses a fake shell and outline text, so its microseconds and allocation counts describe routing and drawing before presentation.
+[Process accounting](../tests/desktop.py) reports the desktop separately. Host totals include the Node relay, native BloodCode server, PTY shells and any live provider processes, wrappers and log copies. Xvfb and the test driver are outside both groups. The stress run requires the original server and the same process IDs, start times and groups at both ends of each CPU interval. If the process tree changes or a reading is unavailable, check access to `/proc` and rerun on an idle host. A process that starts and exits entirely between the samples can escape detection.
+
+The host can release an idle Codex process 20 seconds after the last activity for a clean, text-only BloodOS device turn with a resumable provider thread. Tools, approvals, failures, child agents, pending work or uncertain state keep the normal 30-minute idle policy. The provider count can drop during settling while all chats and PTYs stay open. Report the measured process count with host PSS and CPU. A live provider may use different resources from the offline fixture.
+
+To isolate scene work during development, use the following command. This test uses a fake shell and outline text, so its microseconds and allocation counts describe routing and drawing before presentation.
 
 ```sh
 BLOODOS_SCENE_PROFILE=1 BLOOD_NO_VERDICT_CACHE=1 \

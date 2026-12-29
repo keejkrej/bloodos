@@ -33,6 +33,7 @@ if [ -x "$dest/bloodcode" ] && [ -f "$dest/host/revision" ] &&
    [ -f "$dest/host/profile" ] && [ "$(cat "$dest/host/profile")" = "$profile" ] &&
    [ "$(cat "$dest/host/revision")" = "$pin" ] && [ "$dest/bloodcode" -nt "$0" ] &&
    [ "$dest/bloodcode" -nt "$here/server.lock" ] && [ "$dest/bloodcode" -nt "$here/codex.patch" ] &&
+   [ -f "$here/adapter/idle.blood" ] && [ "$dest/bloodcode" -nt "$here/adapter/idle.blood" ] &&
    [ -f "$fixture" ] && [ ! -L "$fixture" ] && [ "$(sha256sum <"$fixture")" = "$fixture_sha  -" ]; then
     exit 0
 fi
@@ -55,6 +56,7 @@ fi
 cd "$stage"
 echo "$fixture_sha  tools/platforms/stand-in.mjs" | sha256sum --check --quiet
 git apply --no-index "$here/codex.patch"
+cp "$here/adapter/idle.blood" server/src/provider/device_idle.blood
 grep -q BLOODOS_DEVICE_KEY server/src/provider/session.blood
 cat >workspace.blood <<'WORKSPACE'
 Workspace {

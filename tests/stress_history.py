@@ -18,6 +18,10 @@ def install():
     # distinct provider thread, turn and item IDs for the concurrent run.
     prefix = prefix.replace('"stand-in-thread"', '"stand-in-thread-" + process.pid')
     prefix = prefix.replace("stand-in-turn-", "stand-in-turn-${process.pid}-")
+    # Model a successful, persistent text-only conversation. The default
+    # provider otherwise rejects thread/name/set as an unsupported method.
+    prefix = prefix.replace('historyMode: "paginated"', 'ephemeral: false, historyMode: "paginated"')
+    prefix = prefix.replace('  "thread/start":', '  "thread/name/set": () => ({}),\n  "thread/start":')
     turn = Path(__file__).with_name("stress_turn.mjs").read_text()
     fixture.write_text(prefix + turn + "\n" + tail[tail.index("readline.createInterface"):])
 

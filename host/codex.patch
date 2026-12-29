@@ -1,9 +1,17 @@
 --- a/server/src/provider/session.blood
 +++ b/server/src/provider/session.blood
-@@ -166,5 +166,19 @@
-         for a in i.launch_args { args.push(a.clone()) }
+@@ -8,5 +8,5 @@
+ /// What a process was started with. A turn that needs something else needs another process.
+ @derive(Eq, Show)
+-struct Launch { program: str, args: Vec<str>, env: Vec<str>, cwd: str }
++struct Launch { program: str, args: Vec<str>, env: Vec<str>, cwd: str, device: bool = false }
+
+ /// Handles shared by everything that runs provider processes.
+@@ -167,5 +167,23 @@
      }
      let env = instance_env(i, host.around, host.home)
+-    .Ok((i.driver, Launch { program, args, env, cwd: t.cwd.clone() }))
++    let device = false
 +    // Only the initiating device can offer a capability for this conversation.
 +    // Keep its single-use secret off the command line and out of the PTY.
 +    if i.driver == "codex" {
@@ -11,12 +19,92 @@
 +        let path = std.path.join(host.home, "userdata/secrets/device-$key.json")
 +        if (try std.sys.Fs.read_text(path)).ok() is .Some(data) {
 +            if t3.provider.js.parse(data) is .Some(v) {
++                let config = t3.provider.js.text(v, "config")
++                let secret = t3.provider.js.text(v, "secret")
++                device = config.starts_with("mcp_servers.bloodos=") && secret.len() == 64 && !t.run_id.is_empty()
 +                args.push("-c")
-+                args.push(t3.provider.js.text(v, "config"))
-+                env.push("BLOODOS_DEVICE_KEY=${t3.provider.js.text(v, "secret")}")
++                args.push(config)
++                env.push("BLOODOS_DEVICE_KEY=$secret")
 +                env.push("BLOODOS_DEVICE_RUN=${t.run_id}")
 +            }
 +        }
 +    }
-     .Ok((i.driver, Launch { program, args, env, cwd: t.cwd.clone() }))
++    .Ok((i.driver, Launch { program, args, env, cwd: t.cwd.clone(), device }))
  }
+
+@@ -301,4 +319,6 @@
+     stamp(mut out)
+     let run = first.run_id.clone()
++    m.codex.device_idle = DeviceIdle { eligible: launch.device && first.images.is_empty() }
++    let last_io = out.ms
+     m_start(mut m, first, mut out)
+     let inbox = std.bytes.Bytes.new()
+@@ -314,4 +334,5 @@
+         // 1. What T3 Code wants.
+         let (commands, closing) = take(host, thread)
++        if !commands.is_empty() { m.codex.device_idle.eligible = false }
+         for c in commands {
+             match c {
+@@ -353,4 +374,5 @@
+         }
+         out.send.clear()
++        let traffic = outbox.len() > 0
+         if outbox.len() > 0 {
+             if (try child.write_some(outbox.view_of())).ok() is .Some(n) { drop_front(mut outbox, n) }
+@@ -362,9 +384,10 @@
+         let open = true
+         match (try child.read_stdout_within(mut inbox, wait)) {
+-            .Ok(n) => open = n > 0
++            .Ok(n) => { open = n > 0; traffic = true }
+             .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock { open = false }
+         }
+         if (try child.read_stderr_within(mut errors, 0)).ok() is .Some(n) {
+             if n > 0 {
++                traffic = true
+                 said = last_bytes("$said${std.text.from_utf8_lossy(errors.view_of())}", 4096)
+                 errors.clear()
+@@ -372,4 +395,5 @@
+         }
+         stamp(mut out)
++        if traffic { last_io = out.ms }
+         let at: u64 = 0
+         loop {
+@@ -379,5 +403,5 @@
+                 if m.claude.tails.len() > 0 && ends_command(line) { read_tails(mut m.claude.tails, root, true, mut out) }
+                 m_line(mut m, line, mut out)
+-            }
++            } else { m.codex.device_idle.eligible = false }
+             at = end + 1
+         }
+@@ -406,4 +430,8 @@
+             return run
+         }
++        // Return through run_process so it closes stdin and joins the child.
++        // work() checks for commands again before retiring this thread.
++        if m.codex.device_idle.eligible && out.ms >= last_io + DEVICE_QUIET_MS && m.codex.can_retire()
++            && inbox.len() == 0 && outbox.len() == 0 && out.send.is_empty() && queue.is_empty() { return run }
+         if out.ms > idle_since + IDLE_LIMIT_MS { return run }
+     }
+--- a/server/src/provider/codex.blood
++++ b/server/src/provider/codex.blood
+@@ -9,4 +9,5 @@
+
+ pub struct Codex {
++    priv device_idle: DeviceIdle = DeviceIdle {}
+     /// The thread's title, and the one Codex was last given.
+     priv title: str = ""
+@@ -318,6 +319,7 @@
+ /// Feeds one line of the app-server's output.
+ pub fn Codex.line(mut c: Codex, line: str, mut out: Out) {
+-    let .Some(v) = t3.provider.js.parse(line) else { return }
++    let .Some(v) = t3.provider.js.parse(line) else { c.device_idle.eligible = false; return }
+     let method = t3.provider.js.text(v, "method")
++    if c.device_idle.eligible && !c.device_frame(v, method) { c.device_idle.eligible = false }
+     if !method.is_empty() {
+         let params = t3.provider.js.sub(v, "params")
+@@ -720,4 +722,5 @@
+             let asked = codex_async_questions(item)
+             if !asked.is_empty() {
++                c.device_idle.eligible = false
+                 out.emit(.Request { request_id: "async:$id", kind: "user_input_request", data: asked })
+                 return

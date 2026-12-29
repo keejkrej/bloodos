@@ -11,6 +11,7 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
+from typing import NamedTuple
 
 from PIL import Image, ImageGrab
 
@@ -120,12 +121,20 @@ def family(pid):
         yield from family(child)
 
 
-def usage(pid):
+class ProcessUsage(NamedTuple):
+    ticks: int
+    pss_kib: int
+    start_ticks: int
+
+
+def usage(pid, *, stable_host=None):
     groups = {"desktop": [pid], "host": [], "web": []}
     for child in children(pid):
         try:
             cmd = Path(f"/proc/{child}/cmdline").read_bytes()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            if stable_host is not None:
+                raise AssertionError("Desktop child exited during sampling. Rerun --stress on an idle host.")
             continue
         name = "host" if b"host/client.mjs" in cmd else "web"
         groups[name].extend(family(child))
@@ -135,27 +144,43 @@ def usage(pid):
         for p in pids:
             try:
                 f = Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[1].split()
-                kb = int(re.search(r"^Pss:\s+(\d+)", Path(f"/proc/{p}/smaps_rollup").read_text(), re.M)[1])
-                stats[p] = (int(f[11]) + int(f[12]), kb)
+                pss = re.search(r"^Pss:\s+(\d+)", Path(f"/proc/{p}/smaps_rollup").read_text(), re.M)
+                if not pss:
+                    raise ProcessLookupError("No PSS reading")
+                # After the comm field, stat starts at field 3. Field 22
+                # identifies the process even if Linux reuses its PID.
+                stats[p] = ProcessUsage(int(f[11]) + int(f[12]), int(pss[1]), int(f[19]))
             except (FileNotFoundError, ProcessLookupError, PermissionError):
+                if stable_host is not None:
+                    raise AssertionError("Incomplete process sample. Check /proc access and rerun --stress.")
                 print("Excluded unavailable PID", p)
         if stats:
             table[group] = stats
+    if stable_host is not None:
+        assert stable_host in table.get("host", {}), "Measurement excludes the original local service"
+        assert "web" not in table, "Unexpected child outside the local host"
     return table
 
 
-def sample(pid, label, seconds=2):
-    baseline, start = usage(pid), time.monotonic()
+def sample(pid, label, seconds=2, *, stable_host=None):
+    baseline, start = usage(pid, stable_host=stable_host), time.monotonic()
     time.sleep(seconds)
-    data = usage(pid)
+    data = usage(pid, stable_host=stable_host)
     elapsed = time.monotonic() - start
+    if stable_host is not None:
+        def members(groups):
+            return {(group, p, row.start_ticks) for group, rows in groups.items() for p, row in rows.items()}
+        if members(data) != members(baseline):
+            raise AssertionError("Processes changed during idle CPU sampling. Let the host settle and rerun --stress.")
     print(f"{label} after {elapsed:.1f} s")
     for group, rows in data.items():
         original = baseline.get(group, {})
-        ticks = sum(t - original[p][0] for p, (t, _) in rows.items() if p in original)
+        ticks = sum(row.ticks - original[p].ticks for p, row in rows.items()
+                    if p in original and original[p].start_ticks == row.start_ticks)
         cpu = ticks * 100 / os.sysconf('SC_CLK_TCK') / elapsed
-        memory = sum(size for _, size in rows.values()) / 1024
+        memory = sum(row.pss_kib for row in rows.values()) / 1024
         print(f"  {group} ({len(rows)} PIDs): {memory:.1f} MiB PSS, {cpu:.2f}% of one core")
+    return baseline
 
 
 class Preview(BaseHTTPRequestHandler):

@@ -12,9 +12,9 @@ BLOOD_BIN="$PWD/scripts/blood" host/build
 node host/test/run.mjs
 ```
 
-[The host build](build) reads the pinned commit from a matching local checkout or downloads its verified archive. Set `BLOODCODE_SRC` to require a specific Git checkout. The build applies [the Codex patch](codex.patch) in a temporary directory, verifies [the server lock](server.lock) and stages the offline provider in `out/test-only/`. The [private bundle](../docs/toolchain-packaging.md) excludes this fixture.
+[The host build](build) reads the pinned commit from a matching local checkout or downloads its verified archive. Set `BLOODCODE_SRC` to require a specific Git checkout. The build applies [the Codex patch](codex.patch) and adds the [idle process checks](adapter/idle.blood) in a temporary directory, verifies [the server lock](server.lock) and stages the offline provider in `out/test-only/`. The [private bundle](../docs/toolchain-packaging.md) excludes this fixture.
 
-The check launches the real service with a disposable user directory and Git checkout. It exercises an offline turn, approval and MCP call with no provider credentials. It checks read-only scopes against the authenticated server and uses a local SSH stand-in to test remote handshake failures. It stops only the fixture service.
+The check launches the real service with a disposable user directory and Git checkout. It exercises an offline turn, approval and MCP call with no provider credentials. It checks read-only scopes against the authenticated server and uses a local SSH stand-in to test remote handshake failures. It waits through a 20-second idle period to verify provider shutdown, exclusions and a follow-up queued during shutdown. It stops only the fixture service.
 
 For an optional check with the real Codex CLI, run `scripts/test-codex-local` after building the host. It requires a standalone Linux `codex` binary on `PATH` (tested with 0.180.0), Bubblewrap (`bwrap`) and permission to create private user, PID and network namespaces. The script prints `SKIP` when these prerequisites are unavailable. It runs in a temporary home and checkout with only loopback networking. A local HTTP server streams two scripted Responses API replies to verify the CLI handshake, device tool discovery, model label and conversation continuity. This check uses no account, saved configuration or external model and does not verify a live provider login.
 
@@ -44,6 +44,10 @@ Open the workspace menu to check the error, resolved checkout and access level. 
 The desktop refreshes the session list and each attached resource before allowing changes. A missing shell stays stopped. Verify the last command, prompt or approval with the host before retrying. A lost reply can mean the host already acted. If a save was interrupted, the editor compares your draft with the reloaded file. See [conflicts and recovery](../README.md#troubleshooting).
 
 ## State and trust
+
+Each BloodOS Codex turn uses a fresh device grant. The next turn already needs a new provider process. After a successful text-only turn with a persistent native thread ID and 20 seconds of quiet, the host closes the old provider's input and waits for it to exit. You can leave the chat open or reconnect. The history, drafts and separate terminal sessions stay available. The next prompt resumes the native conversation.
+
+The host retains the usual BloodCode lifetime for other providers and for sessions with any tool activity, child agents, questions, approvals, failures, interruptions, pending work or unrecognized protocol events. Run `scripts/test-codex-local --retire` with the prerequisites above to verify that both the Codex process and its MCP helper exit before the second local reply. The ordinary `scripts/test-codex-local` checks an immediate follow-up.
 
 The default host state directory is `~/.local/state/bloodos/workspaces/<sha256-of-realpath>`. Set `BLOODOS_HOME` on the workspace machine to replace the prefix above `workspaces`. Each checkout has a separate service bound to a dynamic loopback port. Its owner-only directory contains `userdata/server-runtime.json` with its PID and origin, and `userdata/secrets/` with scoped credentials. Keep this directory private. The desktop's [device checkpoints](../README.md#recovery-and-privacy) use a separate path. The `--fresh` launch flag leaves host data untouched.
 

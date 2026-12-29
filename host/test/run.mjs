@@ -13,6 +13,7 @@ import { connect, serviceHome } from "../service.mjs"
 import { checkBridge, checkInterruptedHandshake, checkRemote } from "./connection.mjs"
 import { checkSearch, checkConcurrentSearch, installSearchGate } from "./search.mjs"
 import { applyChatFrame, checkChatStream, measureChatStream } from "./chat.mjs"
+import { checkIdle } from "./idle.mjs"
 
 const project = fileURLToPath(new URL("../../", import.meta.url))
 const out = resolve(process.env.BLOODOS_OUT || join(project, "out"))
@@ -260,6 +261,7 @@ exec node "$(dirname "$0")/fixture.mjs" ${name} "$@"
             requestId: approval.requestId, decision: "accept" }],
     ]) await assert.rejects(rpc.call(tag, args), { publicCode: "EnvironmentAuthorizationError" })
     console.log("ok   server scopes independently deny save, terminal write and approval")
+    await checkIdle(client, bin, user, fixture)
 }
 
 try { await run() }

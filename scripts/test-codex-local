@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Optional real Codex smoke. Only an isolated CLI binary sees the fake provider.
 set -euo pipefail
+if (( $# > 1 )) || [[ -n ${1:-} && $1 != --retire ]]; then
+    echo "Usage: scripts/test-codex-local [--retire]" >&2
+    exit 2
+fi
 skip() { printf 'SKIP  %s\n' "$*"; exit 0; }
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 out=${BLOODOS_OUT:-"$root/out"}
@@ -24,4 +28,4 @@ isolate=(env -i "$(command -v bwrap)" --unshare-all --die-with-parent --new-sess
 exec timeout 90 "${isolate[@]}" --ro-bind "$codex" /fixture/bin/codex --ro-bind "$node" /fixture/bin/node \
     --ro-bind "$out/bloodcode" /fixture/bloodcode --ro-bind "$out/host" /fixture/host \
     --ro-bind "$root/host/test/codex-local.mjs" /fixture/smoke.mjs \
-    -- /fixture/bin/node /fixture/smoke.mjs "$outer" </dev/null
+    -- /fixture/bin/node /fixture/smoke.mjs "$outer" "$@" </dev/null

@@ -1,0 +1,141 @@
+/// Included only in the pinned BloodCode server by host/build. Each BloodOS
+/// device turn gets new arguments and environment, so fits() cannot reuse its
+/// Codex process. Let a known text-only turn release it after a quiet period.
+namespace t3.provider
+
+const DEVICE_QUIET_MS: u64 = 20_000
+
+/// One launch, one turn. Once disabled, stay disabled until a new launch.
+/// Inspect the protocol before codex_finish clears tools, asks and processes.
+struct DeviceIdle {
+    eligible: bool = false
+    thread: str = ""
+    turn: str = ""
+    started: bool = false
+    answered: bool = false
+    completed: bool = false
+    active: bool = false
+    starting_mcp: bool = false
+    item: str = ""
+    kind: str = ""
+}
+
+fn Codex.can_retire(c: Codex) -> bool {
+    let d = c.device_idle
+    d.eligible && d.completed && !d.active && !d.starting_mcp && d.item.is_empty()
+        && c.phase is .Ready && c.thread == d.thread && c.resume == .Some(d.thread.clone())
+        && c.run.is_none() && !c.stopping && c.early.is_empty() && c.failure.is_none()
+        && c.calls.len() == 0 && c.asks.len() == 0 && c.allowed.len() == 0 && c.dirty.len() == 0
+        && c.open.len() == 0 && c.strays.len() == 0 && c.processes.len() == 0
+}
+
+fn Codex.device_frame(mut c: Codex, frame: std.json.Value, method: str) -> bool {
+    if t3.provider.js.has(frame, "error") { return false }
+    if method.is_empty() {
+        let id = t3.provider.js.int(frame, "id") ?? return false
+        let called = c.calls.lookup(id) ?? return false
+        let result = frame.get_view("result") ?? return false
+        if !result.is_object() || t3.provider.js.has(result, "error") { return false }
+        if called is "thread/start" | "thread/resume" {
+            let thread = result.get_view("thread") ?? return false
+            return t3.provider.js.opt_flag(thread, "ephemeral") == .Some(false)
+                && !t3.provider.js.has(thread, "parentThreadId") && !t3.provider.js.has(thread, "attachedToThreadId")
+                && c.device_idle.same_thread(t3.provider.js.text(thread, "id"))
+        }
+        if called == "turn/start" {
+            let turn = result.get_view("turn") ?? return false
+            let items = turn.get_view("items") ?? return false
+            if !items.is_array() || items.len() != 0 { return false }
+            c.device_idle.turn = t3.provider.js.word(turn, "id") ?? return false
+            return t3.provider.js.text(turn, "status") == "inProgress" && !t3.provider.js.has(turn, "error")
+        }
+        return called is "initialize" | "config/read" | "thread/name/set"
+    }
+    // Every server request (including an approval) rules out early release.
+    if t3.provider.js.has(frame, "id") { return false }
+    let params = frame.get_view("params") ?? return false
+    params.is_object() && c.device_idle.notice(method, params)
+}
+
+priv fn DeviceIdle.same_thread(mut d: DeviceIdle, id: str) -> bool {
+    if id.trim().is_empty() { return false }
+    if d.thread.is_empty() { d.thread = id.clone() }
+    d.thread == id
+}
+
+priv fn text_item(item: std.json.Value, done: bool) -> bool {
+    if t3.provider.js.has(item, "error") { return false }
+    if t3.provider.js.has(item, "status") {
+        let expected = if done { "completed" } else { "inProgress" }
+        if t3.provider.js.text(item, "status") != expected { return false }
+    }
+    t3.provider.js.text(item, "type") is "userMessage" | "agentMessage" | "reasoning"
+}
+
+priv fn DeviceIdle.notice(mut d: DeviceIdle, method: str, p: std.json.Value) -> bool {
+    if t3.provider.js.has(p, "error") { return false }
+    if t3.provider.js.has(p, "threadId") && !d.same_thread(t3.provider.js.text(p, "threadId")) { return false }
+    match method {
+        "configWarning" | "warning" | "account/rateLimits/updated" | "thread/name/updated"
+        | "thread/settings/updated" | "thread/tokenUsage/updated" | "thread/readState/changed" | "thread/goal/cleared" => return true
+        "remoteControl/status/changed" => return t3.provider.js.text(p, "status") == "disabled"
+        "thread/started" => {
+            let thread = p.get_view("thread") ?? return false
+            return d.same_thread(t3.provider.js.text(thread, "id"))
+        }
+        "thread/status/changed" => {
+            let status = p.get_view("status") ?? return false
+            let kind = t3.provider.js.text(status, "type")
+            d.active = kind == "active"
+            return kind == "idle" || (d.active && !d.completed)
+        }
+        "mcpServer/startupStatus/updated" => {
+            let status = t3.provider.js.text(p, "status")
+            d.starting_mcp = status == "starting"
+            return t3.provider.js.text(p, "name") == "bloodos" && !t3.provider.js.has(p, "failureReason")
+                && (status == "ready" || d.starting_mcp)
+        }
+        _ => {}
+    }
+    if d.completed || d.turn.is_empty() || t3.provider.js.text(p, "threadId") != d.thread { return false }
+    if method is "turn/started" | "turn/completed" {
+        let turn = p.get_view("turn") ?? return false
+        if t3.provider.js.text(turn, "id") != d.turn || t3.provider.js.has(turn, "error") { return false }
+        let items = turn.get_view("items") ?? return false
+        if !items.is_array() { return false }
+        for i in 0..items.len() {
+            let item = items.at_view(i) ?? return false
+            if !text_item(item, method == "turn/completed") { return false }
+        }
+        if method == "turn/started" {
+            if d.started || t3.provider.js.text(turn, "status") != "inProgress" { return false }
+            d.started = true
+            return true
+        }
+        d.completed = d.started && d.answered && d.item.is_empty() && t3.provider.js.text(turn, "status") == "completed"
+        return d.completed
+    }
+    if !d.started || t3.provider.js.text(p, "turnId") != d.turn { return false }
+    if method is "item/started" | "item/completed" {
+        let item = p.get_view("item") ?? return false
+        if !text_item(item, method == "item/completed") { return false }
+        let id = t3.provider.js.word(item, "id") ?? return false
+        let kind = t3.provider.js.text(item, "type")
+        if method == "item/started" {
+            if !d.item.is_empty() { return false }
+            d.item = id
+            d.kind = kind
+            return true
+        }
+        if d.item != id || d.kind != kind { return false }
+        if kind == "agentMessage" && !t3.provider.js.text(item, "text").trim().is_empty() { d.answered = true }
+        d.item = ""
+        return true
+    }
+    if d.item.is_empty() || t3.provider.js.text(p, "itemId") != d.item { return false }
+    match method {
+        "item/agentMessage/delta" => d.kind == "agentMessage"
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" | "item/reasoning/summaryPartAdded" => d.kind == "reasoning"
+        _ => false
+    }
+}

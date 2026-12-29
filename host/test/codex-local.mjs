@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdirSync, readdirSync, readlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { networkInterfaces } from "node:os"
 import { createInterface } from "node:readline"
@@ -90,6 +90,17 @@ writeFileSync(state + "/settings.json", JSON.stringify({ providers: {
 console.log(execFileSync("/fixture/bin/codex", ["--version"], { encoding: "utf8" }).trim())
 const child = spawn(process.execPath, ["/fixture/host/client.mjs", "--workspace", root], { stdio: ["pipe", "pipe", "inherit"] })
 const channel = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+// Only inspect processes in the disposable PID namespace. Never log argv.
+function providerProcesses() {
+    const active = []
+    for (const id of readdirSync("/proc").filter(name => /^\d+$/.test(name))) {
+        let args
+        try { args = readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0") }
+        catch (e) { if (e.code === "ENOENT") continue; throw e }
+        if (args[1] === "app-server" || args[1] === "/fixture/host/mcp.mjs") active.push(id)
+    }
+    return active
+}
 async function next() {
     const { value, done } = await channel.next()
     assert.ok(!done, "BloodOS relay exited")
@@ -116,6 +127,12 @@ try {
                 assert.equal(m.model, model)
                 done = true
             }
+        }
+        if (i === 0 && process.argv[3] === "--retire") {
+            assert.ok(providerProcesses().length, "First provider already gone")
+            for (let j = 0; j < 300 && providerProcesses().length; j++) await delay(100)
+            assert.deepEqual(providerProcesses(), [], "Provider or MCP worker still running after the grace period")
+            console.log("ok   idle Codex and MCP processes exited before the next prompt")
         }
     }
     assert.equal(count, 2)
