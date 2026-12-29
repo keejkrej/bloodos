@@ -18,6 +18,7 @@
 extern char **environ;
 static int channel = -1;
 static pid_t helper;
+static uint64_t commands;
 typedef struct Bounds {
     struct Bounds *next;
     uint64_t id;
@@ -150,6 +151,7 @@ static int start(void) {
     close(pair[1]);
     if (status) { close(pair[0]); return 0; }
     channel = pair[0];
+    commands = 0;
     return 1;
 }
 
@@ -175,7 +177,10 @@ void bos_web_shutdown(void) {
 int32_t bos_web_send(const uint8_t *msg, size_t n, int32_t launch) {
     if (!n || n > 65536) return 0;
     if (channel < 0 && (!launch || !start())) return 0;
-    if (send(channel, msg, n, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)n) return 1;
+    if (send(channel, msg, n, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)n) {
+        commands++;
+        return 1;
+    }
     // Backpressure must never leave a visible or controllable stale child.
     shutdown(channel, SHUT_RDWR);
     return 0;
@@ -223,9 +228,22 @@ int32_t bos_web_place(uint64_t id, float x, float y, float w, float h) {
 
 uint64_t bos_web_poll(uint8_t *out, size_t cap) {
     if (channel < 0 || !cap) return 0;
-    ssize_t n = recv(channel, out, cap, MSG_DONTWAIT | MSG_TRUNC);
-    if (n > 0 && (size_t)n <= cap) return (uint64_t)n;
-    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+    for (;;) {
+        ssize_t n = recv(channel, out, cap, MSG_DONTWAIT | MSG_TRUNC);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+        if (n <= 0 || (size_t)n > cap) break;
+        if (out[0] != '@') return (uint64_t)n;
+        // Only the shell thread can send or retire this socket. A new open
+        // or park sent before this idle notice was drained cancels retirement.
+        char expected[32];
+        int len = snprintf(expected, sizeof(expected), "@idle/%llu", (unsigned long long)commands);
+        if (n != len || memcmp(out, expected, len)) continue;
+        bos_web_shutdown();
+        const char idle[] = "{\"id\":0,\"kind\":\"idle\",\"data\":\"\"}";
+        if (cap < sizeof(idle) - 1) return 0;
+        memcpy(out, idle, sizeof(idle) - 1);
+        return sizeof(idle) - 1;
+    }
     bos_web_shutdown();
     const char error[] = "{\"id\":0,\"kind\":\"error\",\"data\":\"WebView disconnected\"}";
     if (cap < sizeof(error) - 1) return 0;

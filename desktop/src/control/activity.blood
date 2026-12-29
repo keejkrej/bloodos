@@ -1,0 +1,93 @@
+/// Native grant management. Only explicit user navigation activates a tab
+/// or brings a different window forward. Keep each session in its own window.
+namespace desktop
+
+fn access_visit(mut a: App, target: u64, chat: bool) {
+    if a.modal != .AgentAccess || !current_space(a, target) { return }
+    let g = a.control.rights.find_index(|r| r.id == target) ?? return
+    let id = target
+    if chat {
+        let c = a.chats.find_index(|c| c.key == a.control.rights[g].scope.chat) ?? return
+        id = a.chats[c].id
+    }
+    a.visit_peer(id)
+}
+
+/// For native user actions only. Never transfer ownership between windows or
+/// restore an inactive workspace just because the user selected a session.
+fn App.visit_peer(mut a: App, id: u64) {
+    if !current_space(a, id) { return }
+    let row = desktop.sessions.row_index(a.sessions, id) ?? return
+    let window = a.window_of(id)
+    a.modal = .None
+    if window != a.window {
+        a.enter(window)
+        a.activate_window = window
+    }
+    if !a.sessions.rows[row].open {
+        desktop.sessions.reopen(mut a.sessions, id)
+        a.attach(id)
+    }
+    a.visit(id)
+}
+
+fn access_paused(a: App, g: Right) -> bool {
+    if g.origin != "" { return g.paused }
+    let i = a.file(g.id) ?? return true
+    desktop.editor.observe(a.files[i].buffer, g.scope) is .None
+}
+
+fn toggle_find(mut a: App, index: u64) {
+    let right = a.control.rights[index]
+    let i = a.file(right.id) ?? return
+    if !desktop.editor.has_grant(a.files[i].buffer, right.scope) { return }
+    if access_paused(a, right) {
+        if a.read_only || !a.connected || a.loading_resources || !current_space(a, right.id)
+            || a.files[i].refreshing || a.files[i].unavailable { return }
+        let scope = right.scope.clone()
+        let _ = desktop.editor.grant(mut a.files[i].buffer, move scope)
+    } else { desktop.editor.pause(mut a.files[i].buffer) }
+}
+
+fn access_dialog(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
+    let grants = a.control.rights
+    let height = std.num.min(std.num.max(100.0, a.height - top - 145.0), grants.len().to_f32() * 122.0)
+    v.col("details", ui.Box { gap: 12.0, style: v.style(ui.Style { pad: ui.Insets.all(20.0) }) }) { mut v =>
+        label(mut v, "title", "Agent access", t.fg, 16.0, true)
+        if grants.is_empty() {
+            label(mut v, "empty", "No agent has access to a tab in this workspace.", t.muted, 13.0, true)
+        } else {
+            v.scroll("grants", ui.Box { w: .Fill, h: .Fixed { pt: height } }) { mut v =>
+                for g in grants {
+                    let id = g.id
+                    let c = a.chats.find_index(|c| c.key == g.scope.chat) ?? continue
+                    let paused = access_paused(a, g)
+                    let kind = if g.origin == "" { "Find" } else if g.level == "read" { "Read only" } else { "Control" }
+                    let status = if paused { "Paused · $kind" } else { kind.clone() }
+                    let target = short(ui.field_single_line(a.title(id)), 39)
+                    let title = short(ui.field_single_line(a.title(a.chats[c].id)), if w < 470.0 { 17 } else { 36 })
+                    let run = run_label(a.chats[c].id, g.scope.run)
+                    let st = v.style(ui.Style { bg: .Some(t.bg), radius: 8.0, pad: ui.Insets.all(10.0) })
+                    v.col("grant-$id", ui.Box { w: .Fill, h: .Fixed { pt: 114.0 }, gap: 5.0, style: st }) { mut v =>
+                        label(mut v, "target", "$status · $target", if paused { t.muted } else { t.warn }, 13.0, true)
+                        let origin = if g.origin == "" { a.checkout() }
+                            else if g.preview.source != "" { "${g.preview.source} → ${g.origin}" }
+                            else { g.origin.clone() }
+                        label(mut v, "destination", "${a.host} · $origin", t.muted, 12.0, true)
+                        label(mut v, "agent", "$run · $title", t.fg, 13.0, true)
+                        v.row("buttons", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 6.0 }) { mut v =>
+                            button(mut v, "target", if w < 430.0 { "Tab" } else { "View tab" }, 70.0, t, .AccessVisit { target: id, chat: false })
+                            button(mut v, "chat", "Chat", 54.0, t, .AccessVisit { target: id, chat: true })
+                            button(mut v, "toggle", if paused { "Resume" } else { "Pause" }, 68.0, t, .ToggleControl(id))
+                            button(mut v, "revoke", "Revoke", 64.0, t, .Revoke(id))
+                        }
+                    }
+                    pad(mut v, "gap-$id", 8.0)
+                }
+            }
+        }
+        v.row("buttons", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, justify: .End }) { mut v =>
+            button(mut v, "cancel", "Done", 70.0, t, .Dismiss)
+        }
+    }
+}

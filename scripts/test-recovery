@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Run scripts/build first. Requires cc plus the Linux test packages listed in
+# README.md for scripts/test-desktop. No provider account or display needed.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+python3 -I "$root/desktop/test_recovery_store.py"
+exec "$root/scripts/test-desktop" --recovery

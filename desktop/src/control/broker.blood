@@ -41,6 +41,8 @@ struct Failure { ok: bool = false, error: str }
 struct Right {
     id: u64
     scope: desktop.editor.GrantScope
+    document: u64 = 0
+    preview: Preview = Preview {}
     origin: str = ""
     generation: str = ""
     level: str = ""
@@ -57,9 +59,13 @@ struct Ticket {
     args: AgentArgs = AgentArgs {}
     origin: str = ""
     revision: str = ""
+    document: u64 = 0
+    committed: str = ""
+    selection: Option<desktop.editor.GrantScope> = .None
     nonce: str = ""
-    level: str = "control"
+    level: str = ""
     source: str = ""
+    preview: Preview = Preview {}
 }
 
 struct Control {
@@ -69,12 +75,13 @@ struct Control {
     pending: Ticket = Ticket {}
     retire: Vec<u64> = []
     pause: Vec<u64> = []
+    binding: u64 = 0
     local: u64 = 0
     remote: u64 = 0
 }
 
 fn control_reply(mut a: App, req: AgentCall, data: str) {
-    if !a.connected { return }
+    if !a.connected || a.read_only { return }
     let reply = AgentResult { session: req.session.clone(), run: req.run.clone(),
         requestId: req.requestId.clone(), data: data.clone() }
     a.out.push(std.json.encode(reply))
@@ -92,20 +99,22 @@ fn finish_control(mut a: App, move ticket: Ticket, data: str) {
 fn control_drop(mut a: App, error: str) {
     let t = std.mem.replace(mut a.control.pending, Ticket {})
     if t.step == .Idle { return }
-    if t.req.tool == "browser.open" && t.args.target != 0 { a.control.retire.push(t.args.target) }
-    finish_control(mut a, move t, std.json.encode(Failure { error: error.clone() }))
+    if (t.req.tool == "browser.open" || (handoff(t) && t.step == .Granting)) && t.args.target != 0 { a.control.retire.push(t.args.target) }
+    // A caller cannot distinguish an empty picker from a stale or declined tab.
+    let reason = if handoff(t) { "denied" } else { error.clone() }
+    finish_control(mut a, move t, std.json.encode(Failure { error: reason }))
 }
 
 fn control_chat(a: App, req: AgentCall) -> bool {
-    if !a.connected || req.session == "" || req.run == "" || req.requestId == ""
+    if !a.connected || a.read_only || a.loading_resources || req.session == "" || req.run == "" || req.requestId == ""
         || a.now_ms == 0 || req.deadline <= a.now_ms { return false }
     let i = a.chats.find_index(|c| c.key == req.session) ?? return false
-    current_space(a, a.chats[i].id)
+    !a.chats[i].unavailable && !a.chats[i].refreshing && current_space(a, a.chats[i].id)
 }
 
 fn control_scope(a: App, t: Ticket) -> desktop.editor.GrantScope {
     desktop.editor.GrantScope {
-        connection: "${a.prefix}-${a.control.epoch}", environment: a.host.clone(), workspace: "${a.workspace}/${a.project}",
+        connection: "${a.prefix}-${a.control.epoch}", environment: a.host.clone(), workspace: "${a.workspace}/${a.checkout()}",
         chat: t.req.session.clone(), run: t.req.run.clone(), session: "${t.args.target}",
         view: t.nonce.clone(), agent: "BloodCode"
     }
@@ -114,8 +123,9 @@ fn control_scope(a: App, t: Ticket) -> desktop.editor.GrantScope {
 fn permitted(a: App, t: Ticket) -> Option<u64> {
     if !control_chat(a, t.req) || !current_space(a, t.args.target) { return .None }
     let i = a.control.rights.find_index(|g| g.id == t.args.target) ?? return .None
+    if !current_document(a, a.control.rights[i]) { return .None }
     let s = a.control.rights[i].scope
-    if s.chat != t.req.session || s.run != t.req.run || s.workspace != "${a.workspace}/${a.project}"
+    if s.chat != t.req.session || s.run != t.req.run || s.workspace != "${a.workspace}/${a.checkout()}"
         || s.environment != a.host || s.connection != "${a.prefix}-${a.control.epoch}" { return .None }
     .Some(i)
 }
@@ -162,8 +172,7 @@ fn control_stop(mut a: App, id: u64) {
 
 fn control_reset(mut a: App) {
     a.control.epoch += 1
-    a.control.local = 0
-    a.control.remote = 0
+    reset_forward(mut a)
     control_drop(mut a, "disconnected")
     while !a.control.rights.is_empty() {
         let id = a.control.rights[0].id
@@ -177,7 +186,7 @@ fn process_agent(mut a: App, raw: str) -> bool {
     if req.event == "agent.forward" {
         if !a.connected || !a.remote { return true }
         reset_forward(mut a)
-        if req.localPort > 0 && req.localPort <= 65535 && req.remotePort > 0 && req.remotePort <= 65535 {
+        if req.remotePort == a.forward_port && req.localPort > 0 && req.localPort <= 65535 && req.remotePort > 0 && req.remotePort <= 65535 {
             a.control.local = req.localPort
             a.control.remote = req.remotePort
         }
@@ -199,21 +208,34 @@ fn process_agent(mut a: App, raw: str) -> bool {
     a.control.seq += 1
     let t = Ticket { req, args, nonce: "${a.control.epoch}-${a.control.seq}" }
     match t.req.tool {
+        "browser.request_tab" => {
+            if a.modal != .None { fail_control(mut a, t.req, "busy"); return true }
+            // Only a native user action may supply the target. An empty
+            // picker and a populated one have the same denial response.
+            t.args = AgentArgs {}
+            t.step = .Prompt
+            a.control.pending = move t
+            a.show(.Control)
+        }
         "computer.list" | "browser.open" => {
             if a.modal != .None { fail_control(mut a, t.req, "busy"); return true }
             if t.req.tool == "computer.list" {
-                let i = a.files.find_index(|f| f.buffer.path == t.args.path && !f.buffer.dirty && !f.buffer.truncated && current_space(a, f.id))
+                let i = a.files.find_index(|f| f.buffer.path == t.args.path && !f.refreshing && !f.unavailable
+                    && !f.buffer.dirty && !f.buffer.truncated && current_space(a, f.id))
                     ?? { fail_control(mut a, t.req, "unavailable"); return true }
                 t.args.target = a.files[i].id
                 t.revision = a.files[i].buffer.revision.clone()
             } else {
                 t.args.target = 0
                 t.origin = approved_origin(t.args.url)
-                if a.remote && t.origin != "" && !map_origin(a, mut t) {
-                    fail_control(mut a, t.req, "forward_required")
-                    return true
-                }
                 if t.origin == "" { fail_control(mut a, t.req, "invalid_url"); return true }
+                let preview = a.resolve_preview(t.args.url) ?? { fail_control(mut a, t.req, "forward_required"); return true }
+                if preview.source != "" {
+                    t.source = preview.source.clone()
+                    t.origin = preview.mapped.clone()
+                    t.args.url = preview.to_device(t.args.url)
+                    t.preview = preview
+                }
             }
             t.step = .Prompt
             a.control.pending = move t
@@ -240,18 +262,24 @@ fn control_details(a: App) -> Vec<str> {
     let t = a.control.pending
     let i = a.chats.find_index(|c| c.key == t.req.session) ?? return []
     let agent = "BloodCode · ${a.title(a.chats[i].id)}"
-    let host = "${a.host} · ${a.project}"
+    let host = "${a.host} · ${a.checkout()}"
     if t.req.tool == "computer.list" {
         return [agent, host, "Allow Find in this clean editor for this run?", t.args.path.clone()]
     }
-    let label = if t.source != "" { "${t.source} → ${t.origin}" } else { t.origin.clone() }
-    [agent, host, "Allow this run to open a new background tab?", label, t.args.url.clone()]
+    [agent, host, run_label(a.chats[i].id, t.req.run), "Allow this run to open a new background tab?"]
+}
+
+fn current_prompt(a: App, nonce: str, tool: str) -> bool {
+    let t = a.control.pending
+    a.modal == .Control && t.step == .Prompt && nonce != "" && t.nonce == nonce && t.req.tool == tool
 }
 
 fn control_opening(a: App) -> bool { a.control.pending.req.tool == "browser.open" }
 
 fn control_level(mut a: App, level: str) {
-    if !control_opening(a) || (level != "open" && level != "read" && level != "control") { return }
+    if handoff(a.control.pending) {
+        if a.control.pending.args.target == 0 || (level != "read" && level != "control") { return }
+    } else if !control_opening(a) || (level != "open" && level != "read" && level != "control") { return }
     a.control.pending.level = level.clone()
     control_answer(mut a, true)
 }
@@ -272,9 +300,20 @@ fn control_apply(mut a: App) {
         grant_find(mut a, t)
         return
     }
+    if handoff(a.control.pending) {
+        if !current_selection(a, a.control.pending) { control_drop(mut a, "denied"); return }
+        a.control.pending.step = .Grant
+        return
+    }
+    let level = a.control.pending.level
+    if !control_opening(a) || (level != "open" && level != "read" && level != "control") {
+        control_drop(mut a, "denied")
+        return
+    }
+    if !a.current_preview(a.control.pending.preview) { control_drop(mut a, "forward_lost"); return }
     let id = desktop.sessions.add(mut a.sessions, .Browser, "New tab", true)
-    let tab = Web { id, loading: true }
-    tab.location.set(a.control.pending.args.url)
+    let tab = Web { id, loading: true, preview: a.control.pending.preview.clone() }
+    tab.location.set(tab.preview.to_logical(a.control.pending.args.url))
     a.pages.push(move tab)
     a.control.pending.args.target = id
     a.control.pending.step = .Open

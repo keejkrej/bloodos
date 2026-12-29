@@ -2,7 +2,7 @@ Package {
     name: "desktop"
     src: "src"
     entry: "desktop.main"
-    ffi: Ffi { symbols: ["bos_device_*"], linux: Link { c_sources: ["src/device/capture.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"], libs: ["xcb", "png"] } }
+    ffi: Ffi { symbols: ["bos_device_*"], linux: Link { c_sources: ["src/device/capture.c", "src/device/recovery.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"], libs: ["xcb", "png"] } }
     deps: [
         Dep { name: "boshost", allow_ffi: true }
         Dep { name: "browser", allow_ffi: true }

@@ -1,0 +1,332 @@
+namespace desktop
+
+priv fn recovery_fixture() -> App {
+    let a = App { project: "/alias", verified_project: "/src", host: "Local", prefix: "dev", connected: true }
+    a.recovery.scope = a.recovery_scope()
+    a
+}
+
+priv fn draft_file(mut a: App, path: str, text: str) -> u64 {
+    let id = desktop.sessions.add(mut a.sessions, .Editor, leaf(path), false)
+    let buffer = desktop.editor.open(path, "", "base")
+    desktop.editor.paste(mut buffer, text)
+    a.files.push(File { id, buffer })
+    desktop.sessions.set_dirty(mut a.sessions, id, true)
+    id
+}
+
+test "recovery serializes only device state and restores order, detached windows and split focus" {
+    let a = recovery_fixture()
+    a.start(.Chat)
+    a.chats[0].draft.value = "Keep this\nline"
+    a.chats[0].draft.select(6, 9)
+    a.chats[0].messages.push(Line { role: "user", text: "PRIVATE-TURN" })
+    a.chats[0].approvals.push(Approval { requestId: "PRIVATE-REQUEST" })
+    desktop.sessions.rename(mut a.sessions, 1, "PRIVATE-TITLE")
+    let file = draft_file(mut a, "lib/app.blood", "unsaved")
+    desktop.sessions.tile(mut a.sessions, 1, true)
+    desktop.sessions.resize(mut a.sessions, 0.6)
+    a.new_page("https://example.invalid/PRIVATE-URL")
+    a.move_window(3, 0)
+    a.sidebar = false
+    a.side_w = 270.0
+    a.switch_workspace(0)
+    a.start(.Terminal)
+    desktop.terminal.feed(mut a.terms[0].pane, "PRIVATE-PTY", false)
+    a.start(.Chat)
+    desktop.sessions.move_before(mut a.sessions, 5, 4)
+    a.chats[1].draft.set("detached draft")
+    a.close(5, false)
+    a.dark = false
+    a.sessions.grouped = false
+    desktop.sessions.toggle_group(mut a.sessions, .Browser)
+    a.paste = "PRIVATE-CLIPBOARD"
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let raw = std.json.encode(s)
+    assert !raw.contains("PRIVATE-") && !raw.contains("https://")
+    let b = recovery_fixture()
+    assert b.restore_checkpoint(raw)
+    assert b.out.is_empty() && b.effects.is_empty() && b.pending.is_empty() && b.control.rights.is_empty()
+    assert b.chats[0].messages.is_empty() && b.chats[0].approvals.is_empty() && b.chats[0].draft.selected() == "his"
+    assert b.chats[0].draft.value == "Keep this\nline" && b.chats[1].draft.value == "detached draft"
+    assert b.windows.len() == 3 && b.workspace == 2 && b.window == 3 && b.sessions.active == 4
+    assert b.sessions.rows[3].id == 5 && !b.sessions.rows[3].open && b.sessions.next_id == 6
+    assert !b.dark && !b.sessions.grouped && desktop.sessions.collapsed_group(b.sessions, .Browser)
+    assert !b.pages[0].live && b.pages[0].location.value == ""
+    assert b.terms[0].started && !b.terms[0].ended
+    b.switch_workspace(1)
+    assert b.window == 2 && b.sessions.active == 3 && !b.sidebar && b.side_w == 270.0
+    b.enter(1)
+    assert b.sessions.primary == file && b.sessions.secondary == 1 && b.sessions.active == 1
+    assert b.sessions.stacked && b.sessions.ratio == 0.6
+    assert b.files[0].buffer.dirty && desktop.editor.text(b.files[0].buffer) == "unsaved"
+    assert !desktop.editor.can_save(b.files[0].buffer)
+}
+
+test "recovery rejects incompatible, corrupt, cross-workspace and late checkpoints without partial restoration" {
+    let a = recovery_fixture()
+    a.start(.Chat)
+    let _ = draft_file(mut a, "main", "draft")
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let b = recovery_fixture()
+    assert !b.restore_checkpoint("{")
+    b.host = "buildbox"
+    b.remote = true
+    b.recovery.scope = b.recovery_scope()
+    assert !b.restore_checkpoint(std.json.encode(s))
+    b.remote = false
+    b.host = "Local"
+    b.verified_project = "/another"
+    b.recovery.scope = b.recovery_scope()
+    assert !b.restore_checkpoint(std.json.encode(s))
+    b.recovery.scope = a.recovery_scope()
+    s.version = 2
+    assert !b.restore_checkpoint(std.json.encode(s))
+    s.version = 1
+    s.tabs[1].id = 1
+    assert !b.restore_checkpoint(std.json.encode(s))
+    s.tabs[1].id = 2
+    s.tabs[1].path = "../outside"
+    assert !b.restore_checkpoint(std.json.encode(s))
+    s.tabs[1].path = "main"
+    s.windows[0].secondary = 8
+    assert !b.restore_checkpoint(std.json.encode(s))
+    s.windows[0].secondary = 0
+    assert b.windows.is_empty() && b.files.is_empty() && b.chats.is_empty()
+    b.start(.Chat)
+    b.chats[0].draft.set("early edit")
+    assert !b.restore_checkpoint(std.json.encode(s))
+    assert b.chats[0].draft.value == "early edit" && b.files.is_empty()
+}
+
+test "recovery reattaches confirmed keys without opening shells or replaying writes" {
+    let a = recovery_fixture()
+    a.start(.Terminal)
+    a.start(.Terminal)
+    a.start(.Chat)
+    a.chats[0].started = true
+    a.chats[0].draft.set("Do not send")
+    let file = draft_file(mut a, "a.txt", "a")
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let raw = std.json.encode(s)
+    let b = recovery_fixture()
+    b.connected = false
+    b.receive(std.json.encode(Reply { event: "ready", workspace: "/src", readOnly: false }))
+    assert b.restore_checkpoint(raw)
+    b.receive(std.json.encode(Reply {
+        id: b.seq, ok: true, op: "sessions.list"
+        terminals: [Resource { session: "dev-1" }]
+        chats: [Resource { session: "dev-3", title: "Known chat" }]
+    }))
+    assert b.out.len() == 4 && b.terms[1].ended && !b.terms[0].ended
+    assert b.out[1].contains("terminal.attach") && b.out[2].contains("chat.attach") && b.out[3].contains("file.read")
+    assert b.title(3) == "Known chat" && b.chats[0].draft.value == "Do not send"
+    assert b.files[0].refreshing && !b.can_write(file)
+    b.receive(std.json.encode(Reply { id: b.seq, op: "file.read", path: "a.txt", ok: true, revision: "base" }))
+    assert b.can_write(file) && b.files[0].buffer.dirty && desktop.editor.can_save(b.files[0].buffer)
+    assert b.out.len() == 4
+}
+
+test "recovery excludes clean file contents and restores caret after reading from the host" {
+    let a = recovery_fixture()
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "a", false)
+    let buffer = desktop.editor.open("a", "", "initial")
+    desktop.editor.paste(mut buffer, "PRIVATE-FILE\n")
+    assert desktop.editor.begin_save(mut buffer)
+    desktop.editor.saved(mut buffer, "old")
+    a.files.push(File { id, buffer })
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let raw = std.json.encode(s)
+    assert !raw.contains("PRIVATE-FILE")
+    let b = recovery_fixture()
+    assert b.restore_checkpoint(raw)
+    assert !b.files[0].buffer.dirty && b.files[0].buffer.truncated
+    assert desktop.editor.refresh_recovery(mut b.files[0].buffer, "PRIVATE-FILE\nnew", "new", false)
+    assert desktop.editor.recovery_caret(b.files[0].buffer).caret == 13
+    assert !b.files[0].buffer.dirty && !b.files[0].buffer.truncated
+}
+
+test "recovery coalesces rapid input and never postpones a checkpoint beyond two seconds" {
+    let a = recovery_fixture()
+    a.now_ms = 100
+    a.checkpoint()
+    assert a.recovery.due == 0
+    a.recovery.writable = true
+    a.checkpoint()
+    assert a.recovery.due == 600
+    for i in 1u64..5u64 { a.now_ms = 100 + i * 450; a.checkpoint() }
+    assert a.recovery.due == 2100
+    a.checkpoint_now()
+    a.checkpoint()
+    assert a.recovery.due <= a.now_ms
+}
+
+test "quit continues across workspaces after save, keeps clean tabs, and never resurrects discarded drafts" {
+    let a = recovery_fixture()
+    let one = draft_file(mut a, "a.txt", "save this")
+    a.switch_workspace(0)
+    let two = draft_file(mut a, "b.txt", "discard this")
+    let cmds = ui.Cmds.new<Msg>()
+    a.quit(mut cmds)
+    assert a.modal == .Dirty && a.target == one && a.workspace == 1 && a.recovery.quitting
+    update(mut a, .ApproveClose(true), mut cmds)
+    assert a.out.len() == 1 && !a.recovery.advance && cmds.is_empty()
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "a.txt", revision: "saved", ok: true }))
+    assert a.recovery.advance && a.files.len() == 2 && !a.files[0].buffer.dirty
+    update(mut a, .Do(.Quit), mut cmds)
+    assert a.target == two && a.workspace == 2 && a.modal == .Dirty && cmds.is_empty()
+    update(mut a, .Dismiss, mut cmds)
+    assert !a.recovery.quitting && a.files.len() == 2 && cmds.is_empty()
+    a.quit(mut cmds)
+    update(mut a, .ApproveClose(false), mut cmds)
+    assert cmds.pop() is .Some(.Quit)
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let raw = std.json.encode(s)
+    assert !raw.contains("discard this") && !raw.contains("save this") && raw.contains("a.txt")
+    let b = recovery_fixture()
+    assert b.restore_checkpoint(raw) && b.files.len() == 1 && b.files[0].buffer.path == "a.txt"
+}
+
+test "editing during a quit save cancels quit and preserves the newer draft" {
+    let a = recovery_fixture()
+    let _ = draft_file(mut a, "a.txt", "save this")
+    let cmds = ui.Cmds.new<Msg>()
+    a.quit(mut cmds)
+    update(mut a, .ApproveClose(true), mut cmds)
+    desktop.editor.paste(mut a.files[0].buffer, " later")
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "a.txt", revision: "saved", ok: true }))
+    assert !a.recovery.advance && !a.recovery.quitting && cmds.is_empty()
+    assert a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "save this later"
+    assert a.sessions.rows[0].dirty && a.sessions.rows[0].open
+}
+
+test "recovery keeps an undo back to the original text while a save is in flight" {
+    let a = recovery_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "a.txt", false)
+    let buffer = desktop.editor.open("a.txt", "original", "base")
+    desktop.editor.paste(mut buffer, "change ")
+    a.files.push(File { id, buffer })
+    desktop.sessions.set_dirty(mut a.sessions, id, true)
+    update(mut a, .Editor { id, msg: .Save }, mut cmds)
+    assert a.pending.len() == 1 && a.pending[0].op == "file.write"
+    let event = ui.InputEvent {
+        kind: .Key { key: .Char { ch: 'z' }, repeat: false }, mods: ui.Mods { cmd: true }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 720.0, h: 400.0 }, time_ns: 1
+    }
+    update(mut a, .Editor { id, msg: .Input { event, root: ui.key("root"), cell: 8.0 } }, mut cmds)
+    assert a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "original" && a.sessions.rows[0].dirty
+    a.close(id, false)
+    assert a.files.len() == 1 && a.sessions.rows[0].open
+    a.quit(mut cmds)
+    assert cmds.is_empty() && !a.recovery.quitting
+    let .Some(s) = a.snapshot() else { assert false; return }
+    assert s.tabs[0].draft == "original" && s.tabs[0].dirty
+    let b = recovery_fixture()
+    assert b.restore_checkpoint(std.json.encode(s))
+    assert desktop.editor.refresh_recovery(mut b.files[0].buffer, "change original", "new", false)
+    assert b.files[0].buffer.dirty && desktop.editor.text(b.files[0].buffer) == "original"
+    assert !desktop.editor.can_save(b.files[0].buffer)
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "a.txt", revision: "new", ok: true }))
+    assert a.sessions.rows[0].open && a.sessions.rows[0].dirty && a.files[0].buffer.revision == "new"
+}
+
+test "quit protects unsent chat drafts without a verified host or after a failed final checkpoint" {
+    let a = recovery_fixture()
+    a.connected = false
+    a.start(.Chat)
+    a.chats[0].draft.set("offline draft")
+    let cmds = ui.Cmds.new<Msg>()
+    a.quit(mut cmds)
+    assert cmds.is_empty() && a.modal == .Unstored
+    update(mut a, .Dismiss, mut cmds)
+    update(mut a, .DiscardDrafts, mut cmds)
+    assert cmds.is_empty() && a.chats[0].draft.value == "offline draft"
+    a.recovery.writable = true
+    a.quit(mut cmds)
+    assert a.recovery.finishing && a.recovery.due != 0 && cmds.is_empty()
+    a.recovery.failed = true
+    update(mut a, .FinishQuit, mut cmds)
+    assert cmds.is_empty() && a.modal == .Unstored
+    update(mut a, .DiscardDrafts, mut cmds)
+    assert cmds.pop() is .Some(.Quit)
+}
+
+test "recovery of a closed first draft accepts the first conversation after reopen" {
+    let a = recovery_fixture()
+    a.start(.Chat)
+    a.chats[0].draft.set("Follow this draft")
+    a.close(1, false)
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let b = recovery_fixture()
+    assert b.restore_checkpoint(std.json.encode(s))
+    assert !b.chats[0].started && !b.sessions.rows[0].open
+    b.show(.History)
+    let cmds = ui.Cmds.new<Msg>()
+    b.submit(mut cmds)
+    assert b.out.is_empty() && !b.chats[0].detached && b.sessions.active == 1
+    b.send_chat(1)
+    assert b.out.len() == 1 && b.out[0].contains("chat.send")
+    b.receive(std.json.encode(Reply { id: b.seq, op: "chat.send", ok: true }))
+    b.receive(std.json.encode(Reply {
+        event: "chat.state", session: "dev-1", sequence: 1, status: "idle"
+        messages: [Line { role: "user", text: "Follow this draft" }, Line { role: "assistant", text: "Ready" }]
+    }))
+    assert b.chats[0].draft.value == "" && b.chats[0].status == "idle"
+    assert b.chats[0].messages.len() == 2 && b.chats[0].messages[1].text == "Ready"
+}
+
+test "reopening a pending first prompt leaves Stop active and cancellation returns to a retryable draft" {
+    let a = recovery_fixture()
+    a.start(.Chat)
+    a.chats[0].draft.set("First prompt")
+    a.send_chat(1)
+    let request = a.seq
+    a.close(1, false)
+    let cmds = ui.Cmds.new<Msg>()
+    a.act(.Restore(1), mut cmds)
+    assert a.out.len() == 1 && !a.chats[0].refreshing && !a.chats[0].started
+    update(mut a, .Stop(1), mut cmds)
+    assert a.out.len() == 2 && a.out[1].contains("chat.stop")
+    a.receive(std.json.encode(Reply { id: request, op: "chat.send", code: "send_cancelled" }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.stop", ok: true }))
+    assert a.chats[0].draft.value == "First prompt" && a.chats[0].status == "idle"
+    assert !a.chats[0].unavailable && !a.chats[0].started && a.can_send(1)
+    a.send_chat(1)
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.send", ok: true }))
+    assert a.chats[0].started && a.chats[0].draft.value == ""
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "dev-1", status: "idle" }))
+    a.chats[0].draft.set("Follow-up")
+    a.send_chat(1)
+    a.close(1, false)
+    a.act(.Restore(1), mut cmds)
+    assert !a.chats[0].refreshing
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.send", code: "send_cancelled" }))
+    assert a.chats[0].started && a.chats[0].draft.value == "Follow-up" && a.can_send(1)
+}
+
+test "restart during provider discovery reconciles by handle without a replay or phantom thread" {
+    let a = recovery_fixture()
+    a.start(.Chat)
+    a.chats[0].draft.set("Only once")
+    a.send_chat(1)
+    let .Some(s) = a.snapshot() else { assert false; return }
+    for accepted in [false, true] {
+        let b = recovery_fixture()
+        assert b.restore_checkpoint(std.json.encode(s))
+        assert !b.chats[0].started && b.chats[0].draft.value == "Only once"
+        b.issue(0, Request { op: "sessions.list" })
+        let rows: Vec<Resource> = []
+        if accepted { rows.push(Resource { session: "dev-1" }) }
+        b.receive(std.json.encode(Reply { id: b.seq, op: "sessions.list", ok: true, chats: rows }))
+        assert b.chats.len() == 1 && b.chats[0].started == accepted && !b.chats[0].unavailable
+        for line in b.out { assert !line.contains("chat.send") }
+        if accepted {
+            assert b.out.len() == 2 && b.out[1].contains("chat.attach") && !b.can_send(1)
+        } else {
+            assert b.out.len() == 1 && b.can_send(1)
+        }
+    }
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.send", code: "busy" }))
+    assert !a.chats[0].started && a.can_send(1)
+}

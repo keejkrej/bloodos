@@ -1,0 +1,41 @@
+namespace desktop.editor
+
+/// Opening a project result navigates the live draft without replacing it.
+/// Host offsets are byte offsets within one line, after UTF-16 conversion.
+pub fn goto_result(mut b: Buffer, line: u64, offset: u64, matched: str) -> bool {
+    if line == 0 || matched == "" || b.compare { return false }
+    let start = if line <= b.lines.len() { b.lines[line - 1] } else { b.value.len() }
+    let pos = smaller(start + smaller(offset, b.value.len()), b.value.len())
+    let end = pos + matched.len()
+    let exact = line <= b.lines.len() && end <= row_end(b.value, b.lines, line - 1)
+        && b.value.is_char_boundary(pos) && b.value.is_char_boundary(end)
+        && b.value[pos..end] == matched
+    // A user may have inserted lines before the saved match. Relocate a
+    // unique occurrence in a dirty draft, but never guess between duplicates.
+    let at = if exact { pos } else {
+        if !b.dirty { return false }
+        let first = b.value.find(matched) ?? return false
+        if (b.value.rfind(matched) ?? return false) != first { return false }
+        first
+    }
+    pause(mut b)
+    b.finding = false
+    b.match_line = 0
+    b.anchor = ui.doc.boundary(b.value, at, .Before)
+    b.caret = ui.doc.boundary(b.value, at + matched.len(), .After)
+    reveal(mut b)
+    true
+}
+
+test "project search jumps use byte offsets, preserve draft and reject stale ranges" {
+    let b = open("path", "first\n💡 word\n", "a")
+    assert goto_result(mut b, 2, 5, "word")
+    assert b.value[b.anchor..b.caret] == "word" && !b.dirty
+    assert !goto_result(mut b, 2, 1, "word")
+    assert !goto_result(mut b, 1, 11, "word")
+    let _ = key_press(mut b, .Home, ui.Mods { ctrl: true })
+    paste(mut b, "draft\n")
+    assert goto_result(mut b, 2, 5, "word")
+    assert b.value[b.anchor..b.caret] == "word" && b.value == "draft\nfirst\n💡 word\n" && b.dirty
+    assert !goto_result(mut b, 2, 5, "absent")
+}

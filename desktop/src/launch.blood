@@ -1,0 +1,61 @@
+namespace desktop
+
+const USAGE: str = "Usage: bloodos [--workspace PATH] [--fresh] [--light | --dark]\n               [--width PX] [--height PX] [--headless-render PATH [--scale-1x]]\nLocal paths may be relative. BLOODOS_SSH requires an absolute remote path."
+
+struct Launch {
+    workspace: str = ""
+    render: str = ""
+    dark: Option<bool> = .None
+    fresh: bool = false
+    scale_1x: bool = false
+    width: u64 = 0
+    height: u64 = 0
+}
+
+/// All launchers converge here. Validate the entire command line before
+/// allowing an absent workspace to fall back to the working directory.
+fn parse_launch(args: Vec<str>) -> Option<Launch> {
+    let options = Launch {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        if name == "--fresh" && !options.fresh { options.fresh = true; continue }
+        if name == "--scale-1x" && !options.scale_1x { options.scale_1x = true; continue }
+        if (name == "--dark" || name == "--light") && options.dark is .None {
+            options.dark = .Some(name == "--dark")
+            continue
+        }
+        if i >= args.len() { return .None }
+        let value = args[i]
+        i += 1
+        if value.trim() == "" || value.starts_with("-") { return .None }
+        if name == "--workspace" && options.workspace == "" { options.workspace = value.clone(); continue }
+        if name == "--headless-render" && options.render == "" { options.render = value.clone(); continue }
+        if name != "--width" && name != "--height" { return .None }
+        for j in 0..value.len() { if value.byte(j) < '0' || value.byte(j) > '9' { return .None } }
+        let pixels = std.num.parse_u64(value) ?? return .None
+        if pixels == 0 { return .None }
+        if name == "--width" && options.width == 0 { options.width = pixels }
+        else if name == "--height" && options.height == 0 { options.height = pixels }
+        else { return .None }
+    }
+    if options.scale_1x && options.render == "" { return .None }
+    .Some(move options)
+}
+
+test "launch distinguishes the implicit checkout from invalid or repeated arguments" {
+    assert parse_launch([]) is .Some(Launch { workspace: "", .. })
+    let args: Vec<str> = ["--fresh", "--dark", "--workspace", "path with spaces", "--scale-1x",
+        "--headless-render", "frame 1.png", "--width", "720", "--height", "480"]
+    let .Some(o) = parse_launch(args) else { assert false; return }
+    assert o.workspace == "path with spaces" && o.fresh && o.dark == .Some(true)
+    assert o.scale_1x && o.render == "frame 1.png" && o.width == 720 && o.height == 480
+    let malformed: Vec<Vec<str>> = [["--workspace"], ["--workspace", ""], ["--workspace", "  "], ["--workspace", "--fresh"],
+        ["--workspace=other"], ["--workspce", "other"], ["--workspace", "a", "--workspace", "b"],
+        ["--unknown"], ["--headless-render"], ["--headless-render", "a", "--headless-render", "b"],
+        ["--width", "100", "--width", "200"], ["--width", "0"], ["--width", "-1"], ["--height", "2x"],
+        ["--height", "18446744073709551616"], ["--light", "--dark"], ["--dark", "--dark"],
+        ["--fresh", "--fresh"], ["--scale-1x"], ["--fresh", "trailing"]]
+    for bad in malformed { assert parse_launch(bad) is .None }
+}

@@ -51,6 +51,11 @@ test "terminal translates keyboard input and leaves global shortcuts for the she
     assert send(mut t, event(.Key { key: .Char { ch: 'c' }, repeat: false }, ctrl)) is .Send { data: "\x03" }
     let primary = ui.Mods { cmd: true, shift: true }
     assert key_input(t, .Char { ch: 'p' }, primary, false) is .None
+    for modifier in [primary, ui.Mods { ctrl: true, shift: true }] {
+        assert key_input(t, .Char { ch: 'K' }, modifier, false) is .None
+        assert key_input(t, .Char { ch: 'k' }, modifier, false) is .None
+    }
+    assert send(mut t, event(.Key { key: .Char { ch: 'k' }, repeat: false }, ctrl)) is .Send { data: "\x0b" }
     assert key_input(t, .F { n: 11 }, ui.Mods {}, false) is .None
     assert send(mut t, event(.Key { key: .Char { ch: 'v' }, repeat: false }, primary)) is .Paste
     assert paste(mut t, "hello\n") is .Send { data: "hello" }

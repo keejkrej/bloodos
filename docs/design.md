@@ -1,22 +1,24 @@
 # BloodOS desktop design
 
-Opening BloodOS should feel like opening OpenCode and finding the editor, terminal and browser already there. Each BloodCode chat, open BloodEdit file, terminal and browser tab is one **app session**. Any session can fill the window. The [product spec](spec.md) defines what survives a disconnect and the [MVP plan](mvp.md) defines what ships.
+Opening BloodOS should feel like opening OpenCode and finding the editor, terminal and browser already there. Each BloodCode chat, open BloodEdit file, terminal and browser tab is one **app session**. Any session can fill the window. The [product spec](spec.md) defines what survives a disconnect. The [release roadmap](roadmap.md) separates preview behavior from production targets.
 
 ## One workbench
 
-Use OpenCode desktop as the visual reference throughout. Use Hex for utility controls. Draw the shell in native Blood UI and let the system WebView render web content. The linked Rust sources define the reference theme. Pane behavior, responsive thresholds and keyboard bindings below are BloodOS proposals.
+Use OpenCode desktop as the visual reference throughout. Use Hex for utility controls. Draw the shell in native Blood UI and let the system WebView render web content. The linked Rust sources define the reference theme. The flows and thresholds below are design targets. See [current keyboard shortcuts](../README.md#keyboard-shortcuts) for the Linux preview.
 
-- **BloodOS owns navigation.** Its collapsible vertical sidebar is the only tab switcher. List one row for each open app session in this window. Give each row an app icon, a title and accessible status labels. Identify the current desktop separately from the host and checkout.
+- **BloodOS owns navigation.** Its collapsible vertical sidebar lists the open sessions in one window. The session switcher searches across windows and workspaces. Give each row an app icon, a title and accessible status labels. Identify the current desktop separately from the host and checkout.
 - **BloodCode displays one chat.** Align messages, inline actions, approvals, diffs and the bottom composer to one centered column. When a reader scrolls up, hold their position as replies stream in and offer **Jump to latest**. Leave project selection, session switching, tabs, window placement and terminal access to BloodOS.
 - **BloodOS connects the apps.** Selecting a changed path in chat asks the shell to open or focus a peer BloodEdit session at that line. Starting a shell opens a Terminal session in the checkout and shows its actual working directory. A link back to the requesting chat is optional context. It confers no ownership or access.
 
 ## Workspaces and windows
 
-A workspace is one BloodOS desktop. Start with one window. **New workspace** hides all windows of the current desktop and opens an empty window on another. Offer **Switch to workspace 1** and the other available desktops in the command palette. Switching back restores the windows, their active tabs and splits, and the last focused window. Keep unsaved drafts and live views on the device. Changing desktops leaves the project checkout alone.
+A workspace is one BloodOS desktop. Start with one window. **New workspace** hides all windows of the current desktop and opens an empty window on another. Use **Rename workspace** to give it a local name. The **Switch to** commands in the palette and workspace menu use that name. Switching back restores the windows, active tabs and splits. Changing desktops leaves the project checkout alone.
 
 Drag a sidebar row outside the window and release to move the tab into its own native window on the same desktop. The row menu offers **Move to new window** and destinations on this desktop. Move the session once, preserving its ID and state. If it was tiled, expand its former partner. A drag inside the work area is a separate gesture for tiling.
 
-When a window closes, keep its sessions reachable from another window on the same desktop. If this is its last window and another desktop exists, switch desktops and retain the occupied workspace for return. An empty workspace can disappear. Never move sessions into another workspace implicitly. Quitting checks for dirty files across all desktops.
+On Linux, `Ctrl+Q` and `Ctrl+Shift+Q` close the focused native window. Keep its sessions reachable from another window on the same desktop. If this is its last window and another desktop exists, switch desktops and retain the occupied workspace for return. An empty workspace can disappear. Never move sessions into another workspace implicitly. Choose **Quit BloodOS** in the command palette or workspace menu to check for dirty files and exit all desktops.
+
+Show the active host and access level in the workspace menu. Keep the checkout path and [local recovery details](../README.md#recovery-and-privacy) available there. After a restart, signal recovered drafts and let the user review them before sending or saving. If recovery is unavailable, explain why. On a conflict, offer **View disk** and **View draft**. Choosing **Keep draft** still requires an explicit save.
 
 ## Sidebar grouping
 
@@ -27,11 +29,17 @@ Offer **Group by app** and **Ungroup sessions** to switch between grouped and fl
 - The BloodEdit heading offers **Open file**. Selecting an open path in this window focuses its existing tab. Other paths open an editor session. Cancelling the picker creates none. Untitled editor buffers are outside the MVP.
 - A heading only arranges rows. Changing grouping or collapsing a heading preserves the selected session, pane layout and running work. It never creates or closes sessions.
 
+Focus a session row and press `F2`, or choose **Rename session**. The alias affects the sidebar and switcher on this device. The underlying file, thread, process or page keeps its identity. Clear the name to restore the live title. Recovery checkpoints include explicit names.
+
+Drag a row within the sidebar to reposition it. Use `Ctrl+Shift+Up` or `Ctrl+Shift+Down` to move a focused row by one place. In grouped mode, movement stays inside that app's group. To search all open tabs, press `Ctrl+Shift+K` and enter an alias, title, app, workspace or window name. Selecting a result activates its original window, even on a hidden desktop.
+
 ## Vertical tabs and tiling
 
-With no project, offer **Open project**. In an empty workspace, offer **New chat**, **Open file**, **New terminal** and **New web tab**. Files, terminals and web pages open without creating a conversation or running an agent. For example, the **Importer** workspace in the flat list could show four sibling rows named **Fix import**, **main.blood**, **Terminal 1** and **localhost:3000**.
+In an empty workspace, offer **New chat**, **Open file**, **New terminal** and **New web tab**. Files, terminals and web pages open without creating a conversation or running an agent. For example, the **Importer** workspace could show four sibling rows named **Fix import**, **main.blood**, **Terminal 1** and **localhost:3000**.
 
 Every **New** action in the current workspace immediately adds and selects a fresh session. Press **New chat** three times to get three sibling rows, each with its own history, draft and scroll position. Skip any intermediate app manager or session picker. Selecting an existing row returns to that session. **Open file** targets the selected path.
+
+Use `Ctrl+O` to find a file by name. `Ctrl+Shift+F` searches saved project files for literal text. Selecting a hit opens or focuses its editor in the current window. Preserve the draft when the file is already open. If the original match moved, jump only when its new position is unambiguous. `Ctrl+F` searches the open buffer, including unsaved edits.
 
 Each sidebar tab points to an app session. Windows and tiles reference session IDs for placement. Ten distinct chats arranged five per window are still ten peer app sessions. Moving a tab between windows, tiling it or restoring a layout reuses its session and leaves the running work intact.
 
@@ -59,13 +67,13 @@ Every web page gets a dedicated row in the vertical sidebar. Opening or selectin
 
 **Let an agent open a page.** While you edit a file, an agent can request `browser.open` for the running development server. A native request names the agent, requesting thread, origin and destination. Offer **Open only**, **Open and read**, **Open and control** and **Deny**. On approval, add a row such as **localhost:3000** to the workspace. If **Browser** is collapsed, update its count and attention indicators in place. The row’s details can show **Opened by Fix import**. Keep the current selection, typing focus and pane arrangement.
 
-With control granted, the agent can immediately drive the [same live WebView](browser.md) in the background. Ordinary actions within the grant need no further prompts. Select the sidebar row to watch the same page without reloading it.
+With control granted, the agent can immediately drive the [same live WebView](browser.md) in the background. Ordinary actions within the grant need no further prompts. Select the sidebar row to watch the same page without reloading it. To [share an existing page](browser.md#share-a-page-you-already-opened), choose the tab in the native picker and review its origin before granting access to that document.
 
 **Return to work.** After viewing an untiled page, selecting the previous tab or closing that page restores the original single view or pair, divider, focus, draft, caret and scroll position. Preserve replies that streamed while the page was active. Keep the same WebView, history and form state across tiling, resizing and untile.
 
 Keep navigation, the committed origin and a **Local** or **Forwarded** destination with host and port in the tab’s native header. Derive these labels from the client’s navigation and forwarding state. A page title never identifies a trusted destination.
 
-- **Supervise.** Mark active agent access on the sidebar row. Expose the agent’s name, access level, **Pause** and **Revoke** without selecting the page. If the row is out of sight, including in full screen, keep a compact native activity control visible with the same actions. Prevent page content from drawing over these controls or intercepting their input.
+- **Supervise.** Open **Agent access** from the sidebar or command palette. Show the run, host, target and access level. **Pause**, **Resume** and **Revoke** work without selecting the page. Keep the palette available when the sidebar is hidden or another app is full screen. Prevent page content from drawing over these controls or intercepting their input.
 - **Take over.** Pause observation and input before the user intervenes in the page or signs in. Wait for explicit resumption. Changing origin, stopping the agent, closing the page or detaching the client ends agent access. Restoring a layout or reconnecting must never restart control automatically.
 - **Contain.** Clip the WebView to its assigned bounds on resize. Keep shell shortcuts and the full-screen exit available while the page has focus. If a native overlay cannot cover the WebView reliably, hide it while the overlay is open. Verify local PNG captures include the visible page and shell controls. Report a capture failure if the page is missing.
 
@@ -75,24 +83,28 @@ Use the [OpenCode sidebar](https://github.com/anomalyco/opencode/blob/32db84ebf4
 
 Use [Inter](https://github.com/anomalyco/opencode/blob/32db84ebf43ebc1ff76cfed6befc461e0f50f9cd/packages/desktop/crates/opencode-ui/src/style.rs#L18-L26) at 13/16 pt for controls, weight 440 for normal labels and 530 for emphasis. Use 12/16 for metadata, 14/22.4 for replies and [IBM Plex Mono](https://github.com/anomalyco/opencode/blob/32db84ebf43ebc1ff76cfed6befc461e0f50f9cd/packages/desktop/crates/opencode-ui/src/style.rs#L87) at 13/20 for code. Measure the actual monospace font before sizing terminal cells.
 
-Map [OpenCode’s desktop theme](https://github.com/anomalyco/opencode/blob/32db84ebf43ebc1ff76cfed6befc461e0f50f9cd/packages/desktop/apps/desktop/assets/theme.json) onto BloodCode’s existing semantic roles. Follow the device appearance initially. Switch every pane together.
+Map [OpenCode’s desktop theme](https://github.com/anomalyco/opencode/blob/32db84ebf43ebc1ff76cfed6befc461e0f50f9cd/packages/desktop/apps/desktop/assets/theme.json) onto native [BloodOS theme roles](../desktop/src/widgets.blood). The preview starts dark on first launch. Choose **Use light theme** in the palette to switch every pane together. A recovered layout keeps the chosen theme. The launch flags `--light` and `--dark` override that choice.
 
-| BloodCode role | Light | Dark |
+| Shell role | Light | Dark |
 | --- | --- | --- |
 | `Canvas`, `TerminalBackground` | `#FFFFFF` | `#161616` |
-| `Sidebar`, `Surface` | `#FAFAFA` | `#242424` |
-| `SurfaceRaised`, `SidebarRowSelected` | `#F2F2F2` | `#2E2E2E` |
+| `Sidebar` | `#FAFAFA` | `#080808` |
+| `Surface` | `#FAFAFA` | `#242424` |
+| `SurfaceRaised` | `#F2F2F2` | `#2E2E2E` |
+| Selected sidebar row | `#F0F0F0` | `#212121` |
 | `Text`, `TerminalForeground` | `#161616` | `#FAFAFA` |
 | `TextMuted` | `#5C5C5C` | `#AEAEAE` |
 | `Accent` fill | `#3B5CF6` | `#3B5CF6` |
-| `Focus` | `#7698FD` | `#A2BCFF` |
-| `Border` | Black at 10% | White at 10% |
+| `Focus` accent | `#3B5CF6` | `#A2BCFF` |
+| Panel border | `#DCDCDC` | `#303030` |
 
 Use [Hex’s display-scale hairlines](https://github.com/anomalyco/hex/blob/db19cec90a3f45c548ab5104fa70ba1e5fccedad/src/rune_ui/controls/paint.rs#L35-L52) for one-physical-pixel dividers. For compact controls, use [Anomaly’s Workspace profile](https://github.com/anomalyco/anomaly-rune-ui/blob/305438003cf5aa693937a90515872eba1b53c4e8/crates/anomaly-rune-ui/src/theme/profiles.rs#L52-L73) with 30 pt rows, 16 pt icons and 4 pt navigation gaps.
 
 ## Interaction checks
 
-Keep a visible focus ring and accessible names for icon buttons. Reserve `F6` and `Shift+F6` to cycle regions, `F11` to toggle full screen and `Ctrl+Shift+P` to open the command palette from any pane. Include **Show sidebar** in the palette, leaving full screen when needed. In the sidebar, arrow keys navigate, `Enter` activates a row and `Shift+F10` opens its menu. Pass local bindings through in BloodEdit and Terminal, including `Ctrl+K`, `Ctrl+C` and `Esc`. An open dialog owns its keys and restores focus on dismissal.
+Keep a visible focus ring and accessible names for icon buttons. `F6` and `Shift+F6` cycle between the sidebar, visible panes, Browser address field and loaded page. `Ctrl+Tab` and `Ctrl+Shift+Tab` select another session in this window. `F11` toggles full screen and `Ctrl+Shift+P` opens the command palette. Include **Show sidebar** in the palette, leaving full screen when needed.
+
+In the sidebar, arrow keys move focus, `Enter` activates a row and `Shift+F10` opens its menu. Pass local bindings through in BloodEdit and Terminal, including `Ctrl+K`, `Ctrl+C` and `Esc`. An open dialog owns its keys and restores focus on dismissal.
 
 Before any remote terminal paste, show the host, checkout and target terminal with **Paste** and **Cancel**. Keep this confirmation visible even in full screen. Also confirm multiline text or control characters in local terminals. Cancelling must send zero input bytes.
 

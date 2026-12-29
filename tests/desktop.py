@@ -1,4 +1,5 @@
 """Integration smoke for scripts/test-desktop. All keyboard input goes to its private X server."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -309,7 +310,8 @@ def stop_service():
             pass
 
 
-def main(scenario=scenario, preview=Preview):
+@contextmanager
+def workspace(preview=Preview):
     if PROJECT.parent != Path.home().parent or not PROJECT.parent.name.startswith("bloodos-test."):
         raise SystemExit("Run scripts/test-desktop in an isolated desktop.")
     SOURCE.write_text("Hello\n")
@@ -321,26 +323,42 @@ def main(scenario=scenario, preview=Preview):
     with HTTPServer(("127.0.0.1", 0), preview) as web, (PROOF / "log").open("w") as log:
         Thread(target=web.serve_forever, daemon=True).start()
         wm = sp.Popen(["openbox", "--sm-disable"], stdout=log, stderr=log)
-        app = None
         try:
             time.sleep(0.4)
-            start = time.monotonic()
-            app = sp.Popen([ROOT / "scripts/run", "--workspace", PROJECT], cwd=PROJECT, stdout=log, stderr=log)
-            scenario(app.pid, start, web.server_port)
-        except Exception:
-            screenshot_on_error()
-            raise
+            yield log, web.server_port
         finally:
-            if app:
-                app.terminate()
-                try:
-                    app.wait(timeout=5)
-                except sp.TimeoutExpired:
-                    app.kill()
-                    app.wait()
             stop_service()
             wm.terminate()
             wm.wait(timeout=5)
+
+
+@contextmanager
+def client(log, project=PROJECT, *args, read_only=False):
+    env = dict(os.environ)
+    if read_only:
+        env["BLOODOS_READ_ONLY"] = "1"
+    app = sp.Popen([ROOT / "scripts/run", "--workspace", project, *args],
+                   cwd=project, stdout=log, stderr=log, env=env)
+    try:
+        yield app
+    except Exception:
+        screenshot_on_error()
+        raise
+    finally:
+        if app.poll() is None:
+            app.terminate()
+            try:
+                app.wait(timeout=5)
+            except sp.TimeoutExpired:
+                app.kill()
+                app.wait()
+
+
+def main(scenario=scenario, preview=Preview):
+    with workspace(preview) as (log, port):
+        start = time.monotonic()
+        with client(log) as app:
+            scenario(app.pid, start, port)
     print("PASS desktop smoke")
 
 

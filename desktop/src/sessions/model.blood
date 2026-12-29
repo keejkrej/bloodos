@@ -9,6 +9,8 @@ pub struct Row {
     pub id: u64
     pub kind: Kind
     pub title: str
+    /// Only a name typed by the user. The live title may be private.
+    pub alias: str = ""
     pub window: u64 = 1
     pub open: bool = true
     pub dirty: bool = false
@@ -68,8 +70,14 @@ pub fn add(mut m: Model, kind: Kind, title: str, background: bool) -> u64 {
     id
 }
 
-pub fn rename(mut m: Model, id: u64, title: str) {
-    if row_index(m, id) is .Some(i) { m.rows[i].title = title.clone() }
+pub fn rename(mut m: Model, id: u64, title: str, explicit: bool = false) {
+    let i = row_index(m, id) ?? return
+    if explicit { m.rows[i].alias = title.clone() }
+    else { m.rows[i].title = title.clone() }
+}
+
+pub fn Row.label(r: Row) -> str {
+    if r.alias == "" { r.title.clone() } else { r.alias.clone() }
 }
 
 pub fn set_dirty(mut m: Model, id: u64, dirty: bool) {

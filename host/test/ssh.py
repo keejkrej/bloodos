@@ -1,0 +1,273 @@
+"""Optional real OpenSSH smoke, driven by scripts/test-desktop --ssh."""
+import base64
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import pwd
+import shutil
+import signal
+import socket
+import subprocess as sp
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
+import desktop as ui
+from project_search import find, selected
+
+LAB = Path.home().parent
+DEV = LAB / "devbox"
+CHECKOUT = DEV / "checkout"
+ALIAS = "bloodos-fixture"
+SSH = Path("/usr/bin/ssh")
+SSHD = Path("/usr/sbin/sshd")
+FORWARDS = []
+COLOR = (40, 84, 67)
+
+
+class Preview(ui.Preview):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path != "/check":
+            self.send_error(404)
+            return
+        FORWARDS.append(self.headers["Host"])
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(b"""<!doctype html><title>Remote preview</title>
+            <style>body{background:#285443;color:white;font:18px sans-serif;padding:2em}</style>
+            <h1>On the devbox</h1><p>Reached through the SSH forward.</p>""")
+
+
+def executable(path, body):
+    path.write_text("#!/bin/sh\nset -eu\n" + body)
+    path.chmod(0o700)
+
+
+@contextmanager
+def authorization_dir():
+    # StrictModes checks each parent through the account home. Place only
+    # the fixture public key here. Never read or edit ~/.ssh.
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    try:
+        if home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o022:
+            raise SystemExit("OpenSSH requires a user-owned home without group or public write access.")
+        directory = TemporaryDirectory(prefix=".bloodos-test-ssh-", dir=home)
+    except OSError as error:
+        raise SystemExit("Cannot create the temporary public-key directory in the account home.") from error
+    with directory as path:
+        yield Path(path)
+    assert not Path(path).exists()
+
+
+@contextmanager
+def devbox(log, preview, keys):
+    if os.getuid() == 0 or not SSHD.is_file() or not SSH.is_file() or not shutil.which("ssh-keygen"):
+        raise SystemExit("Run as a regular user with OpenSSH client and server installed.")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    if LAB.stat().st_uid != os.getuid() or LAB.stat().st_mode & 0o077:
+        raise SystemExit("Expected a private test directory owned by this user.")
+    DEV.mkdir(mode=0o700)
+    CHECKOUT.mkdir()
+    (CHECKOUT / "remote.txt").write_text("Devbox only\nOregano fixture\n")
+    sp.run(["git", "init", "-q"], cwd=CHECKOUT, check=True)
+    sp.run(["git", "add", "remote.txt"], cwd=CHECKOUT, check=True)
+    sp.run(["git", "-c", "user.name=Smoke", "-c", "user.email=smoke@example.invalid",
+            "commit", "-qm", "Remote fixture"], cwd=CHECKOUT, check=True)
+    install = DEV / ".local/share/bloodos"
+    install.mkdir(parents=True)
+    shutil.copytree(ui.ROOT / "out/host", install / "host")
+    (install / "bloodcode").symlink_to(ui.ROOT / "out/bloodcode")
+    (DEV / "ssh-preview").write_text(f"http://localhost:{preview}/check")
+    for name in ["server", "client"]:
+        sp.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", LAB / name], check=True)
+    (LAB / "known").write_text(f"[127.0.0.1]:{port} " + (LAB / "server.pub").read_text())
+    shutil.copyfile(LAB / "client.pub", keys / "client.pub")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    (LAB / "client.conf").write_text(f"""Host {ALIAS}
+    HostName 127.0.0.1
+    Port {port}
+    User {user}
+    IdentityFile {LAB}/client
+    IdentityAgent none
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    UserKnownHostsFile {LAB}/known
+    GlobalKnownHostsFile /dev/null
+    UpdateHostKeys no
+""")
+    # Keep both ends away from user ssh config, provider accounts and services.
+    executable(LAB / "bin/ssh", f'exec {SSH} -F {LAB}/client.conf "$@"\n')
+    # Simulate the same requested checkout path on two machines. Only the
+    # fixture SSH command resolves that path to the separate devbox tree.
+    requested = base64.urlsafe_b64encode(os.fsencode(ui.PROJECT)).decode().rstrip("=")
+    encoded = base64.urlsafe_b64encode(os.fsencode(CHECKOUT)).decode().rstrip("=")
+    command = f"exec node ~/.local/share/bloodos/host/client.mjs --remote-root {requested}"
+    # Observe the real relay's input without retaining any request contents.
+    (DEV / "observe.mjs").write_text("""
+import { writeFileSync } from "node:fs"
+import { createInterface } from "node:readline"
+
+createInterface({ input: process.stdin }).on("line", line => {
+    const { op, query, path } = JSON.parse(line)
+    if (op === "file.searchContents" && query === "oregano") writeFileSync("searched", "")
+    if (op === "file.read" && path === "remote.txt") writeFileSync("read", "")
+})
+""")
+    executable(LAB / "relay", f'''cd {DEV}
+[ "$HOME" = "{DEV}" ]
+[ "$SSH_ORIGINAL_COMMAND" = "{command}" ]
+exec env -i HOME={DEV} USER=fixture LOGNAME=fixture PATH={LAB}/bin:/usr/bin:/bin \\
+  BLOODOS_HOME={DEV}/state BLOODOS_MODEL=stand-in LANG=C.UTF-8 SHELL=/bin/bash \\
+  node --import ./observe.mjs {install}/host/client.mjs --remote-root {encoded}
+''')
+    (LAB / "server.conf").write_text(f"""ListenAddress 127.0.0.1
+Port {port}
+LogLevel ERROR
+PidFile {LAB}/sshd.pid
+HostKey {LAB}/server
+AuthorizedKeysFile {keys.name}/client.pub
+StrictModes yes
+AllowUsers {user}
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+PermitUserRC no
+PermitTTY no
+AllowAgentForwarding no
+AllowTcpForwarding local
+PermitOpen 127.0.0.1:{preview}
+AllowStreamLocalForwarding no
+SetEnv HOME={DEV} BASH_ENV=/dev/null ENV=/dev/null
+ForceCommand {LAB}/relay
+""")
+    daemon = sp.Popen([SSHD, "-D", "-e", "-f", LAB / "server.conf"], stderr=log)
+    try:
+        def listening():
+            if daemon.poll() is not None:
+                raise RuntimeError("Private sshd exited. Check the evidence log for local OpenSSH requirements.")
+            return (LAB / "sshd.pid").exists()
+        ui.wait("private loopback SSH daemon", listening, timeout=4)
+        os.environ.update(BLOODOS_SSH=ALIAS, BLOODOS_FORWARD_PORT=str(preview))
+        yield
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+            daemon.wait(timeout=4)
+        local = ui.STATE
+        ui.STATE = DEV / "state"
+        try:
+            processes = [json.loads(p.read_text())["pid"] for p in
+                         ui.STATE.glob("workspaces/*/userdata/server-runtime.json")]
+            ui.stop_service()
+            ui.wait("remote service teardown", lambda: not any(
+                Path(f"/proc/{pid}/exe").exists() for pid in processes), timeout=5)
+        finally:
+            ui.STATE = local
+
+
+def check_persistence(log):
+    request = dict(id=1, op="sessions.list")
+    p = sp.run(["node", ui.ROOT / "out/host/client.mjs", "--workspace", ui.PROJECT],
+               input=json.dumps(request) + "\n", text=True, stdout=sp.PIPE, stderr=log, timeout=20)
+    rows = [json.loads(line) for line in p.stdout.splitlines()]
+    assert rows and rows[0].get("workspace") == str(CHECKOUT), "Remote checkout not confirmed"
+    assert rows[1]["event"] == "agent.forward" and rows[1]["localPort"] != rows[1]["remotePort"]
+    assert rows[1]["remotePort"] == int(os.environ["BLOODOS_FORWARD_PORT"])
+    assert len(rows[2]["chats"]) == 1 and rows[2]["chats"][0]["session"]
+    assert any((DEV / "state").glob("workspaces/*/userdata/server-runtime.json"))
+    assert not any(ui.STATE.glob("workspaces/*/userdata/server-runtime.json"))
+    print("PASS fresh OpenSSH connection recovered the remote chat, service state only on devbox")
+
+
+def transport(pid):
+    for child in ui.family(pid):
+        try:
+            if not Path(f"/proc/{child}/exe").samefile(SSH):
+                continue
+            args = Path(f"/proc/{child}/cmdline").read_bytes().decode().split("\0")
+            if ALIAS in args and str(LAB / "client.conf") in args and "-L" in args:
+                return child, int(args[args.index("-L") + 1].split(":")[1])
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+
+
+def desktop(app):
+    w = ui.wait("BloodOS", lambda: next(iter(ui.windows()), None))
+    ui.focus(w)
+    pid, local = ui.wait("SSH connection", lambda: transport(app.pid))
+    ui.wait("remote host ready", lambda: any((DEV / "state").glob("workspaces/*/userdata/secrets/bloodos-operator.json")))
+    time.sleep(.65)
+    assert Path(f"/proc/{app.pid}/cwd").samefile(ui.PROJECT) and not ui.PROJECT.samefile(CHECKOUT)
+    assert not (ui.PROJECT / "remote.txt").exists()
+    find(w, "oregano", "00-devbox-search")
+    selected(b"Oregano")
+    ui.check_clipboard((CHECKOUT / "remote.txt").read_bytes())
+    assert (DEV / "searched").exists() and (DEV / "read").exists(), "Search or read bypassed the SSH relay"
+    print("PASS fixture SSH relay received native search and read for devbox-only file")
+    ui.key("ctrl+n")
+    time.sleep(.35)
+    ui.type_text("Verify the workspace service")
+    ui.key("Return")
+    ui.wait("offline provider request", lambda: (DEV / "request").exists())
+    time.sleep(.55)
+    ui.evidence(w, "01-remote-grant")
+    ui.x("mousemove", "--window", w, 799, 340, "click", 1)
+    ui.wait("granted preview observation", lambda: (DEV / "verified").exists())
+    ui.command("Remote preview")
+    visible = lambda: ui.screen(w).getpixel((850, 600)) == COLOR
+    ui.wait("forwarded WebKit page", visible)
+    assert FORWARDS == [f"127.0.0.1:{local}"]
+    # The sidebar status dot and access indicator have the same active color.
+    granted = ui.evidence(w, "02-forwarded")
+    indicator = granted.getpixel((27, 728))
+    assert indicator[1] > 170 and indicator == granted.getpixel((27, 756))
+    ui.key("ctrl+l")
+    time.sleep(.25)
+    ui.check_clipboard((DEV / "ssh-preview").read_bytes())
+    assert transport(app.pid) == (pid, local)
+    os.kill(pid, signal.SIGTERM)
+    ui.wait("forward loss removes WebKit page", lambda: not visible())
+    time.sleep(.4)
+    lost = ui.evidence(w, "03-disconnected")
+    assert lost.getpixel((27, 728)) != indicator
+    ui.command("Agent access")
+    ui.evidence(w, "04-revoked")
+    ui.key("Escape")
+    ui.command("Reconnect workspace")
+    other, mapped = ui.wait("replacement connection", lambda: transport(app.pid))
+    assert other != pid
+    ui.wait("restored remote host", lambda: ui.screen(w).getpixel((27, 756)) == indicator)
+    time.sleep(.65)
+    assert not visible() and len(FORWARDS) == 1, "Replayed a retired preview"
+    restored = ui.evidence(w, "05-reconnected")
+    assert restored.getpixel((27, 728)) == lost.getpixel((27, 728))
+    assert restored.getpixel((27, 756)) == indicator
+    ui.key("ctrl+t")
+    time.sleep(.35)
+    ui.type_text((DEV / "ssh-preview").read_text())
+    ui.key("Return")
+    ui.wait("explicit reopen", visible)
+    assert FORWARDS == [f"127.0.0.1:{local}", f"127.0.0.1:{mapped}"]
+    ui.evidence(w, "06-reopened")
+    (DEV / "release").touch()
+    ui.wait("offline provider finished on devbox", lambda: "The stand-in ran its command (one two)." in
+            (DEV / "stand-in.log").read_text())
+    print("PASS granted WebKit preview via OpenSSH, disconnect, no replay, explicit reopen")
+    return other
+
+
+with ui.workspace(Preview) as (log, port), authorization_dir() as keys, devbox(log, port, keys):
+    with ui.client(log, ui.PROJECT) as app:
+        client = desktop(app)
+    ui.wait("desktop SSH teardown", lambda: not Path(f"/proc/{client}/exe").exists(), timeout=5)
+    check_persistence(log)
+print("PASS private SSH daemon, desktop transport, remote service and public key cleaned up")

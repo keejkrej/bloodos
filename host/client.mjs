@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 // Each shell owns one of these relays. Exiting it drops subscriptions only.
+import { active, chatState, chatStream, selectModel } from "./chat.mjs"
+import { isSearch, search } from "./search.mjs"
 import { devices } from "./device.mjs"
 import { randomUUID } from "node:crypto"
 import { spawn } from "node:child_process"
@@ -23,6 +25,7 @@ const emit = message => {
     process.stdout.write(line + "\n")
 }
 const fail = error => {
+    if (process.stdout.writableEnded) return
     const reason = error?.publicCode ? error.message : "Could not connect to the BloodCode workspace service."
     process.stdout.end(JSON.stringify({ event: "disconnected", error: reason }) + "\n", () => process.exit(1))
 }
@@ -34,7 +37,8 @@ async function remote(target, path) {
         throw fault("invalid_remote", "Use an SSH host alias and an absolute remote workspace path.")
     const remotePort = Number(env.BLOODOS_FORWARD_PORT || 0)
     const args = ["-T", "-S", "none", "-oControlMaster=no", "-oControlPersist=no",
-        "-oStrictHostKeyChecking=yes", "-oBatchMode=yes", "-oForwardAgent=no", "-oForwardX11=no"]
+        "-oStrictHostKeyChecking=yes", "-oBatchMode=yes", "-oForwardAgent=no", "-oForwardX11=no",
+        "-oConnectTimeout=12", "-oConnectionAttempts=1", "-oServerAliveInterval=15", "-oServerAliveCountMax=2"]
     let localPort = 0
     if (env.BLOODOS_FORWARD_PORT) {
         if (!/^[1-9]\d{0,4}$/.test(env.BLOODOS_FORWARD_PORT) || remotePort > 65535)
@@ -55,9 +59,14 @@ async function remote(target, path) {
     process.on("exit", () => { if (child.exitCode == null) child.kill() })
     process.on("SIGTERM", () => process.exit())
     child.stdin.on("error", () => {})
-    process.stdin.pipe(child.stdin)
-    process.stdin.on("end", () => child.kill())
     child.on("error", () => fail(fault("ssh_missing", "Could not start SSH.")))
+    // ConnectTimeout covers SSH setup, but not a remote startup file or
+    // service that never announces the checkout. Never forward a request
+    // before the remote relay confirms its identity and effective access.
+    const startup = setTimeout(() => {
+        child.kill()
+        fail(fault("ssh_timeout", "SSH setup timed out. Check the remote shell and BloodOS host."))
+    }, 60_000)
     let ready = false
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
     for await (const line of lines) {
@@ -65,12 +74,23 @@ async function remote(target, path) {
         let msg
         try { msg = JSON.parse(line) }
         catch { throw fault("ssh_output", "Unexpected SSH output. Check the remote shell startup files.") }
+        if (!msg || typeof msg !== "object" || Array.isArray(msg))
+            throw fault("ssh_output", "Unexpected SSH output. Check the remote shell startup files.")
         if (msg.event === "agent.forward") continue
-        emit(msg)
-        if (!ready && msg.event === "ready") {
-            ready = true
-            if (localPort) emit({ event: "agent.forward", localPort, remotePort })
+        if (msg.event === "disconnected") {
+            if (ready && localPort) emit({ event: "agent.forward", localPort: 0, remotePort: 0 })
+            throw fault("ssh_ended", typeof msg.error === "string" && msg.error ? msg.error.slice(0, 2048) : "Remote workspace disconnected.")
         }
+        if (!ready || msg.event === "ready") {
+            if (ready || msg.event !== "ready" || typeof msg.workspace !== "string" || !isAbsolute(msg.workspace)
+                || typeof msg.readOnly !== "boolean" || (readOnly && !msg.readOnly))
+                throw fault("ssh_handshake", "Unexpected workspace handshake. Install the matching BloodOS host.")
+            clearTimeout(startup)
+            ready = true
+            emit(msg)
+            if (localPort) emit({ event: "agent.forward", localPort, remotePort })
+            process.stdin.pipe(child.stdin)
+        } else emit(msg)
     }
     if (ready && localPort) emit({ event: "agent.forward", localPort: 0, remotePort: 0 })
     throw fault("ssh_ended", ready ? "SSH connection ended." :
@@ -84,37 +104,7 @@ const text = value => {
         throw fault("invalid_text", "Expected valid UTF-8 text.")
     return value
 }
-const allowedRead = new Set(["sessions.list", "file.read", "file.search", "chat.attach", "chat.detach", "chat.diff"])
-const active = run => !["failed", "completed", "interrupted", "cancelled"].includes(run.status)
-function chatState(session, t) {
-    const messages = [], approvals = []
-    let budget = 256 * 1024
-    for (const item of t.turnItems.toReversed()) {
-        if (item.type === "approval_request" && ["pending", "running", "waiting"].includes(item.status)) {
-            approvals.push({ requestId: item.requestId,
-                title: [item.requestKind, item.prompt || item.reason].filter(Boolean).join(" · ") || "Permission requested" })
-        }
-        if (!budget || messages.length >= 250) continue
-        let role = "tool", body
-        switch (item.type) {
-            case "assistant_message": role = "assistant"; body = item.text; break
-            case "user_message": role = "user"; body = item.text; break
-            case "command_execution": body = [item.input, item.output].filter(Boolean).join("\n"); break
-            case "file_change": body = [item.fileName, item.diffStr].filter(Boolean).join("\n"); break
-            case "dynamic_tool": body = item.title || item.toolName; break
-            case "error": body = item.failure?.message; break
-            case "system_notice": body = item.message; break
-            case "proposed_plan": body = item.markdown; break
-        }
-        if (!body) continue
-        const part = body.slice(-Math.min(budget, role === "tool" ? 8192 : budget))
-        messages.push({ role, text: part })
-        budget -= part.length
-    }
-    const last = t.runs.reduce((a, b) => a && a.ordinal > b.ordinal ? a : b, null)
-    const status = t.runs.some(active) ? "running" : last?.status === "failed" ? "failed" : "idle"
-    return { event: "chat.state", session, status, messages: messages.reverse(), approvals }
-}
+const allowedRead = new Set(["sessions.list", "file.read", "file.search", "file.searchContents", "chat.attach", "chat.detach", "chat.diff"])
 
 async function serve(workspace) {
     if (typeof WebSocket !== "function") throw fault("missing_runtime", "Install Node.js 22.4 or newer.")
@@ -127,17 +117,26 @@ async function serve(workspace) {
     const privateDir = join(serviceHome(root), "..", "..")
     const inside = (base, target) => !/^\.\.(\/|$)/.test(relative(base, target))
     if (inside(privateDir, root)) throw fault("invalid_workspace", "Choose a workspace outside the BloodOS state directory.")
-    const { call, snapshot, subscribe } = await connect(root, readOnly, () => process.exit(1), process.stdout)
+    const { call, snapshot, subscribe } = await connect(root, readOnly,
+        () => fail(fault("service_ended", "BloodCode disconnected. Reconnect to refresh this workspace.")), process.stdout)
+    const state = realpathSync(privateDir)
+    if (inside(state, root)) throw fault("invalid_workspace", "Choose a workspace outside the BloodOS state directory.")
     const projectId = "bloodos-" + sha(root).slice(0, 24)
     if (!readOnly) await call("projects.mutate", {
         type: "project.create", commandId: projectId, projectId, workspaceRoot: root, title: basename(root) || "Workspace",
     })
     const terms = new Map(), chats = new Map()
-    const projection = async threadId => {
-        const t = await call("orchestration.getThreadProjection", { threadId })
-        if (t.thread.projectId !== projectId || t.thread.worktreePath || t.thread.deletedAt)
+    const checked = (threadId, t) => {
+        if (t?.thread?.id !== threadId || t.thread.projectId !== projectId || t.thread.worktreePath || t.thread.deletedAt)
             throw fault("wrong_project", "Chat does not belong to this checkout.")
         return t
+    }
+    const projection = async threadId => checked(threadId, await call("orchestration.getThreadProjection", { threadId }))
+    const threadWindow = threadId => ({ threadId, acceptBoundedSnapshot: true, acceptHistoryGap: true })
+    const history = async threadId => {
+        const { projection: t, snapshotSequence } = await snapshot("orchestration.subscribeThread", threadWindow(threadId))
+        if (!Number.isSafeInteger(snapshotSequence)) throw fault("bad_snapshot", "Could not read the conversation snapshot.")
+        return { t: checked(threadId, t), snapshotSequence }
     }
     const device = devices(serviceHome(root), projection, emit)
     const dispatch = (type, threadId, args) => call("orchestration.dispatchCommand", {
@@ -147,48 +146,64 @@ async function serve(workspace) {
         const { snapshot: shell } = await snapshot("orchestration.subscribeShell")
         return shell.threads.filter(t => t.projectId === projectId && !t.worktreePath && validSession(t.id))
     }
-    function watch(session) {
-        if (chats.has(session)) return
+    function watch(session, incremental, initial) {
+        const existing = chats.get(session)
+        if (existing) {
+            if (initial) existing.publish(initial, true, incremental)
+            return
+        }
+        const stream = chatStream(emit, incremental)
         let timer, busy = false, dirty = false
+        let newest = -1, state
+        const publish = ({ t, snapshotSequence }, reset, enable) => {
+            // A reattach can finish while an earlier refresh is in flight.
+            if (snapshotSequence > newest) {
+                newest = snapshotSequence
+                device.update(session, t)
+                state = chatState(session, t)
+            } else if (!reset) return
+            stream(state, reset, enable)
+        }
         const refresh = async () => {
             if (busy) { dirty = true; return }
             busy = true
             dirty = false
             try {
-                const t = await projection(session)
-                if (chats.get(session) === stop) {
-                    device.update(session, t)
-                    emit(chatState(session, t))
-                }
+                const frame = await history(session)
+                if (chats.get(session) === entry) publish(frame)
             } catch (e) { lost(e) }
             finally {
                 busy = false
-                if (dirty && chats.get(session) === stop) schedule()
+                if (dirty && chats.get(session) === entry) schedule()
             }
         }
         const schedule = () => {
             if (!timer) timer = setTimeout(() => { timer = null; refresh() }, 60)
         }
         const lost = error => {
-            if (chats.get(session) !== stop) return
+            if (chats.get(session) !== entry) return
             stop()
             emit({ event: "chat.error", session, error: error?.publicCode === "too_large" ?
                 error.message : "Chat subscription ended. Reattach to refresh." })
         }
-        const cancel = subscribe("orchestration.subscribeThread", { threadId: session }, schedule, lost)
+        const cancel = subscribe("orchestration.subscribeThread", threadWindow(session), change => {
+            if (change.kind !== "snapshot" || change.snapshotSequence > newest) schedule()
+        }, lost)
         const stop = () => { clearTimeout(timer); cancel(); chats.delete(session); device.stop(session) }
-        chats.set(session, stop)
+        const entry = { publish, stop }
+        chats.set(session, entry)
+        if (initial) publish(initial, true)
     }
+    // A provider can take seconds to answer. Share one probe across chats
+    // while continuing to service file and terminal requests.
+    const sending = new Map()
+    let checking
     async function model() {
-        const instanceId = env.BLOODOS_PROVIDER || "codex"
-        const { providers } = await call("server.refreshProviders")
-        const provider = providers.find(p => p.instanceId === instanceId && p.enabled)
-        if (!provider || provider.status !== "ready" || provider.auth?.status === "unauthenticated")
-            throw fault("provider_unavailable", `Install and sign in to ${instanceId} on the workspace host.`)
-        const models = provider.models.filter(m => !m.hidden)
-        const model = env.BLOODOS_MODEL || (models.find(m => m.isDefault) || models[0])?.slug
-        if (!model) throw fault("model_unavailable", "Set BLOODOS_MODEL to a model available on this host.")
-        return { instanceId, model }
+        checking ??= call("server.refreshProviders", { fresh: true }).finally(() => { checking = undefined })
+        let snapshot
+        try { snapshot = await checking }
+        catch { throw fault("provider_unavailable", "Provider check failed. Verify the CLI on the workspace host.") }
+        return selectModel(snapshot.providers, env.BLOODOS_PROVIDER || "codex", env.BLOODOS_MODEL)
     }
     function filePath(path) {
         if (!text(path) || isAbsolute(path) || path.split("/").includes(".."))
@@ -199,17 +214,20 @@ async function serve(workspace) {
             actual = realpathSync(named)
             info = statSync(actual)
         } catch { throw fault("missing_file", "Workspace file is unavailable.") }
-        if (!inside(root, actual) || inside(privateDir, actual))
+        if (!inside(root, actual) || inside(state, actual))
             throw fault("resolved_path_outside_root", "File resolves outside the workspace or inside private state.")
         if (!info.isFile()) throw fault("path_not_file", "Choose a regular file.")
         return { cwd: root, relativePath: path }
     }
-    async function handle(r) {
-        const { session, op, path } = r
+    function validate(r) {
+        const { session, op } = r
         if (["cwd", "workspace", "root"].some(key => r[key] != null && r[key] !== root))
             throw fault("wrong_project", "Request targets another checkout.")
         if (readOnly && !allowedRead.has(op)) throw fault("read_only", "This connection is read-only.")
         if (/^(chat|terminal)\./.test(op) && !validSession(session)) throw fault("invalid_session", "Invalid session ID.")
+    }
+    async function handle(r) {
+        const { session, op, path } = r
         const at = { terminalId: session, threadId: "bloodos-terminals" }
         const size = { cols: r.cols || 80, rows: r.rows || 24 }
         switch (op) {
@@ -220,10 +238,9 @@ async function serve(workspace) {
                 return { chats, terminals: terminals.filter(t => t.threadId === at.threadId && t.cwd === root &&
                     t.status === "running").map(t => ({ session: t.terminalId })) }
             }
-            case "file.search": {
-                const { entries } = await call("projects.searchEntries", { cwd: root, query: text(r.query ?? ""), limit: 100 })
-                return { paths: entries.filter(e => e.kind === "file" && !inside(privateDir, join(root, e.path))).map(e => e.path) }
-            }
+            case "file.search":
+            case "file.searchContents":
+                return search(call, root, state, op, text(r.query ?? ""))
             case "file.read": {
                 const { contents, truncated } = await call("projects.readFile", filePath(path))
                 return { path, text: contents, revision: truncated ? "" : revision(contents), truncated }
@@ -266,22 +283,25 @@ async function serve(workspace) {
             case "terminal.detach":
                 terms.get(session)?.()
                 return
-            case "chat.detach": chats.get(session)?.(); return
+            case "chat.detach": chats.get(session)?.stop(); return
             case "chat.attach":
-                emit(chatState(session, await projection(session)))
-                watch(session)
+                watch(session, r.chatDeltas === true, await history(session))
                 return
             case "chat.send": {
                 if (!text(r.text).trim()) throw fault("empty_message", "Write a message first.")
+                const pending = sending.get(session)
                 const row = (await list()).find(t => t.id === session)
                 if (row?.activeRunId) throw fault("busy", "Stop or finish the current turn before sending another.")
-                const modelSelection = row?.modelSelection || await model()
+                const modelSelection = row?.modelSelection || await Promise.race([pending.cancel.promise, model()])
+                if (!modelSelection || pending.cancelled)
+                    throw fault("send_cancelled", "Stopped before sending. Your draft is unchanged.")
+                pending.cancel = undefined
                 const sender = { createdBy: "user", creationSource: "web", modelSelection }
                 if (!row) await dispatch("thread.create", session, {
                     ...sender, projectId, title: r.text.trim().slice(0, 96), runtimeMode: "approval-required",
                     interactionMode: "default", branch: null, worktreePath: null,
                 })
-                watch(session)
+                watch(session, r.chatDeltas === true)
                 const messageId = randomUUID()
                 if (modelSelection.instanceId === "codex") await device.open(session, messageId)
                 try {
@@ -316,6 +336,9 @@ async function serve(workspace) {
         }
     }
     emit({ event: "ready", workspace: root, readOnly })
+    const report = (envelope, e) => emit({ ...envelope, ok: false, code: e.publicCode || "bad_request",
+        error: e.publicCode ? e.message.slice(0, 2048) : "Invalid host request." })
+    let searching
     const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
     for await (const line of lines) {
         if (process.stdout.writableNeedDrain) await once(process.stdout, "drain")
@@ -328,12 +351,42 @@ async function serve(workspace) {
                 session != null && (typeof session !== "string" || session.length > 128))
                 throw fault("bad_request", "Invalid request envelope.")
             envelope = { id, op, session }
-            emit({ ...envelope, ok: true, ...await handle(request) })
-        } catch (e) {
-            emit({ ...envelope, ok: false, code: e.publicCode || "bad_request",
-                error: e.publicCode ? e.message.slice(0, 2048) : "Invalid host request." })
-        }
+            validate(request)
+            const reply = async () => emit({ ...envelope, ok: true, ...await handle(request) })
+            if (isSearch(op)) {
+                if (searching) throw fault("search_busy", "A workspace search is already running.")
+                searching = reply().catch(e => report(envelope, e)).finally(() => { searching = undefined })
+            } else if (op === "chat.send" || (op.startsWith("chat.") && sending.has(session))) {
+                // Queue this chat's reads behind its send, not on the input
+                // loop. Stop can still cancel a blocked provider check.
+                let pending = sending.get(session)
+                if (op === "chat.send") {
+                    if (pending || sending.size >= 8)
+                        throw fault("busy", "Wait for pending chats before sending another prompt.")
+                    pending = { cancel: Promise.withResolvers(), done: Promise.resolve(), count: 0 }
+                    sending.set(session, pending)
+                }
+                const cancel = op === "chat.stop" && pending.cancel
+                // Reserve one slot for Stop even when reads fill the queue.
+                if (pending.count >= (op === "chat.stop" ? 16 : 15))
+                    throw fault("busy", "Too many pending requests for this chat.")
+                if (cancel) {
+                    pending.cancelled = true
+                    cancel.resolve()
+                }
+                pending.count++
+                const run = cancel ? () => emit({ ...envelope, ok: true }) : reply
+                pending.done = pending.done.then(run).catch(e => report(envelope, e)).finally(() => {
+                    if (--pending.count === 0) sending.delete(session)
+                })
+            } else await reply()
+        } catch (e) { report(envelope, e) }
     }
+    for (const pending of sending.values()) {
+        pending.cancelled = true
+        pending.cancel?.resolve()
+    }
+    await Promise.all([searching, ...Array.from(sending.values(), job => job.done)])
     process.stdout.end(() => process.exit())
 }
 

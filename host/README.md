@@ -4,51 +4,75 @@ The shell owns a small JSON-lines client. The client attaches to an independent 
 
 ## Build and check
 
-Use the repository's `scripts/build` for the whole application. The host can also be built on its own with the pinned Blood compiler, a C compiler, SQLite development libraries, Git and Node 22.4 or newer. Point `BLOODCODE_SRC` at a local copy of the Blood rewrite of BloodCode if it is outside `../bloodcode`. The build reads the exact commit pinned in `host/build`. It applies `host/codex.patch` only to a temporary archive, leaving the fork and its working changes untouched.
+Follow the [Linux build guide](../docs/toolchain.md#prerequisites) for native dependencies and Node 22.4+ with WebSocket support. Use `scripts/build` for the desktop and host together. To build just the host from the repository root, prepare the compiler first.
 
 ```sh
+scripts/setup-linux
 BLOOD_BIN="$PWD/scripts/blood" host/build
 node host/test/run.mjs
 ```
 
-The check launches the real service with a disposable user directory and Git checkout. It exercises the pinned offline provider fixture with a test approval and MCP call. No login, public URL or paid provider is involved. It also checks read-only scopes directly against the authenticated server. It stops only the fixture service.
+[The host build](build) reads the pinned commit from a matching local checkout or downloads its verified archive. Set `BLOODCODE_SRC` to require a specific Git checkout. The build applies [the Codex patch](codex.patch) in a temporary directory, verifies [the server lock](server.lock) and stages the offline provider in `out/test-only/`. The [private bundle](../docs/toolchain-packaging.md) excludes this fixture.
+
+The check launches the real service with a disposable user directory and Git checkout. It exercises an offline turn, approval and MCP call with no provider credentials. It checks read-only scopes against the authenticated server and uses a local SSH stand-in to test remote handshake failures. It stops only the fixture service.
+
+For an optional check with the real Codex CLI, run `scripts/test-codex-local` after building the host. It requires a standalone Linux `codex` binary on `PATH` (tested with 0.180.0), Bubblewrap (`bwrap`) and permission to create private user, PID and network namespaces. The script prints `SKIP` when these prerequisites are unavailable. It runs in a temporary home and checkout with only loopback networking. A local HTTP server streams two scripted Responses API replies to verify the CLI handshake, device tool discovery, model label and conversation continuity. This check uses no account, saved configuration or external model and does not verify a live provider login.
+
+For a real OpenSSH check on Linux, run `scripts/build` and then `scripts/test-desktop --ssh` as a regular user. This optional test needs the desktop smoke dependencies, `ssh`, `ssh-keygen` and a locally runnable `/usr/sbin/sshd`. The test generates temporary keys, pins the host key and starts a loopback-only daemon restricted to the fixture relay and preview port. OpenSSH keeps strict permission checks enabled. The test briefly puts the fixture public key in a private temporary directory under the current account’s home, then deletes that directory. It leaves `~/.ssh` alone. It uses separate home and state directories, a private X display and the offline provider. It checks remote search and chat persistence, verifies the WebKit forward and drops the SSH connection to check revocation and explicit reopening.
 
 ## Local and remote use
 
 Run the desktop with `scripts/run --workspace /absolute/path/to/checkout`. On the workspace machine, install and sign in to Codex for real conversations. A sign-in failure leaves editor and terminal access available. The first message uses the available default model, with `BLOODOS_MODEL` as an optional override in the host environment.
 
-For a remote checkout, put the matching `out/bloodcode` binary and `out/host/` directory in `~/.local/share/bloodos/` on the devbox. Node must be on the non-interactive SSH path. Configure a trusted SSH alias, a verified host key and key-based login. BloodOS runs the same client there via SSH stdio. The remote bearer stays on that machine. There is no local fallback on SSH failure.
+For a remote checkout, use a compatible Linux devbox. Put the matching executable at `~/.local/share/bloodos/bloodcode` and the contents of `out/host/` at `~/.local/share/bloodos/host/`. Keep the executable bit on `bloodcode`. The service needs Git, SQLite and Node on the host. A graphical session is unnecessary.
+
+Use an SSH alias with a verified host key and key-based login. The remote shell must find `node` during non-interactive login and keep standard output clear of startup messages. BloodOS runs the remote relay over SSH standard input and output. The remote bearer stays on that machine. SSH failure leaves the desktop disconnected.
 
 ```sh
 BLOODOS_SSH=devbox scripts/run --workspace /srv/src/project
 BLOODOS_SSH=devbox BLOODOS_FORWARD_PORT=3000 scripts/run --workspace /srv/src/project
 ```
 
-The second command explicitly requests a preview of the devbox service on `127.0.0.1:3000`. OpenSSH must bind a fresh device loopback port before the relay announces it. The desktop maps the specified HTTP loopback origin to that port and handles page permission. Forwarding ends with this connection. Use a dedicated alias without additional SSH config forwards. Do not expect a dev server's unrelated absolute loopback links to work through this single-port tunnel.
+The second command requests a preview of the devbox service on `127.0.0.1:3000`. Enter `http://localhost:3000` in BloodOS. The address bar keeps the devbox URL. The forwarding line identifies the device listener assigned by SSH. The same [preview mapping](../browser/README.md#remote-previews) applies to human and agent requests. If the forward changes or disconnects, BloodOS clears the affected views and revokes their grants. Reopen the preview after reconnecting.
+
+Use a dedicated alias without additional SSH config forwards. The tunnel covers one service. Absolute loopback links to other ports can fail. WebKit still loads subresources from the device.
+
+## Reconnect after a failure
+
+Open the workspace menu to check the error, resolved checkout and access level. The relay allows 12 seconds to connect over SSH and 60 seconds for the initial host handshake. Check the installed host version and SSH login, then choose **Reconnect workspace**. A changed canonical checkout requires a new launch.
+
+The desktop refreshes the session list and each attached resource before allowing changes. A missing shell stays stopped. Verify the last command, prompt or approval with the host before retrying. A lost reply can mean the host already acted. If a save was interrupted, the editor compares your draft with the reloaded file. See [conflicts and recovery](../README.md#troubleshooting).
 
 ## State and trust
 
-The default state directory is `~/.local/state/bloodos/workspaces/<sha256-of-realpath>`. Set `BLOODOS_HOME` on the workspace machine to replace the prefix above `workspaces`. Each checkout has a separate service bound to a dynamic loopback port. Its owner-only directory contains `userdata/server-runtime.json` with its PID and origin, and `userdata/secrets/` with scoped credentials. To intentionally stop a service, verify the recorded PID belongs to the expected BloodCode command and base directory before sending SIGTERM. This ends its PTYs. Restart the service after upgrading the server, changing the provider environment or switching daemon configuration.
+The default host state directory is `~/.local/state/bloodos/workspaces/<sha256-of-realpath>`. Set `BLOODOS_HOME` on the workspace machine to replace the prefix above `workspaces`. Each checkout has a separate service bound to a dynamic loopback port. Its owner-only directory contains `userdata/server-runtime.json` with its PID and origin, and `userdata/secrets/` with scoped credentials. Keep this directory private. The desktop's [device checkpoints](../README.md#recovery-and-privacy) use a separate path. The `--fresh` launch flag leaves host data untouched.
+
+To intentionally stop a service, verify the recorded PID belongs to the expected BloodCode command and base directory before sending SIGTERM. This ends its PTYs. Restart the service after upgrading the server, changing the provider environment or switching daemon configuration.
 
 The local account or authenticated SSH account owns the workspace. This is a trusted single-user design. A user with shell access can act as that account. The JSON client derives file paths from the granted root and rejects absolute, escaping and out-of-scope requests. Saves require the entire UTF-8 revision. Concurrent external writes can still race an in-place save.
 
-Use `BLOODOS_READ_ONLY=1` for a reduced-scope client. The server independently checks grants. This option does not restrict another shell under the same account. A minimal headless check after working in a checkout is
+Use `BLOODOS_READ_ONLY=1` for a reduced-scope client, locally or over SSH. The relay permits session listing, file reads and searches, chat attachments and diffs. The server independently checks grants. Other shells under the same account retain their privileges. After working in a checkout, run this headless check from the repository root.
 
 ```sh
 printf '%s\n' '{"id":1,"op":"sessions.list"}' \
   | BLOODOS_READ_ONLY=1 node out/host/client.mjs --workspace "$PWD"
 ```
 
-Once connected, send one JSON object per line. Each request carries an `id`, `op` and a `session` handle when applicable. Replies echo those fields and include `ok`, plus `code` and `error` on failure. Asynchronous events use `event`. Never replay an unacknowledged mutation automatically.
+The initial `ready` event names the canonical `workspace` and effective `readOnly` status. Send one JSON object per line. Each request carries an `id`, `op` and a `session` handle when applicable. Replies echo those fields and include `ok`, plus `code` and `error` on failure. Asynchronous events use `event`. Never replay an unacknowledged mutation automatically.
 
-- `file.search` takes `query`. `file.read` takes `path`. `file.write` also requires `text` and its base `revision`. Truncated reads have no usable revision.
+- `file.search` looks up paths. `file.searchContents` finds case-insensitive literal text in saved files. Both accept a single-line `query` of up to 512 UTF-8 bytes. The [search adapter](search.mjs) checks at most 100 results and filters symlinks, private state and common credential filenames. A content hit includes a path, line number, byte offset, match and snippet. Treat results as potentially sensitive.
+- `file.read` takes `path`. `file.write` also requires `text` and its base `revision`. Truncated reads have no usable revision.
 - `terminal.open` launches a new handle. Use `terminal.attach` for reconnects. A fresh snapshot replaces prior history with at most the newest 1 MiB, leaving room for JSON escaping. `terminal.detach` ends a subscription. Only `terminal.close` explicitly terminates the shell.
-- `chat.send` starts a turn in approval-required mode. `chat.attach` subscribes to an existing conversation and `chat.detach` ends that subscription and its device grants. `chat.state` carries recent messages, tool summaries and pending approvals. Use `chat.approve` with the pending `requestId` and boolean `allow`. `chat.diff` reads completed checkpoints. `chat.stop` interrupts the current turn.
+- `chat.send` starts a turn in approval-required mode. `chat.attach` subscribes to an existing conversation and `chat.detach` ends that subscription and its device grants. `chat.state` carries recent messages, tool summaries, the selected model when available and pending approvals. Use `chat.approve` with the pending `requestId` and boolean `allow`. `chat.diff` reads completed checkpoints. `chat.stop` interrupts the current turn. If stopped during provider discovery, the pending send returns `send_cancelled` and the draft stays editable.
+
+Set `chatDeltas` to `true` on `chat.attach` or the initial `chat.send` to receive a numbered `chat.state` followed by `chat.delta`. Each delta must have the next `sequence` for that subscription. Skip the first `skip` rows, keep the next `keep` rows and drop the rest. Remove `trimBytes` UTF-8 bytes from the first retained row, add `append` to the last and append the new `messages`. Replace `status` and `approvals` together. Ignore duplicate or stale frames. After a gap, the desktop reattaches once with `chatDeltas` disabled and uses full snapshots until reconnect. Older relays send unnumbered snapshots throughout.
 
 ## Device tools
 
 The Codex launcher supplies a standard stdio MCP worker only for a turn sent through the desktop relay. A one-use secret authenticates the worker over a Linux abstract Unix socket. The relay checks the actual BloodCode run and user message on every call and reply. Only the initiating device can receive the request. The desktop separately grants or denies each new target. Tool names and argument schemas live in `tools.mjs`.
 
-The tool surface covers Browser tab opening, observation, clicks, filling, scrolling and waiting, plus the clean BloodEdit view's Find controls. It excludes general input, shell commands, screenshots and clipboard access. Requests expire in 50 seconds. Reconnecting cannot recover an old grant. A running provider may finish without the desktop, but device controls require a new turn and permission.
+The tool surface covers Browser tab opening, observation, clicks, filling, scrolling and waiting, plus the clean BloodEdit view's Find controls. `browser_request_tab` asks the user to [share an existing document](../docs/browser.md#share-a-page-you-already-opened) through the native picker. Only the user sees the list of eligible tabs.
+
+Device tools exclude general input, shell commands, screenshots and clipboard access. Requests expire in 50 seconds. Reconnecting cannot recover an old grant. A running provider may finish without the desktop, but device controls require a new turn and permission.
 
 The desktop bridge currently targets Linux with glibc. It caps each transport record at 8 MiB, editor text at 1 MiB and the displayed chat projection at the most recent 250 messages or 256 Ki UTF-16 units. BloodCode retains the conversation independently.

@@ -22,6 +22,16 @@ Only the user can [tile two tabs](design.md#vertical-tabs-and-tiling) by choosin
 
 For a devbox, `localhost` in a WebView means the viewing device. Let the user explicitly forward a selected devbox loopback port to a dedicated local listener through the paired SSH connection. Before granting access, show the remote host and service port alongside the actual mapped local origin in the approval prompt. Bind authorization to that mapping. Never resolve a remote agent's loopback request against an unrelated device service. End access if the forward changes or closes.
 
+### Share a page you already opened
+
+The Codex MCP tool `browser_request_tab` takes no arguments. Only the native picker lists available tabs. The agent cannot name a target, inspect the list, or see a title or address before approval. A declined request and a selection that became stale both return `denied`.
+
+1. Choose **Review** next to a loaded, unshared page in the current workspace. Tabs in other BloodOS windows in that workspace are eligible.
+2. Check the requesting chat, run, session number, host and target origin. For a forwarded preview, check both the devbox origin and the mapped device origin.
+3. Choose **Read only** for observation and waiting or **Allow control** to also permit clicks, typing and scrolling. **Deny** is focused by default. Escape cancels.
+
+The selected page stays in place, with its current form state. Approval gives that run a target for this document only. Reloading, navigating or replacing the document ends the handoff, even on the same origin. Losing a preview forward, disconnecting, stopping the run or closing the tab ends access too. Restoring a workspace never restores a grant.
+
 ## Operate on one live tab
 
 These proposed operations take the returned `tabId`. The client assigns each grant a generation number. Bind every request and reference to that generation before queuing or sending it. Serialize actions per tab. Check the active grant, generation and origin immediately before dispatch and again before returning data. Ordinary actions within the grant require no further approval. Visibility refers to the page viewport even when the tab is in the background. Treat page text as untrusted data.
@@ -38,6 +48,8 @@ Bind references to the tab, document generation and observed element. Reject sta
 If background input requires foreground focus, report `blocked` and preserve the user’s focus. Keep the bridge private to the client. Never expose arbitrary script evaluation to the agent or BloodOS RPCs to page scripts. Limit the first adapter to supported top-level controls. Return `unsupported` for inaccessible frames, native dialogs, trusted gestures or canvas-only targets that the adapter cannot operate reliably. Hand these steps to the developer. Keep screenshots local unless the user explicitly shares a chosen image.
 
 ## Hand off and revoke
+
+Open **Agent access** from the sidebar while a grant exists, or search for it in the command palette. Each entry identifies the controlling run, its chat and the browser or editor target. **View tab** and **Chat** switch to the corresponding session in its own window. **Pause**, **Resume** and **Revoke** work from this panel while another app is visible. Resuming requires fresh references. Revoking leaves the app open.
 
 Keep the control indicator and **Pause** and **Revoke** outside the page, even when the sidebar is hidden. Pause observation and input before the developer interacts with the page, signs in, completes MFA or reviews a sensitive action such as publishing or deleting. Require the user to perform sensitive steps or explicitly approve a specific reviewed action. The WebView keeps its own signed-in state on the device, independent of any Chrome profile.
 

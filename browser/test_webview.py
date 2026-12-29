@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import tempfile
 import threading
@@ -33,6 +34,9 @@ class Page(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
+        if self.path == "/login?code=private":
+            # Clean up the callback URL during parsing, before load finishes.
+            self.wfile.write(b"<script>history.replaceState(null, '', '/signed-in')</script>")
         self.wfile.write(b"""<title>Import</title>
           <textarea aria-label="CSV" id="csv"></textarea>
           <button onclick="document.getElementById('state').innerText=
@@ -40,7 +44,15 @@ class Page(BaseHTTPRequestHandler):
           <button onclick="document.body.innerText='Deleted'">Delete</button>
           <input type="password" value="sensitive" placeholder="secret">
           <input type="hidden" value="sensitive">
-          <div id="state">Waiting</div>""")
+          <div id="state">Waiting</div><div id="keys"></div>
+          <script>
+            addEventListener("keydown", e => {
+              if (!["Control", "Shift", "Alt"].includes(e.key)) {
+                document.getElementById("keys").textContent += "[" + e.key + "]";
+                e.preventDefault();
+              }
+            }, true);
+          </script>""")
 
 
 def window(title, x):
@@ -59,7 +71,12 @@ def xid(win):
 
 def send(kind, data="", ident=1):
     raw = json.dumps(dict(id=ident, kind=kind, data=data)).encode()
-    return bridge.bos_web_send(raw, len(raw), int(kind in ("open", "open_for_agent")))
+    return bridge.bos_web_send(raw, len(raw), int(kind in ("open", "open_for_agent", "open_remote", "open_remote_for_agent")))
+
+
+navigation = {}
+locations = {}
+documents = {}
 
 
 def wait(kind, ident=1):
@@ -72,9 +89,18 @@ def wait(kind, ident=1):
             time.sleep(.01)
             continue
         event = json.loads(raw.value)
+        if event["kind"] == "navigation":
+            state = json.loads(event["data"])
+            assert set(state) == {"back", "forward", "loading"}
+            assert all(isinstance(v, bool) for v in state.values())
+            navigation[event["id"]] = state
+        if event["kind"] == "loaded":
+            documents[event["id"]] = event["document"]
+        if event["kind"] == "url":
+            locations[event["id"]] = event["data"]
         if event["kind"] == kind and event["id"] == ident:
             return event["data"]
-        assert event["kind"] in ("url", "title"), event
+        assert event["kind"] in ("url", "title", "navigation"), event
     raise TimeoutError(kind)
 
 
@@ -104,6 +130,146 @@ def x(*command):
     return subprocess.check_output(["xdotool", *map(str, command)], text=True).strip()
 
 
+def focus(child):
+    assert send("focus")
+    deadline = time.monotonic() + 2
+    while int(x("getwindowfocus")) != child:
+        assert time.monotonic() < deadline
+        time.sleep(.01)
+
+
+def test_shortcuts(win, child):
+    for key, name in (
+        ("ctrl+l", "location"), ("ctrl+t", "browser"), ("ctrl+w", "close"),
+        ("ctrl+shift+k", "switcher"), ("ctrl+shift+f", "text-search"),
+        ("ctrl+shift+t", "terminal"), ("ctrl+shift+p", "palette"),
+        ("ctrl+n", "chat"), ("ctrl+o", "editor"), ("ctrl+shift+b", "sidebar"),
+        ("ctrl+Tab", "cycle"), ("ctrl+shift+Tab", "cycle-back"),
+        # Under Xvfb, xdotool sends Alt with named function keys. Use keycodes.
+        ("72", "f6"), ("shift+72", "shift-f6"), ("95", "f11"),
+        ("ctrl+q", "quit"), ("ctrl+shift+q", "quit"),
+    ):
+        focus(child)
+        x("key", key)
+        assert wait("shortcut") == name, key
+        assert int(x("getwindowfocus")) == xid(win)
+    focus(child)
+    x("key", "ctrl+a")
+    # Only the unreserved chord should reach the page's capturing key listener.
+    g = grant("read")
+    text = action(g, "wait", text="[a]")["result"]["text"]
+    assert text.count("[") == 1, text
+    x("key", "ctrl+l")
+    wait("paused")
+    assert wait("shortcut") == "location"
+    assert action(g, "observe")["error"] == "access_denied"
+
+
+def test_history(child):
+    other = url.replace("127.0.0.1", "localhost")
+    destination = other + "/login?code=private#token"
+    assert send("open", destination)
+    wait("revoked")
+    assert wait("loaded") == other
+    assert locations[1] == other + "/signed-in"
+    assert navigation[1] == dict(back=True, forward=False, loading=False)
+    assert send("back")
+    assert wait("loaded") == url
+    assert locations[1] == url + "/"
+    assert navigation[1] == dict(back=False, forward=True, loading=False)
+    g = grant()
+    assert action(g, "back")["error"] == "unsupported"
+    assert send("forward")
+    wait("revoked")
+    assert wait("loaded") == other
+    assert action(g, "observe")["error"] == "access_denied"
+    focus(child)
+    x("key", "alt+Left")
+    assert wait("loaded") == url
+    assert action(g, "observe")["error"] == "access_denied"
+    x("key", "alt+Right")
+    assert wait("loaded") == other
+    assert send("back")
+    assert wait("loaded") == url
+    g = grant()
+    x("key", "ctrl+r")
+    wait("revoked")
+    assert wait("loaded") == url
+    assert action(g, "observe")["error"] == "access_denied"
+    # Invalidation drops the actual view including its old history and profile.
+    g = grant()
+    assert send("action", json.dumps(dict(request="mapping", op="wait", generation=g, text="later")))
+    assert send("invalidate")
+    bridge.bos_web_forget(1)
+    assert json.loads(wait("reply"))["error"] == "revoked"
+    wait("revoked")
+    wait("invalidated")
+    assert send("back")
+    assert "Unknown tab" in wait("error")
+    assert send("open", url)
+    assert wait("loaded") == url
+    assert navigation[1] == dict(back=False, forward=False, loading=False)
+    assert action(g, "observe")["error"] == "access_denied"
+
+
+def test_idle():
+    # Wait until an idle notice is queued without draining it. Commands sent
+    # before the shell sees the notice must leave the helper alive.
+    assert send("park", "9", ident=3)
+    assert wait("parked", 3) == "9"
+    fd = bridge.bos_web_fd()
+    assert select.select([fd], [], [], 9)[0]
+    assert send("park", "10", ident=3)
+    assert send("open", url, ident=4)
+    assert wait("parked", 3) == "10"
+    assert wait("loaded", 4) == url
+    assert bridge.bos_web_fd() == fd
+    assert send("close", ident=4)
+    wait("idle", 0)
+    assert bridge.bos_web_fd() == -1
+    assert send("open", url, ident=5)
+    assert wait("loaded", 5) == url
+    assert send("close", ident=5)
+
+
+def test_remote():
+    # A mapped tab remains origin-bound after a user takes over, including on
+    # redirects, explicit opens and history commands. The other alias reaches
+    # the very same server, so the test observes any accidental request.
+    assert send("open_remote", url.replace("127.0.0.1", "localhost") + "/blocked", ident=6)
+    assert "blocked" in wait("error", 6)
+    assert send("open_remote_for_agent", url, ident=6)
+    assert wait("loaded", 6) == url
+    document = documents[6]
+    assert document and send("reload", ident=6)
+    assert wait("loaded", 6) == url
+    assert send("grant", json.dumps(dict(origin=url, level="read", document=document)), ident=6)
+    assert "changed" in wait("grant_rejected", 6)
+    assert send("grant", json.dumps(dict(origin=url, level="read", document=documents[6])), ident=6)
+    generation = wait("granted", 6)
+    assert generation
+    assert send("action", json.dumps(dict(request="old", op="observe", generation=generation,
+                                         document=document)), ident=6)
+    assert json.loads(wait("reply", 6))["error"] == "stale"
+    assert send("revoke", ident=6)
+    wait("revoked", 6)
+    assert send("open_remote", url + "/next", ident=6)
+    assert wait("loaded", 6) == url
+    assert send("back", ident=6)
+    assert wait("loaded", 6) == url
+    assert send("open", url + "/blocked", ident=6)
+    assert "mismatch" in wait("error", 6)
+    assert send("open_remote", url + "/redirect", ident=6)
+    assert "blocked" in wait("error", 6)
+    assert not server.redirected
+    assert send("invalidate", ident=6)
+    wait("invalidated", 6)
+    assert send("open_remote", url, ident=6)
+    assert wait("loaded", 6) == url
+    assert not navigation[6]["back"] and not navigation[6]["forward"]
+    assert send("close", ident=6)
+
+
 def test():
     assert not send("open", url)  # No host window.
     first, second = window("BloodOS", 0), window("BloodOS · Window 2", 630)
@@ -116,9 +282,10 @@ def test():
     x("windowfocus", xid(first))
     assert send("open_for_agent", url)
     assert wait("loaded") == url
+    assert navigation[1] == dict(back=False, forward=False, loading=False)
     assert action("", "observe")["error"] == "access_denied"
     assert send("grant", json.dumps(dict(origin="https://invalid", level="control")))
-    assert "matching" in wait("error")
+    assert "matching" in wait("grant_rejected")
     g = grant("read")
     assert action(g, "click", ref="invalid")["error"] == "access_denied"
     assert send("revoke")
@@ -173,10 +340,11 @@ def test():
     wait("paused")
     g = grant()
     assert "2 rows ready" in action(g, "observe")["result"]["text"]
-    assert send("open", url.replace("127.0.0.1", "localhost"))
+    assert send("revoke")
     wait("revoked")
-    assert wait("loaded") == url.replace("127.0.0.1", "localhost")
-    assert action(g, "observe")["error"] == "access_denied"
+    test_shortcuts(third, child)
+    test_history(child)
+    place(third)
     # Two live IDs separated by 32 must never spuriously invalidate one another.
     assert send("open", url, ident=33)
     assert wait("loaded", 33) == url
@@ -194,6 +362,8 @@ def test():
     assert send("close", ident=2)
     assert send("open", "file:///etc/hosts", ident=3)
     assert "HTTPS" in wait("error", 3)
+    test_remote()
+    test_idle()
     bridge.bos_web_shutdown()
     os.environ["BLOODOS_WEB_HELPER"] = "/no/such/helper"
     assert not send("open", url)
@@ -224,7 +394,7 @@ if __name__ == "__main__":
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             test()
-            print("ok: WebKit background actions, handoff, reparent, origin, unavailable helper")
+            print("ok: WebKit actions, handoff, reparent, shortcuts, history, invalidation, idle and restart")
         finally:
             bridge.bos_web_shutdown()
             server.shutdown()

@@ -1,0 +1,169 @@
+namespace desktop
+
+priv fn relay_fixture() -> App {
+    let a = App { project: "/alias", host: "devbox", remote: true, prefix: "view" }
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: false }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))
+    a.out = []
+    a
+}
+
+priv fn refreshed(mut a: App, value: str, rev: str) {
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", path: "hello", text: value.clone(),
+        revision: rev.clone(), ok: true }))
+}
+
+test "canonical identity is pinned and a generic EOF cannot erase the SSH diagnostic" {
+    let a = relay_fixture()
+    assert a.checkout() == "/canonical" && a.project == "/alias" && !a.read_only
+    a.start(.Chat)
+    a.chats[0].draft.set("private")
+    a.receive(std.json.encode(Reply { event: "disconnected", error: "SSH failed" }))
+    a.receive(std.json.encode(Reply { event: "disconnected", error: "Host connection ended" }))
+    assert !a.connected && a.warning == "SSH failed"
+    a.connection_error = ""
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/different", readOnly: false }))
+    assert !a.connected && a.warning.contains("checkout changed") && a.checkout() == "/canonical"
+    a.send_chat(1)
+    assert a.out.is_empty() && a.chats[0].draft.value == "private"
+    let missing = App { project: "/alias", host: "Local", prefix: "new" }
+    missing.receive("{\"event\":\"ready\"}")
+    assert !missing.connected && missing.out.is_empty()
+    let old = App { project: "/alias", host: "Local", prefix: "legacy" }
+    old.receive("{\"event\":\"ready\",\"workspace\":\"/canonical\"}")
+    assert old.connected && old.read_only
+}
+
+test "read only reconnect retains local edits but cannot start commands or reuse an approval" {
+    let a = relay_fixture()
+    a.read_path("hello")
+    refreshed(mut a, "world", "r1")
+    desktop.editor.paste(mut a.files[0].buffer, "hello ")
+    a.start(.Chat)
+    a.chats[0].draft.set("keep me")
+    a.chats[0].approvals.push(Approval { requestId: "old" })
+    a.start(.Terminal)
+    a.disconnect("lost")
+    assert a.chats[0].approvals.is_empty()
+    a.connection_error = ""
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: true }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, terminals: [Resource { session: "view-3" }] }))
+    assert a.out.len() == 2 && a.out[1].contains("file.read")
+    refreshed(mut a, "world", "r1")
+    a.out = []
+    a.send_chat(2)
+    a.start(.Terminal)
+    a.term_action(3, .Send { data: "blocked" })
+    a.issue(2, Request { op: "chat.approve", requestId: "old", allow: true })
+    a.issue(3, Request { op: "terminal.close", session: "view-3" })
+    assert desktop.editor.begin_save(mut a.files[0].buffer)
+    a.write(1, true)
+    assert !a.can_write(1) && a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "hello world"
+    assert a.out.is_empty() && a.chats[0].draft.value == "keep me" && a.terms.len() == 1
+    a.read_path("another")
+    assert a.out.len() == 1 && a.out[0].contains("file.read")
+}
+
+test "missing terminal handles stay ended, known PTYs and chats wait for fresh snapshots" {
+    let a = relay_fixture()
+    a.start(.Terminal)
+    a.start(.Terminal)
+    a.start(.Chat)
+    a.chats[0].draft.set("do not replay")
+    a.send_chat(3)
+    a.disconnect("lost")
+    a.connection_error = ""
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: false }))
+    a.send_chat(3)
+    a.term_action(1, .Send { data: "no" })
+    assert a.out.len() == 1
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true,
+        chats: [Resource { session: "view-3", title: "From host" }], terminals: [Resource { session: "view-1" }] }))
+    assert a.terms[1].ended && a.terms[0].refreshing && a.chats[0].refreshing && a.title(3) == "From host"
+    a.term_action(1, .Send { data: "no" })
+    a.send_chat(3)
+    assert a.out.len() == 3 && a.out[1].contains("terminal.attach") && a.out[2].contains("chat.attach")
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true }))
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-3", status: "idle" }))
+    assert a.out.len() == 3 && a.chats[0].draft.value == "do not replay"
+    a.term_action(1, .Send { data: "yes" })
+    a.send_chat(3)
+    assert a.out.len() == 5 && a.out[3].contains("terminal.input") && a.out[4].contains("chat.send")
+}
+
+test "an uncertain save reconciles the submitted version and preserves a later edit without replay" {
+    let a = relay_fixture()
+    a.read_path("hello")
+    refreshed(mut a, "world", "r1")
+    desktop.editor.paste(mut a.files[0].buffer, "hello ")
+    assert desktop.editor.begin_save(mut a.files[0].buffer)
+    a.write(1, true)
+    desktop.editor.paste(mut a.files[0].buffer, "new ")
+    a.recovery.quitting = true
+    a.disconnect("lost")
+    assert !a.recovery.quitting && !a.files[0].close_on_save && a.files[0].buffer.dirty
+    a.connection_error = ""
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: false }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))
+    assert !a.can_write(1) && a.files[0].refreshing
+    refreshed(mut a, "hello world", "r2")
+    assert a.files[0].buffer.revision == "r2" && desktop.editor.can_save(a.files[0].buffer)
+    assert desktop.editor.text(a.files[0].buffer) == "hello new world" && a.sessions.rows[0].dirty
+    assert a.out.len() == 2 && a.out[1].contains("file.read")
+    a.attach(1)
+    refreshed(mut a, "hello new world", "r3")
+    assert !a.files[0].buffer.dirty && !a.sessions.rows[0].dirty && a.files[0].buffer.revision == "r3"
+}
+
+test "failed or truncated refresh never unlocks a stale draft" {
+    let a = relay_fixture()
+    a.read_path("hello")
+    refreshed(mut a, "world", "r1")
+    desktop.editor.paste(mut a.files[0].buffer, "draft ")
+    a.attach(1)
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", ok: false, error: "File missing" }))
+    assert !a.can_write(1) && a.files[0].unavailable
+    a.attach(1)
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", path: "hello", ok: true, truncated: true, text: "partial" }))
+    assert !a.can_write(1) && a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "draft world"
+    a.attach(1)
+    refreshed(mut a, "world", "r1")
+    assert a.can_write(1) && desktop.editor.can_save(a.files[0].buffer)
+}
+
+test "a mounting terminal reconciles its viewport once without queuing early keyboard input" {
+    let a = relay_fixture()
+    a.start(.Terminal)
+    let resize = desktop.terminal.resize(mut a.terms[0].pane, 1234.0, 620.0, true)
+    let (cols, rows) = desktop.terminal.grid(a.terms[0].pane)
+    a.term_action(1, move resize)
+    a.term_action(1, .Send { data: "early" })
+    assert a.terms[0].resize_due && a.out.len() == 1
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true }))
+    assert a.out.len() == 2 && !a.terms[0].resize_due
+    let request: Request = std.json.decode(a.out[1])?
+    assert request.op == "terminal.resize" && request.cols == cols && request.rows == rows
+}
+
+test "a slow failed restore and retry never discard the draft or synthesize an empty file" {
+    let a = relay_fixture()
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "hello", false)
+    let buffer = desktop.editor.recover("hello", "r1", true, "local", ui.FieldSelection {})
+    a.files.push(File { id, buffer })
+    let cmds = ui.Cmds.new<Msg>()
+    a.attach(id)
+    update(mut a, .Editor { id, msg: .Reload }, mut cmds)
+    update(mut a, .Editor { id, msg: .Discard }, mut cmds)
+    assert a.out.len() == 1 && a.files[0].refreshing && desktop.editor.text(a.files[0].buffer) == "local"
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", ok: false, error: "File missing" }))
+    update(mut a, .Editor { id, msg: .Discard }, mut cmds)
+    assert !a.can_write(id) && desktop.editor.text(a.files[0].buffer) == "local"
+    update(mut a, .Editor { id, msg: .Retry }, mut cmds)
+    assert a.out.len() == 2 && a.out[1].contains("file.read")
+    refreshed(mut a, "host text", "r1")
+    assert desktop.editor.text(a.files[0].buffer) == "local" && desktop.editor.can_save(a.files[0].buffer)
+    update(mut a, .Editor { id, msg: .Reload }, mut cmds)
+    update(mut a, .Editor { id, msg: .Discard }, mut cmds)
+    refreshed(mut a, "host text", "r1")
+    assert desktop.editor.text(a.files[0].buffer) == "host text" && !a.files[0].buffer.dirty
+}

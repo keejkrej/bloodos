@@ -18,7 +18,7 @@ fn target_reply(id: u64) -> str {
 fn grant_find(mut a: App, t: Ticket) {
     let id = t.args.target
     let i = a.file(id) ?? { fail_control(mut a, t.req, "closed"); return }
-    if a.files[i].buffer.path != t.args.path || a.files[i].buffer.revision != t.revision {
+    if a.files[i].refreshing || a.files[i].unavailable || a.files[i].buffer.path != t.args.path || a.files[i].buffer.revision != t.revision {
         fail_control(mut a, t.req, "stale")
         return
     }

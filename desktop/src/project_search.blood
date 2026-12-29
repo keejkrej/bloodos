@@ -1,0 +1,145 @@
+/// One picker per desktop. Keep the active lookup until the host answers
+/// (even across dismiss/reopen), and retain only the latest query behind it.
+namespace desktop
+
+@derive(std.Json)
+struct SearchHit {
+    path: str
+    line: u64 = 0
+    offset: u64 = 0
+    matched: str = ""
+    snippet: str = ""
+}
+
+struct ProjectSearch {
+    hits: Vec<SearchHit> = []
+    running: u64 = 0
+    opening: u64 = 0
+    origin: u64 = 0
+    again: bool = false
+    window: u64 = 0
+    truncated: bool = false
+    error: str = ""
+}
+
+fn search_panel(panel: Panel) -> bool { panel == .File || panel == .TextSearch }
+fn search_op(op: str) -> bool { op == "file.search" || op == "file.searchContents" }
+
+fn App.lookup(mut a: App) {
+    a.cursor = 0
+    let running = a.search.running
+    a.search = ProjectSearch { running, window: a.window, again: running != 0 }
+    if !a.connected { a.search.error = "Reconnect to search this checkout."; return }
+    if a.query.value.len() > 512 { a.search.error = "Shorten your search to 512 bytes."; return }
+    if running != 0 || (a.modal == .TextSearch && a.query.value.trim().is_empty()) { return }
+    let op = if a.modal == .File { "file.search" } else { "file.searchContents" }
+    let query = a.query.value.clone()
+    a.issue(0, Request { op, query })
+    a.search.running = a.seq
+}
+
+fn App.search_reply(mut a: App, p: Pending, r: Reply) {
+    if r.id != a.search.running { return }
+    a.search.running = 0
+    if !search_panel(a.modal) || a.window != a.search.window { return }
+    if a.search.again { a.lookup(); return }
+    if p.window != a.window || (p.op == "file.search") != (a.modal == .File) { return }
+    if !r.ok {
+        a.search.error = if r.error != "" { r.error.clone() } else { "Search failed. Try again." }
+        return
+    }
+    a.search.truncated = r.truncated
+    if a.modal == .File {
+        for path in r.paths { a.search.hits.push(SearchHit { path: path.clone() }) }
+    } else { a.search.hits = r.matches.clone() }
+}
+
+fn App.search_submit(mut a: App) {
+    if !a.connected || a.search.window != a.window || a.search.running != 0 || a.cursor >= a.search.hits.len() { return }
+    let hit = a.search.hits[a.cursor].clone()
+    a.modal = .None
+    a.search = ProjectSearch {}
+    a.want_focus = true
+    for i in 0..a.files.len() {
+        let id = a.files[i].id
+        if a.files[i].buffer.path == hit.path && a.window_of(id) == a.window {
+            a.visit(id)
+            a.jump(i, hit)
+            return
+        }
+    }
+    // Carry the location locally with this read, never with the next file
+    // to arrive. The transport checks both its path and originating window.
+    a.issue(0, Request { op: "file.read", path: hit.path.clone() }, .Some(move hit))
+    a.search.opening = a.seq
+    a.search.origin = a.sessions.active
+}
+
+fn App.jump(mut a: App, index: u64, hit: SearchHit) {
+    if hit.line == 0 { return }
+    if !desktop.editor.goto_result(mut a.files[index].buffer, hit.line, hit.offset, hit.matched) {
+        a.warning = "The search result is no longer in this buffer. Search again."
+    }
+}
+
+// Preserve the filename when a long directory path cannot fit the picker.
+priv fn search_name(path: str, width: f32) -> str {
+    let count = std.num.max(8.0, width / 8.0).to_u64()
+    if path.len() <= count { return path.clone() }
+    let at = path.floor_char_boundary(path.len() - count + 4)
+    "…${path[at..path.len()]}"
+}
+
+priv fn match_row(mut v: ui.View<Msg>, h: SearchHit, t: Palette, active: bool, index: u64, width: f32) {
+    let path = h.path
+    v.stack("opt-$index", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 } }) { mut v =>
+        let hit = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), radius: 6.0, pad: ui.Insets.zero()
+            bg: .Some(if active { t.selected } else { ui.Color.clear() })
+            hover_bg: .Some(if active { t.selected } else { t.hover }), pressed_bg: .Some(t.pressed)
+        })
+        v.button_box("hit", "$path, line ${h.line}", .Fill, .Fill, hit, .Choose(index))
+        let owner = v.scope_id().child("hit")
+        focus_shape(mut v, owner, t, 6.0)
+        v.col("text", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 2.0,
+            style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), clip_children: true }) }) { mut v =>
+            v.decorative()
+            v.row("where", ui.Box { w: .Fill, h: .Fixed { pt: 17.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "file", search_name(path, width - 122.0), t.fg, 13.0, true)
+                label(mut v, "line", "Line ${h.line}", t.muted, 12.0)
+            }
+            label(mut v, "snippet", short(h.snippet, ((width - 36.0) / 7.3).to_u64()), t.muted, 12.0, true, 17u8)
+        }
+    }
+}
+
+fn search_results(a: App, mut v: ui.View<Msg>, top: f32, t: Palette) {
+    let n = a.search.hits.len()
+    let content = a.modal == .TextSearch
+    if n == 0 {
+        let text = if !a.connected { "Reconnect to search this checkout." }
+            else if a.search.error != "" { short(a.search.error, 100) }
+            else if content && a.query.value.trim().is_empty() { "Search saved files in this checkout" }
+            else if a.search.running != 0 { "Searching…" }
+            else if a.search.truncated { "No displayable matches in the first results" }
+            else { "No matches" }
+        v.col("empty", ui.Box { align: .Center, justify: .Center, h: .Fixed { pt: 54.0 } }) { mut v =>
+            label(mut v, "text", text, t.muted, 13.0)
+        }
+        return
+    }
+    let width = std.num.min(560.0, a.width - 30.0)
+    let step = if content { 50.0f32 } else { 34.0f32 }
+    let rows = std.num.clamp(((a.height - top - 108.0) / step).to_u64(), 1, 12)
+    let start = if a.cursor >= rows { a.cursor + 1 - rows } else { 0u64 }
+    for i in start..std.num.min(start + rows, n) {
+        let h = a.search.hits[i]
+        if content { match_row(mut v, h, t, i == a.cursor, i, width) }
+        else { item(mut v, "opt-$i", "file", search_name(h.path, width - 68.0), "", t, i == a.cursor, .Choose(i)) }
+    }
+    v.row("more", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) }) }) { mut v =>
+        let status = if a.search.truncated { " · Results limited" } else { "" }
+        label(mut v, "count", "${a.cursor + 1} of $n$status", t.muted, 12.0, true)
+        label(mut v, "keys", "Up / Down to navigate", t.muted, 12.0)
+    }
+}

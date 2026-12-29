@@ -10,12 +10,13 @@ import { createInterface } from "node:readline"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { connect, serviceHome } from "../service.mjs"
+import { checkBridge, checkInterruptedHandshake, checkRemote } from "./connection.mjs"
+import { checkSearch, checkConcurrentSearch, installSearchGate } from "./search.mjs"
+import { applyChatFrame, checkChatStream, measureChatStream } from "./chat.mjs"
 
 const project = fileURLToPath(new URL("../../", import.meta.url))
 const out = resolve(process.env.BLOODOS_OUT || join(project, "out"))
-const fork = resolve(process.env.BLOODCODE_SRC || join(project, "../bloodcode"))
-const revision = readFileSync(join(out, "host/revision"), "utf8").trim()
-const fixture = execFileSync("git", ["-C", fork, "show", revision + ":tools/platforms/stand-in.mjs"], { encoding: "utf8" })
+const fixture = readFileSync(join(out, "test-only/stand-in.mjs"), "utf8")
 const temp = realpathSync(mkdtempSync(join(tmpdir(), "bloodos-check-")))
 const root = join(temp, "checkout")
 const bin = join(temp, "bin")
@@ -59,15 +60,66 @@ function client(readOnly = false) {
     return { rpc, take, async close() { child.stdin.end(); await once(child, "exit") } }
 }
 
+async function checkPendingProvider(c, term) {
+    const gate = join(user, "hold-provider")
+    const started = join(user, "provider-started")
+    const marker = join(user, "pty-during-provider")
+    async function wait(path) {
+        for (let i = 0; i < 200 && !existsSync(path); i++) await delay(15)
+        assert.ok(existsSync(path), "Timed out waiting for " + path)
+    }
+    writeFileSync(gate, "")
+    const chat = { session: "fixture" }
+    const sent = c.rpc("chat.send", { ...chat, text: "Cancel at setup" }, "send_cancelled")
+    // Observe an early failure immediately and propagate it below after cleanup.
+    sent.catch(() => {})
+    try {
+        await wait(started)
+        // Simulate an older desktop trying to reopen this thread before it
+        // exists. The attach stays ordered without blocking file or PTY work.
+        const attach = c.rpc("chat.attach", chat, "OrchestrationV2GetThreadProjectionError")
+        attach.catch(() => {})
+        const reads = Promise.all(Array.from({ length: 13 }, () => c.rpc("chat.detach", chat)))
+        reads.catch(() => {})
+        await c.rpc("chat.detach", chat, "busy")
+        const other = Array.from({ length: 7 }, (_, i) => ({ session: "pending-" + i }))
+        const waiting = Promise.all(other.map(r => c.rpc("chat.send", { ...r, text: "Wait" }, "send_cancelled")))
+        waiting.catch(() => {})
+        await c.rpc("chat.send", { session: "ninth", text: "Too many" }, "busy")
+        await c.rpc("terminal.input", { ...term, data: 'touch "$HOME/pty-during-provider"\r' })
+        await wait(marker)
+        assert.equal((await c.rpc("file.read", { path: "one.txt" })).text, "💡\n")
+        await c.rpc("chat.stop", chat)
+        await Promise.all(other.map(r => c.rpc("chat.stop", r)))
+        await waiting
+        await attach
+        await reads
+        assert.match((await sent).error, /Stopped before sending/)
+        assert.equal((await c.rpc("sessions.list")).chats.length, 0)
+    } finally { rmSync(gate, { force: true }) }
+    console.log("ok   held provider discovery, queued attach, bounded sends, live PTY, read and stop before dispatch")
+}
+
 async function run() {
+    checkChatStream()
+    measureChatStream()
+    checkRemote(out, temp)
     symlinkSync(process.execPath, join(bin, "node"))
+    checkBridge(project, temp)
     copyFileSync(join(project, "host/test/provider.mjs"), join(bin, "provider.mjs"))
     const modified = fixture.replace('  tell("turn/started"', '  await interject(send, threadId, turnId, cwd);\n  tell("turn/started"')
         .replace('  const { id, method, params', '  respond(JSON.parse(line));\n  const { id, method, params')
     assert.match(modified, /await interject/)
     writeFileSync(join(bin, "fixture.mjs"), 'import { interject, respond } from "./provider.mjs"\n' + modified)
     for (const name of ["codex", "claude"]) {
-        writeFileSync(join(bin, name), `#!/bin/sh\nexec node "$(dirname "$0")/fixture.mjs" ${name} "$@"\n`, { mode: 0o700 })
+        writeFileSync(join(bin, name), `#!/bin/sh
+if [ "${name}" = codex ] && [ "$1" = --version ] && [ -f "$HOME/hold-provider" ]; then
+    touch "$HOME/provider-started"
+    n=0
+    while [ -e "$HOME/hold-provider" ] && [ "$n" -lt 160 ]; do sleep .05; n=$((n+1)); done
+fi
+exec node "$(dirname "$0")/fixture.mjs" ${name} "$@"
+`, { mode: 0o700 })
     }
     const git = (...args) => execFileSync("git", ["-C", root, ...args])
     git("init", "-q")
@@ -79,11 +131,14 @@ async function run() {
     writeFileSync(join(root, "large"), Buffer.alloc(1048577, 65))
     writeFileSync(join(temp, "private"), "outside")
     symlinkSync(join(temp, "private"), join(root, "escape"))
+    installSearchGate(bin)
     let c = client()
-    assert.equal((await c.take(m => m.event === "ready")).workspace, root)
+    assert.deepEqual(await c.take(m => m.event === "ready"), { event: "ready", workspace: root, readOnly: false })
+    checkInterruptedHandshake(out, temp, root)
     const pid = runtime().pid
     assert.equal(statSync(join(home, "userdata/secrets/bloodos-operator.json")).mode & 0o777, 0o600)
     assert.ok((await c.rpc("file.search", { query: "one" })).paths.includes(path))
+    await checkSearch(c, root)
     const first = await c.rpc("file.read", { path })
     assert.equal(first.text, "hello ☃\n")
     await c.rpc("file.read", { path: "escape" }, "resolved_path_outside_root")
@@ -101,6 +156,8 @@ async function run() {
 
     const term = { session: "one" }
     await c.rpc("terminal.open", term)
+    await checkConcurrentSearch(c, term, user)
+    await checkPendingProvider(c, term)
     await c.rpc("terminal.resize", { ...term, cols: 97, rows: 35 })
     await c.rpc("terminal.input", { ...term, data: "x=42; echo preserved-$x; tty\r" })
     await c.take(m => m.event === "terminal.output" && m.data.includes("preserved-42"))
@@ -150,17 +207,45 @@ async function run() {
     assert.match(approval.title, /echo fixture/)
     const answer = { ...chat, requestId: approval.requestId, allow: false }
     const reader = client(true)
+    assert.deepEqual(await reader.take(m => m.event === "ready"), { event: "ready", workspace: root, readOnly: true })
+    await checkSearch(reader, root)
+    await reader.rpc("terminal.open", { session: "blocked" }, "read_only")
+    await reader.rpc("terminal.attach", term, "read_only")
+    await reader.rpc("chat.send", { ...chat, text: "blocked" }, "read_only")
+    await reader.rpc("chat.stop", chat, "read_only")
     await reader.rpc("chat.approve", answer, "read_only")
     await reader.rpc("file.write", { path, text: "lost", revision: saved.revision }, "read_only")
     await reader.rpc("terminal.input", term, "read_only")
+    const streaming = { ...chat, chatDeltas: true }
+    await reader.rpc("chat.attach", streaming)
+    let transcript = await reader.take(m => m.event === "chat.state")
+    assert.equal(transcript.sequence, 1)
+    assert.deepEqual(transcript.approvals, [approval])
     await c.rpc("chat.approve", answer)
     await c.take(m => m.event === "agent.end" && m.run === offer.run)
-    await c.take(m => m.status === "idle" && m.messages.some(x => x.role === "assistant"))
+    const legacy = await c.take(m => m.status === "idle" && m.messages.some(x => x.role === "assistant"))
+    assert.equal(legacy.event, "chat.state")
+    assert.equal(legacy.model, "stand-in")
+    assert.equal(legacy.sequence, undefined)
+    do {
+        transcript = applyChatFrame(transcript, await reader.take(m => m.event === "chat.delta"))
+    } while (transcript.status !== "idle" || !transcript.messages.some(x => x.role === "assistant"))
+    assert.deepEqual(transcript, { ...legacy, sequence: transcript.sequence })
+    await reader.rpc("chat.attach", streaming)
+    const refreshed = await reader.take(m => m.event === "chat.state")
+    assert.ok(refreshed.sequence > transcript.sequence)
+    assert.deepEqual(refreshed.messages, transcript.messages)
     await c.close()
     await reader.rpc("chat.attach", chat)
-    await reader.take(m => m.status === "idle" && m.messages.some(x => x.role === "assistant"))
+    assert.deepEqual(await reader.take(m => m.event === "chat.state"), legacy)
     await reader.rpc("chat.detach", chat)
-    const { diff } = await reader.rpc("chat.diff", chat)
+    // The provider may finish before the service commits its Git checkpoint.
+    // Poll only this read, never repeat a submitted turn or approval.
+    let diff = ""
+    for (let i = 0; i < 50 && !diff; i++) {
+        if (i) await delay(100)
+        diff = (await reader.rpc("chat.diff", chat)).diff
+    }
     assert.match(diff, /fixture-result/)
     assert.equal((await reader.rpc("file.read", { path: "result.txt" })).text, "fixture-result\n")
     await reader.close()

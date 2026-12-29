@@ -1,0 +1,139 @@
+namespace desktop
+
+priv fn forwarded() -> App {
+    let a = App { project: "/work", verified_project: "/work", host: "devbox", remote: true,
+        forward_port: 3000, prefix: "view", connected: true }
+    a.receive("{\"event\":\"agent.forward\",\"remotePort\":3000,\"localPort\":51234}")
+    a
+}
+
+test "preview identity includes the checkout, host and exact SSH bind" {
+    let a = forwarded()
+    let logical = "http://localhost:3000/p?state=a#focus"
+    let .Some(p) = a.resolve_preview(logical) else { assert false; return }
+    let mapped = p.to_device(logical)
+    assert mapped == "http://127.0.0.1:51234/p?state=a#focus" && p.to_logical(mapped) == logical
+    for blocked in ["http://localhost:3001/", "http://127.0.0.1:51234/", "https://localhost/",
+        "https://127.0.0.1", "https://demo.local", "https://[::1]:3000", "https://localhost:3000@external.invalid/"] {
+        assert a.resolve_preview(blocked) is .None
+    }
+    assert a.resolve_preview("https://example.org/") is .Some(_)
+    a.host = "other"
+    assert !a.current_preview(p)
+    a.host = "devbox"
+    a.verified_project = "/other"
+    assert !a.current_preview(p)
+    a.verified_project = "/work"
+    assert a.current_preview(p)
+    a.receive("{\"event\":\"agent.forward\",\"remotePort\":3000,\"localPort\":51234}")
+    assert !a.current_preview(p)
+    a.receive("{\"event\":\"agent.forward\",\"remotePort\":3001,\"localPort\":50900}")
+    assert a.resolve_preview(logical) is .None && a.resolve_preview("http://localhost:3001") is .None
+}
+
+test "forwarded navigation shows logical addresses and retires all state on transport loss" {
+    let a = forwarded()
+    a.new_page("http://localhost:3000/")
+    a.pages[0].live = true
+    a.effects = []
+    a.browser_event(browser.Event { id: 1, kind: "url", data: "http://127.0.0.1:51234/form?view#item", document: 1 })
+    a.browser_event(browser.Event { id: 1, kind: "loaded", data: "http://127.0.0.1:51234", document: 1 })
+    a.browser_event(browser.Event { id: 1, kind: "navigation", data: "{\"back\":true,\"forward\":false,\"loading\":false}", document: 1 })
+    assert a.pages[0].committed == "http://localhost:3000/form?view#item" && a.pages[0].location.value == a.pages[0].committed
+    assert a.pages[0].actual_origin == "http://127.0.0.1:51234" && a.pages[0].back
+    a.disconnect("Lost")
+    assert a.effects.len() == 1 && a.effects[0] is .WebInvalidate(1)
+    a.browser_event(browser.Event { id: 1, kind: "url", data: "http://127.0.0.1:51234/stale", document: 2 })
+    a.browser_event(browser.Event { id: 1, kind: "invalidated", data: "" })
+    a.connected = true
+    a.receive("{\"event\":\"agent.forward\",\"remotePort\":3000,\"localPort\":51234}")
+    a.travel(1, .Back)
+    a.travel(1, .Reload)
+    let tab = a.pages[0]
+    assert tab.preview == Preview {} && tab.actual_origin == "" && tab.location.value == "" && tab.committed == ""
+    assert !tab.live && !tab.back && !tab.loading && tab.document == 0 && a.effects.len() == 1
+}
+
+test "idle helper retirement preserves blank tabs and shortcuts do not route from hidden pages" {
+    let a = forwarded()
+    a.new_page("")
+    a.browser_event(browser.Event { id: 0, kind: "idle", data: "" })
+    assert a.warning == "" && a.pages[0].error == ""
+    a.pages[0].live = true
+    assert a.browser_shortcut(1, "location") is .Some(.WebLocation(1))
+    assert a.browser_shortcut(1, "cycle") is .Some(.Cycle(1))
+    assert a.browser_shortcut(1, "quit") is .Some(.CloseWindow)
+    assert a.browser_shortcut(1, "f6") is .Some(.Region(1))
+    a.start(.Chat)
+    assert a.browser_shortcut(1, "quit") is .None
+    desktop.sessions.tile(mut a.sessions, 1, false)
+    a.visit(1)
+    assert a.next_region(1, false) is .Some(Region { id: 1, web: true })
+    a.web_focused = 1
+    assert a.next_region(-1, false) is .Some(Region { id: 1, web: false })
+    a.browser_event(browser.Event { id: 0, kind: "error", data: "Disconnected" })
+    assert a.web_focused == 0 && !a.pages[0].live && !a.pages[0].loading && a.pages[0].error != ""
+}
+
+priv fn draw_preview(a: App, mut v: ui.View<Routed>) { draw_main(1, a, mut v) }
+
+test "narrow forwarded browser and control rows reserve full native child bounds" {
+    let a = forwarded()
+    a.width = 880.0
+    a.new_page("http://localhost:3000")
+    a.start(.Chat)
+    desktop.sessions.tile(mut a.sessions, 1, false)
+    a.control.pending = Ticket { step: .Loading, args: AgentArgs { target: 1 } }
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, draw_preview)
+    let root = ui.key("window").child("root").child("desktop").child("body").child("tiles").child("pane-1")
+    let .Some(place) = a.placement(1) else { assert false; return }
+    let .Some(child) = w.rect_of(root.child("page")) else { assert false; return }
+    let .Some(address) = w.rect_of(root.child("nav").child("address-box")) else { assert false; return }
+    assert address.w >= 200.0 && address.h == 30.0
+    let bar = browser_height(a, a.pages[0], place.w)
+    assert bar == 104.0 && child.y == place.y + bar && child.h == place.h - bar
+}
+
+test "the address follows committed navigation and returning to WebKit cancels edits" {
+    let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+    a.new_page("")
+    a.pages[0].live = true
+    let cmds = ui.Cmds.new<Msg>()
+    for cause in ["pointer", "keyboard", "escape", "visit", "navigation"] {
+        a.browser_event(browser.Event { id: 1, kind: "url", data: "https://example.org/", document: 1 })
+        a.pages[0].location.set("https://unused.invalid")
+        a.pages[0].editing = true
+        match cause {
+            "pointer" => update(mut a, .WebFocus(1), mut cmds)
+            "keyboard" => update(mut a, .FocusRegion(Region { id: 1, web: true }), mut cmds)
+            "escape" => update(mut a, .WebCancel(1), mut cmds)
+            "visit" => a.visit(1)
+            _ => {
+                a.browser_event(browser.Event { id: 1, kind: "url", data: "https://another.invalid/new", document: 2 })
+                a.browser_event(browser.Event { id: 1, kind: "loaded", data: "https://another.invalid", document: 2 })
+                assert a.pages[0].actual_origin == "https://another.invalid"
+            }
+        }
+        let expected = if cause == "navigation" { "https://another.invalid/new" } else { "https://example.org/" }
+        assert !a.pages[0].editing && a.pages[0].location.value == expected
+        assert a.pages[0].committed == expected && !a.effects.any(|e| e is .WebOpen { .. })
+    }
+}
+
+test "same-document history with unchanged availability does not invent a load" {
+    let a = forwarded()
+    a.new_page("http://localhost:3000/start")
+    a.pages[0].live = true
+    a.browser_event(browser.Event { id: 1, kind: "url", data: "http://127.0.0.1:51234/start", document: 1 })
+    a.browser_event(browser.Event { id: 1, kind: "loaded", data: "http://127.0.0.1:51234", document: 1 })
+    a.browser_event(browser.Event { id: 1, kind: "navigation", data: "{\"back\":true,\"forward\":true,\"loading\":false}", document: 1 })
+    a.travel(1, .Back)
+    a.browser_event(browser.Event { id: 1, kind: "url", data: "http://127.0.0.1:51234/earlier", document: 2 })
+    assert a.pages[0].location.value == "http://localhost:3000/earlier" && !a.pages[0].loading
+    assert shareable(a, a.pages[0])
+    a.travel(1, .Forward)
+    assert !a.pages[0].loading
+    a.browser_event(browser.Event { id: 1, kind: "navigation", data: "{\"back\":true,\"forward\":true,\"loading\":true}", document: 3 })
+    assert a.pages[0].loading && !shareable(a, a.pages[0])
+}

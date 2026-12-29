@@ -1,0 +1,67 @@
+namespace desktop
+
+priv fn picker_fixture() -> App {
+    App { project: "/work", host: "devbox", remote: true, prefix: "view", connected: true, read_only: true }
+}
+
+test "Quick Open retains only the latest query and never submits a pending or empty path" {
+    let a = picker_fixture()
+    a.show(.File)
+    let id = a.seq
+    for q in ["s", "sr", "src", "src/ma"] { a.query.set(q); a.lookup() }
+    assert a.out.len() == 1 && a.pending.len() == 1
+    a.search_submit()
+    assert a.modal == .File && a.pending.len() == 1
+    a.receive(std.json.encode(Reply { id, op: "file.search", ok: true, paths: ["stale"] }))
+    assert a.search.hits.is_empty() && a.out.len() == 2 && a.out[1].contains("src/ma")
+    let fresh = a.seq
+    a.receive(std.json.encode(Reply { id: fresh, op: "file.search", ok: true }))
+    a.search_submit()
+    assert a.modal == .File && a.pending.is_empty()
+    a.query.set("main")
+    a.lookup()
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.search", ok: true, paths: ["src/main.blood"] }))
+    a.search_submit()
+    assert a.modal == .None && a.pending.len() == 1 && a.pending[0].path == "src/main.blood"
+}
+
+test "project search ignores dismissed queries, old failures and disconnected results" {
+    let a = picker_fixture()
+    a.show(.TextSearch)
+    assert a.out.is_empty()
+    a.query.set("sample")
+    a.lookup()
+    let old = a.seq
+    a.show(.File)
+    a.receive(std.json.encode(Reply { id: old, op: "file.searchContents", error: "old error" }))
+    assert a.search.error == "" && a.warning == "" && a.pending.len() == 1
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.search", error: "index unavailable" }))
+    assert a.search.error == "index unavailable"
+    a.lookup()
+    a.modal = .None
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.search", ok: true, paths: ["late"] }))
+    assert a.search.hits.is_empty()
+    a.show(.File)
+    a.disconnect("offline")
+    assert a.search.running == 0 && a.search.hits.is_empty() && a.pending.is_empty()
+}
+
+test "late search reads cannot open into a different tab or supersede a newer query" {
+    let a = picker_fixture()
+    a.start(.Chat)
+    let first = a.sessions.active
+    a.start(.Chat)
+    for switch in [true, false] {
+        a.show(.TextSearch)
+        a.query.set("word")
+        a.lookup()
+        let hit = SearchHit { path: "path", line: 2, matched: "word" }
+        a.receive(std.json.encode(Reply { id: a.seq, op: "file.searchContents", ok: true, matches: [hit], truncated: true }))
+        assert a.search.hits.len() == 1 && a.search.truncated
+        a.search_submit()
+        let read = a.seq
+        if switch { a.visit(first) } else { a.show(.File) }
+        a.receive(std.json.encode(Reply { id: read, op: "file.read", path: "path", text: "hello\nword", revision: "a", ok: true }))
+        assert a.files.is_empty() && a.sessions.active == first
+    }
+}

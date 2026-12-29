@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Optional real Codex smoke. Only an isolated CLI binary sees the fake provider.
+set -euo pipefail
+skip() { printf 'SKIP  %s\n' "$*"; exit 0; }
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+out=${BLOODOS_OUT:-"$root/out"}
+[[ -x $out/bloodcode && -f $out/host/client.mjs ]] || { echo 'Run scripts/build first.' >&2; exit 1; }
+for command in bwrap codex node; do
+    command -v "$command" >/dev/null || skip "$command is required for the local Codex smoke."
+done
+codex=$(realpath "$(command -v codex)")
+node=$(realpath "$(command -v node)")
+[[ $(head -c 4 "$codex") == $'\x7fELF' ]] || skip 'Install the standalone Linux Codex executable.'
+outer=$(readlink /proc/self/ns/net)
+isolate=(env -i "$(command -v bwrap)" --unshare-all --die-with-parent --new-session
+    --ro-bind /usr/bin /usr/bin --ro-bind /usr/lib /usr/lib --ro-bind /usr/lib64 /usr/lib64
+    --ro-bind /usr/share/git-core /usr/share/git-core
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64
+    --dev /dev --proc /proc --tmpfs /tmp --tmpfs /home --dir /etc --dir /home/offline --chdir /home/offline
+    --setenv HOME /home/offline --setenv USER offline --setenv SHELL /bin/bash
+    --setenv CODEX_HOME /home/offline/.codex --setenv LANG C.UTF-8 --setenv PATH /fixture/bin:/usr/bin:/bin)
+"${isolate[@]}" -- /bin/true || skip 'Requires isolated user, PID and network namespaces.'
+# Mount only programs and fixture code. No host configuration, user files, or sockets.
+exec timeout 90 "${isolate[@]}" --ro-bind "$codex" /fixture/bin/codex --ro-bind "$node" /fixture/bin/node \
+    --ro-bind "$out/bloodcode" /fixture/bloodcode --ro-bind "$out/host" /fixture/host \
+    --ro-bind "$root/host/test/codex-local.mjs" /fixture/smoke.mjs \
+    -- /fixture/bin/node /fixture/smoke.mjs "$outer" </dev/null

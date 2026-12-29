@@ -1,0 +1,155 @@
+/// Existing tabs stay private until the user picks a specific live document
+/// and confirms its origin. Neither the picker nor its contents cross the wire.
+namespace desktop
+
+fn handoff(t: Ticket) -> bool { t.req.tool == "browser.request_tab" }
+
+/// The full provider key stays in the scope. Only display a valid positive
+/// ordinal, paired with the local session number even for duplicate titles.
+fn run_label(session: u64, run: str) -> str {
+    let parts = run.split(":")
+    let n = parts.len()
+    if n >= 2 && parts[n - 2] == "ordinal" && parts[n - 1].len() <= 9 {
+        let i = std.num.parse_u64(parts[n - 1]) ?? 0
+        if i > 0 && "$i" == parts[n - 1] {
+            return "Run $i · session $session"
+        }
+    }
+    "Current run · session $session"
+}
+
+fn shareable(a: App, page: Web) -> bool {
+    if !a.connected || a.read_only || a.loading_resources || !current_space(a, page.id)
+        || !a.valid_page(page.id) || page.document == 0 || page.loading || page.error != ""
+        || page.committed == "" || page.actual_origin == "" { return false }
+    let i = desktop.sessions.row_index(a.sessions, page.id) ?? return false
+    if !a.sessions.rows[i].open || a.control.rights.any(|g| g.id == page.id) { return false }
+    let preview = a.resolve_preview(page.committed) ?? return false
+    preview == page.preview && approved_origin(preview.to_device(page.committed)) == page.actual_origin
+}
+
+fn select_handoff(mut a: App, id: u64, document: u64, nonce: str) {
+    let t = a.control.pending
+    if !current_prompt(a, nonce, "browser.request_tab") || t.args.target != 0 { return }
+    let p = a.page(id) ?? { control_drop(mut a, "denied"); return }
+    let page = a.pages[p]
+    if document != page.document || !shareable(a, page) { control_drop(mut a, "denied"); return }
+    a.control.pending.args.target = id
+    a.control.pending.document = document
+    a.control.pending.committed = page.committed.clone()
+    a.control.pending.origin = page.actual_origin.clone()
+    a.control.pending.source = page.preview.source.clone()
+    a.control.pending.preview = page.preview.clone()
+    let scope = control_scope(a, a.control.pending)
+    a.control.pending.selection = .Some(scope)
+    a.want_focus = true
+}
+
+fn approve_handoff(mut a: App, level: str, document: u64, nonce: str) {
+    let t = a.control.pending
+    if !current_prompt(a, nonce, "browser.request_tab")
+        || document == 0 || document != t.document || (level != "read" && level != "control") { return }
+    a.modal = .None
+    a.want_focus = true
+    control_level(mut a, level)
+}
+
+fn current_selection(a: App, t: Ticket) -> bool {
+    let i = a.page(t.args.target) ?? return false
+    let page = a.pages[i]
+    let selection = t.selection ?? return false
+    selection == control_scope(a, t) && (t.level == "read" || t.level == "control") && shareable(a, page)
+        && t.document == page.document && t.committed == page.committed
+        && t.preview == page.preview && t.origin == page.actual_origin
+}
+
+fn current_document(a: App, g: Right) -> bool {
+    // Only an existing-tab handoff is tied to one exact document. A newly
+    // created agent tab keeps its original same-origin navigation policy.
+    if g.document == 0 { return true }
+    let i = a.page(g.id) ?? return false
+    let page = a.pages[i]
+    a.valid_page(g.id) && !page.loading && page.error == "" && g.document == page.document
+        && g.preview == page.preview && g.origin == page.actual_origin && g.origin == approved_origin(page.preview.to_device(page.committed))
+}
+
+/// Render the effective authority on trusted monospaced lines. Never include
+/// navigation paths, fragments or query parameters in an approval prompt.
+fn approval_origin(t: Ticket) -> str {
+    if t.source == "" { t.origin.clone() } else { "${t.source} → ${t.origin}" }
+}
+
+fn origin_columns(w: f32) -> u64 { std.num.max(8.0f32, (w - 56.0) / 8.5).to_u64() }
+
+fn origin_fits(origin: str, w: f32, room: f32) -> bool {
+    let length = origin_columns(w)
+    w >= 306.0 && room >= 19.0 * ((origin.len() + length - 1) / length).to_f32()
+}
+
+fn show_origin(origin: str, w: f32, t: Palette, mut v: ui.View<Msg>) {
+    let length = origin_columns(w)
+    v.col("origin", ui.Box { w: .Fill }) { mut v =>
+        let at: u64 = 0
+        while at < origin.len() {
+            let end = origin.floor_char_boundary(std.num.min(origin.len(), at + length))
+            label(mut v, "part-$at", origin[at..end], t.warn, 13.0, true, 17u8)
+            at = end
+        }
+    }
+}
+
+fn handoff_dialog(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
+    let ticket = a.control.pending
+    let selected = ticket.args.target
+    let chat = a.chats.find_index(|c| c.key == ticket.req.session) ?? return
+    let title = short(ui.field_single_line(a.title(a.chats[chat].id)), 48)
+    let room = std.num.max(56.0, a.height - top - 205.0)
+    let origin = approval_origin(ticket)
+    let compact = a.height < 500.0
+    let fits = w >= 328.0 && origin_fits(origin, w, a.height - top - if compact { 207.0 } else { 254.0 })
+    v.col("details", ui.Box { gap: if compact { 5.0 } else { 10.0 }, style: v.style(ui.Style { pad: ui.Insets.all(if compact { 12.0 } else { 20.0 }) }) }) { mut v =>
+        label(mut v, "title", if selected == 0 { "Choose a tab to share" } else { "Share this tab with BloodCode?" }, t.fg, 16.0, true)
+        label(mut v, "chat", "BloodCode · $title", t.fg, 13.0, true)
+        label(mut v, "run", run_label(a.chats[chat].id, ticket.req.run), t.muted, 12.0, true)
+        label(mut v, "device", "${a.host} · ${a.checkout()}", t.muted, 12.0, true)
+        if selected == 0 {
+            let ids: Vec<u64> = []
+            for page in a.pages { if shareable(a, page) { ids.push(page.id) } }
+            if ids.is_empty() {
+                label(mut v, "empty", "No unshared, loaded tabs in this workspace.", t.muted, 13.0, true)
+            } else {
+                let height = std.num.min(room, 56.0 * ids.len().to_f32())
+                v.scroll("tabs", ui.Box { w: .Fill, h: .Fixed { pt: height } }) { mut v =>
+                    for id in ids {
+                        let p = a.page(id) ?? continue
+                        let page = a.pages[p]
+                        let title = short(ui.field_single_line(a.title(id)), 45)
+                        v.col("page-$id", ui.Box { h: .Fixed { pt: 56.0 }, w: .Fill }) { mut v =>
+                            item(mut v, "choose", "globe", "Tab $id · $title", "Review", t, false,
+                                .SharePage { id, document: page.document, nonce: ticket.nonce.clone() })
+                            label(mut v, "origin", approved_origin(page.committed), t.muted, 12.0, true, 17u8)
+                        }
+                    }
+                }
+            }
+        } else {
+            label(mut v, "target", "Tab $selected · ${short(ui.field_single_line(a.title(selected)), 50)}", t.fg, 14.0, true)
+            // Origin is a separate trusted line, never part of the untrusted page title.
+            if fits {
+                show_origin(origin, w, t, mut v)
+                let note = if w >= 480.0 { "This run can read visible content. Control also allows clicks, typing and scrolling." }
+                    else { "Control adds clicks, typing and scrolling." }
+                label(mut v, "note", note, t.muted, 12.0, true)
+            } else {
+                label(mut v, "size", "Enlarge the window to review the full origin.", t.warn, 13.0, true)
+            }
+        }
+        v.row("buttons", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, justify: .End }) { mut v =>
+            button(mut v, "cancel", "Deny", 66.0, t, .Dismiss)
+            if selected != 0 && fits {
+                button(mut v, "read", "Read only", 88.0, t, .ShareLevel { level: "read", document: ticket.document, nonce: ticket.nonce.clone() })
+                button(mut v, "control", "Allow control", 111.0, t, .ShareLevel { level: "control", document: ticket.document, nonce: ticket.nonce.clone() }, true)
+            }
+        }
+    }
+}

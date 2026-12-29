@@ -1,0 +1,371 @@
+/// Device-owned checkpoints deliberately serialize a narrow projection. App,
+/// host replies, WebViews, effects and permission grants must never become
+/// the on-disk format.
+namespace desktop
+
+struct Recovery {
+    fresh: bool = false
+    opened: bool = false
+    writable: bool = false
+    scope: str = ""
+    due: u64 = 0
+    limit: u64 = 0
+    failed: bool = false
+    notice: str = ""
+    detail: str = ""
+    quitting: bool = false
+    advance: bool = false
+    finishing: bool = false
+}
+
+@derive(std.Json)
+struct SavedWindow {
+    id: u64
+    workspace: u64
+    restore: bool
+    width: u64
+    height: u64
+    sidebar: bool
+    side: u64
+    active: u64
+    primary: u64
+    secondary: u64
+    stacked: bool
+    ratio: u64
+    focused: bool
+}
+
+@derive(std.Json)
+struct SavedTab {
+    id: u64
+    window: u64
+    app: str
+    alias: str = ""
+    open: bool = true
+    seen: u64 = 0
+    key: str = ""
+    started: bool = false
+    ended: bool = false
+    path: str = ""
+    revision: str = ""
+    dirty: bool = false
+    draft: str = ""
+    caret: u64 = 0
+    anchor: u64 = 0
+}
+
+@derive(std.Json)
+struct Checkpoint {
+    version: u64
+    scope: str
+    window: u64
+    dark: bool
+    grouped: bool
+    collapsed: Vec<str> = []
+    workspace_names: Vec<WorkspaceName> = []
+    windows: Vec<SavedWindow> = []
+    tabs: Vec<SavedTab> = []
+}
+
+priv fn app_key(k: desktop.sessions.Kind) -> str {
+    match k { .Chat => "chat", .Terminal => "terminal", .Browser => "browser", .Editor => "editor" }
+}
+
+priv fn app_kind(key: str) -> Option<desktop.sessions.Kind> {
+    match key {
+        "chat" => .Some(.Chat)
+        "terminal" => .Some(.Terminal)
+        "browser" => .Some(.Browser)
+        "editor" => .Some(.Editor)
+        _ => .None
+    }
+}
+
+fn App.recovery_scope(a: App) -> str {
+    if a.remote { "ssh:${a.host}:${a.verified_project}" } else { "local:${a.verified_project}" }
+}
+
+priv fn saved_window(p: Profile, restore: bool) -> SavedWindow {
+    SavedWindow {
+        id: p.id, workspace: p.workspace, restore
+        width: std.num.clamp(p.width, 420.0, 8192.0).to_u64()
+        height: std.num.clamp(p.height, 320.0, 8192.0).to_u64()
+        sidebar: p.sidebar, side: std.num.clamp(p.side_w, 136.0, 640.0).to_u64()
+        active: p.active, primary: p.primary, secondary: p.secondary
+        stacked: p.stacked, ratio: (p.ratio * 1_000_000.0 + 0.5).to_u64(), focused: p.focused
+    }
+}
+
+priv fn App.saved_tab(a: App, row: desktop.sessions.Row) -> Option<SavedTab> {
+    let id = row.id
+    let tab = SavedTab { id, window: row.window, app: app_key(row.kind), alias: row.alias.clone(), open: row.open, seen: row.last_seen }
+    match row.kind {
+        .Chat => {
+            let i = a.chat(id) ?? return .None
+            let c = a.chats[i]
+            tab.key = c.key.clone()
+            tab.started = c.started
+            tab.draft = c.draft.value.clone()
+            tab.caret = c.draft.selection.caret
+            tab.anchor = c.draft.selection.anchor
+        }
+        .Editor => {
+            let i = a.file(id) ?? return .None
+            let b = a.files[i].buffer
+            tab.path = b.path.clone()
+            tab.dirty = b.dirty
+            if b.dirty {
+                tab.revision = b.revision.clone()
+                tab.draft = desktop.editor.text(b)
+            }
+            let selection = desktop.editor.recovery_caret(b)
+            tab.caret = selection.caret
+            tab.anchor = selection.anchor
+        }
+        .Terminal => {
+            let i = a.term(id) ?? return .None
+            tab.key = a.terms[i].key.clone()
+            tab.started = true
+            tab.ended = a.terms[i].ended || !a.terms[i].started
+        }
+        .Browser => {}
+    }
+    .Some(move tab)
+}
+
+fn App.snapshot(a: App) -> Option<Checkpoint> {
+    let s = Checkpoint { version: 1, scope: a.recovery.scope.clone(), window: a.window, dark: a.dark, grouped: a.sessions.grouped }
+    s.workspace_names = a.workspace_names.clone()
+    for k in a.sessions.collapsed { s.collapsed.push(app_key(k)) }
+    if a.windows.is_empty() { s.windows.push(saved_window(a.profile(a.window), true)) }
+    for w in a.windows {
+        let p = a.profile(w.id)
+        s.windows.push(saved_window(p, if p.workspace == a.workspace { p.id == a.window } else { p.restore }))
+    }
+    if s.windows.len() > 32 { return .None }
+    let bytes: u64 = 0
+    for row in a.sessions.rows {
+        // Detached host sessions are rediscovered through sessions.list.
+        // Local drafts and explicit aliases have no other copy.
+        if !row.open && row.alias == "" {
+            let i = a.chat(row.id) ?? continue
+            if a.chats[i].draft.value == "" { continue }
+        }
+        let tab = a.saved_tab(row) ?? return .None
+        bytes += tab.draft.len()
+        if bytes > 8_388_608 || s.tabs.len() >= 512 { return .None }
+        s.tabs.push(move tab)
+    }
+    .Some(move s)
+}
+
+priv fn valid_id(id: u64) -> bool { id > 0 && id < 1_000_000_000 }
+
+priv fn valid_key(key: str) -> bool {
+    if key == "" || key.len() > 128 { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+priv fn valid_tab(t: SavedTab) -> bool {
+    if !valid_id(t.id) || !valid_id(t.window) || t.seen > 1_000_000_000_000 || t.draft.contains("\0") { return false }
+    if !valid_name(t.alias) || !t.open && t.app != "chat" && !(t.app == "terminal" && t.alias != "") { return false }
+    if t.app == "editor" {
+        if t.path == "" || t.path.len() > 4096 || t.path.starts_with("/") || t.path.contains("\0") || t.path.split("/").contains("..") { return false }
+        if t.revision.len() > 256 || t.dirty && t.revision == "" { return false }
+    } else if t.path != "" || t.revision != "" || t.dirty { return false }
+    if t.app == "chat" || t.app == "terminal" {
+        if !valid_key(t.key) { return false }
+    } else if t.key != "" { return false }
+    if t.app != "chat" && !t.dirty && t.draft != "" { return false }
+    app_kind(t.app) is .Some(_)
+}
+
+priv fn valid_checkpoint(s: Checkpoint, scope: str) -> bool {
+    if s.version != 1 || s.scope != scope || s.windows.is_empty() || s.windows.len() > 32 || s.tabs.len() > 512 || s.collapsed.len() > 4 { return false }
+    if s.windows.find_index(|p| p.id == s.window) is .None { return false }
+    if s.workspace_names.len() > s.windows.len() { return false }
+    for i in 0..s.workspace_names.len() {
+        let w = s.workspace_names[i]
+        if w.name == "" || !valid_name(w.name) || s.windows.find_index(|p| p.workspace == w.id) is .None
+            || s.workspace_names.find_index(|other| other.id == w.id) != .Some(i) { return false }
+    }
+    for i in 0..s.collapsed.len() {
+        if app_kind(s.collapsed[i]) is .None || s.collapsed.find_index(|k| k == s.collapsed[i]) != .Some(i) { return false }
+    }
+    let bytes: u64 = 0
+    for i in 0..s.tabs.len() {
+        let t = s.tabs[i]
+        bytes += t.draft.len()
+        if bytes > 8_388_608 || !valid_tab(t) || s.windows.find_index(|p| p.id == t.window) is .None { return false }
+        if s.tabs.find_index(|other| other.id == t.id || (t.key != "" && other.key == t.key)) != .Some(i) { return false }
+    }
+    for i in 0..s.windows.len() {
+        let w = s.windows[i]
+        if !valid_id(w.id) || !valid_id(w.workspace) || s.windows.find_index(|p| p.id == w.id) != .Some(i) { return false }
+        if w.width < 420 || w.height < 320 || w.width > 8192 || w.height > 8192 || w.side < 136 || w.side > 640 { return false }
+        if w.ratio < 100_000 || w.ratio > 900_000 || w.secondary != 0 && (w.primary == 0 || w.primary == w.secondary) { return false }
+        for id in [w.active, w.primary, w.secondary] {
+            if id != 0 && s.tabs.find_index(|t| t.id == id && t.window == w.id && t.open) is .None { return false }
+        }
+    }
+    true
+}
+
+priv fn App.restore_tab(mut a: App, t: SavedTab) {
+    let id = t.id
+    let kind = app_kind(t.app) ?? return
+    let title = match kind {
+        .Chat => if t.started { "Saved chat" } else { app_label(.Chat) }
+        .Editor => leaf(t.path)
+        .Terminal => "Terminal $id"
+        .Browser => "New tab"
+    }
+    a.sessions.rows.push(desktop.sessions.Row { id, kind, title, alias: t.alias.clone(), window: t.window, open: t.open, dirty: t.dirty, last_seen: t.seen })
+    a.sessions.next_id = std.num.max(a.sessions.next_id, id + 1)
+    a.sessions.clock = std.num.max(a.sessions.clock, t.seen)
+    match kind {
+        .Chat => {
+            // TextField.set intentionally flattens newlines. Keep native
+            // multiline drafts verbatim, but never restore undo or IME state.
+            let draft = ui.TextField { value: t.draft.clone(), rev: 1 }
+            draft.select(std.num.min(t.anchor, t.draft.len()), std.num.min(t.caret, t.draft.len()))
+            a.chats.push(Chat { id, key: t.key.clone(), started: t.started, detached: !t.open, draft, refreshing: t.open && t.started })
+        }
+        .Editor => {
+            let sel = ui.FieldSelection { anchor: t.anchor, caret: t.caret }
+            let buffer = desktop.editor.recover(t.path, t.revision, t.dirty, t.draft, sel)
+            a.files.push(File { id, buffer })
+        }
+        // A missing PTY stays exited. The transport must confirm a surviving
+        // host key before attaching and can never issue terminal.open here.
+        .Terminal => a.terms.push(Term {
+            id, key: t.key.clone(), started: true, ended: t.ended, refreshing: !t.ended, pane: desktop.terminal.open()
+        })
+        .Browser => a.pages.push(Web { id })
+    }
+}
+
+/// A host can take time to identify itself. Never replace work a user began
+/// while connecting or partially apply a corrupt or unsupported checkpoint.
+fn App.restore_checkpoint(mut a: App, raw: str) -> bool {
+    if !a.sessions.rows.is_empty() || !a.windows.is_empty() || !a.workspace_names.is_empty() || a.modal != .None { return false }
+    let s: Checkpoint = std.json.decode(raw) catch { std.json.Bad { .. } => return false }
+    if !valid_checkpoint(s, a.recovery.scope) { return false }
+    a.dark = s.dark
+    a.workspace_names = s.workspace_names.clone()
+    a.sessions.grouped = s.grouped
+    for k in s.collapsed { if app_kind(k) is .Some(kind) { a.sessions.collapsed.push(kind) } }
+    for w in s.windows {
+        a.windows.push(Profile {
+            id: w.id, workspace: w.workspace, restore: w.restore, width: w.width.to_f32(), height: w.height.to_f32(),
+            sidebar: w.sidebar, side_w: w.side.to_f32(), active: w.active, primary: w.primary, secondary: w.secondary,
+            stacked: w.stacked, ratio: w.ratio.to_f64() / 1_000_000.0, focused: w.focused
+        })
+        a.next_window = std.num.max(a.next_window, w.id + 1)
+        a.next_workspace = std.num.max(a.next_workspace, w.workspace + 1)
+    }
+    for t in s.tabs { a.restore_tab(t) }
+    let i = a.windows.find_index(|p| p.id == s.window) ?? return false
+    let current = a.windows[i].clone()
+    a.apply_profile(current)
+    a.want_focus = a.sessions.active != 0
+    true
+}
+
+fn App.begin_recovery(mut a: App, options: Launch) needs { desktop.device.Store, std.sys.Env } {
+    if !a.connected || a.verified_project == "" || a.recovery.opened || a.recovery.fresh { return }
+    a.recovery.opened = true
+    let base = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if !base.starts_with("/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.starts_with("/") { base = std.path.join(home, ".local/state") }
+    }
+    let dir = std.path.join(base, "bloodos/device")
+    // Never leave unsent drafts inside a checkout, even when the caller
+    // points XDG_STATE_HOME at that checkout.
+    let project = a.verified_project
+    if !dir.starts_with("/") || !a.remote && (project == "/" || dir == project || dir.starts_with("$project/")) {
+        a.recovery.notice = "Recovery off"
+        a.recovery.detail = "Choose a private state directory outside the checkout."
+        return
+    }
+    a.recovery.scope = a.recovery_scope()
+    let n = desktop.device.Store.open(std.bytes.of_str(dir), std.bytes.of_str(a.recovery.scope))
+    if n < 0 {
+        a.recovery.notice = "Recovery off"
+        a.recovery.detail = match n {
+            -2 => "Another BloodOS instance already saves this workspace."
+            -3 => "The invalid recovery file has been left untouched."
+            _ => "Check permissions on your private state directory."
+        }
+        return
+    }
+    if n > 0 {
+        let raw = desktop.device.load(n.to_u64()) ?? ""
+        let initial_width = a.width
+        let initial_height = a.height
+        if !a.sessions.rows.is_empty() || !a.windows.is_empty() || !a.workspace_names.is_empty() || a.modal != .None {
+            a.recovery.detail = "Already working. Prior recovery left untouched."
+        } else if !a.restore_checkpoint(raw) {
+            a.recovery.detail = "The invalid recovery file has been left untouched."
+        } else {
+            if options.dark is .Some(dark) { a.dark = dark }
+            if a.windows.find_index(|p| p.id == 1) is .Some(i) {
+                if options.width != 0 { a.windows[i].width = initial_width }
+                if options.height != 0 { a.windows[i].height = initial_height }
+                if a.window == 1 { a.width = a.windows[i].width; a.height = a.windows[i].height }
+            }
+            if a.files.find_index(|f| f.buffer.dirty) is .Some(_) || a.chats.find_index(|c| c.draft.value != "") is .Some(_) {
+                a.recovery.notice = "Drafts recovered"
+                a.recovery.detail = "Review recovered drafts before saving or sending."
+            }
+            a.recovery.writable = true
+            return
+        }
+        a.recovery.notice = "Recovery off"
+        desktop.device.Store.close()
+        return
+    }
+    a.recovery.writable = true
+    a.checkpoint()
+}
+
+/// Coalesce consecutive edits. Continuous typing cannot postpone a checkpoint
+/// indefinitely. Idle rendering and PTY traffic do not schedule disk writes.
+fn App.checkpoint(mut a: App) {
+    if !a.recovery.writable { return }
+    if a.recovery.limit == 0 { a.recovery.limit = a.now_ms + 2_000 }
+    a.recovery.due = std.num.min(a.now_ms + 500, a.recovery.limit)
+}
+
+fn App.checkpoint_now(mut a: App) {
+    if !a.recovery.writable { return }
+    a.recovery.limit = 1
+    a.recovery.due = 1
+}
+
+fn App.flush_recovery(mut a: App, force: bool) -> bool needs { desktop.device.Store } {
+    if !a.recovery.writable || a.recovery.due == 0 || !force && a.now_ms < a.recovery.due { return false }
+    a.recovery.due = 0
+    a.recovery.limit = 0
+    let ok = false
+    if a.snapshot() is .Some(s) && valid_checkpoint(s, a.recovery.scope) {
+        let raw = std.json.encode(s)
+        ok = desktop.device.Store.write(std.bytes.of_str(raw)) == 1
+    }
+    if !ok {
+        a.recovery.notice = "Recovery failed"
+        a.recovery.detail = "Check disk space and the size of your drafts."
+        a.recovery.failed = true
+    } else if a.recovery.failed {
+        a.recovery.failed = false
+        a.recovery.notice = "Recovery resumed"
+        a.recovery.detail = "Local draft recovery is working again."
+        return true
+    }
+    !ok
+}

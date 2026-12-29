@@ -1,0 +1,91 @@
+namespace desktop
+
+/// This identity never enters checkpoints or agent responses. The service
+/// named by source is reached only through this particular SSH listener.
+@derive(Eq)
+struct Preview {
+    source: str = ""
+    mapped: str = ""
+    host: str = ""
+    checkout: str = ""
+    binding: u64 = 0
+}
+
+fn url_tail(url: str) -> str {
+    let start = if url.starts_with("https://") { 8u64 } else { 7u64 }
+    for i in start..url.len() {
+        let c = url.byte(i)
+        if c == '/' || c == '?' || c == '#' { return url[i..url.len()].clone() }
+    }
+    ""
+}
+
+fn Preview.to_device(p: Preview, url: str) -> str {
+    if p.source == "" { url.clone() } else { "${p.mapped}${url_tail(url)}" }
+}
+
+fn Preview.to_logical(p: Preview, url: str) -> str {
+    if p.source == "" { url.clone() } else { "${p.source}${url_tail(url)}" }
+}
+
+/// Applies to address entry, terminal links and agent opens. The helper also
+/// restricts remote redirects and history, independent of temporary grants.
+fn App.resolve_preview(a: App, url: str) -> Option<Preview> {
+    if !a.remote { return .Some(Preview {}) }
+    let origin = approved_origin(url)
+    if origin.starts_with("https://") {
+        let host = origin[8..origin.len()].clone().split(":")[0].clone()
+        let labels = host.split(".")
+        let top = labels[labels.len() - 1]
+        if labels.len() < 2 || top == "localhost" || top == "local" || top == "" { return .None }
+        for i in 0..top.len() {
+            if top.byte(i) < 'a' || top.byte(i) > 'z' { return .None }
+        }
+        return .Some(Preview {})
+    }
+    let port = a.control.remote
+    if !a.connected || port == 0 || port != a.forward_port || a.control.local == 0 || a.verified_project == "" { return .None }
+    let suffix = if port == 80 { "" } else { ":$port" }
+    if origin != "http://localhost$suffix" && origin != "http://127.0.0.1$suffix" { return .None }
+    let mapped = if a.control.local == 80 { "http://127.0.0.1" } else { "http://127.0.0.1:${a.control.local}" }
+    .Some(Preview { source: origin, mapped, host: a.host.clone(), checkout: a.checkout(), binding: a.control.binding })
+}
+
+fn App.current_preview(a: App, p: Preview) -> bool {
+    if p.source == "" { return true }
+    let .Some(current) = a.resolve_preview(p.source) else { return false }
+    current == p
+}
+
+fn App.valid_page(a: App, id: u64) -> bool {
+    let i = a.page(id) ?? return false
+    let page = a.pages[i]
+    page.live && page.invalidating == 0 && a.current_preview(page.preview)
+}
+
+fn App.retire_view(mut a: App, id: u64, reason: str) {
+    let i = a.page(id) ?? return
+    control_close(mut a, id)
+    if a.web_focused == id { a.web_focused = 0 }
+    let waiting = a.pages[i].invalidating
+    if a.pages[i].live {
+        a.effects.push(.WebInvalidate(id))
+        waiting += 1
+    }
+    // Discard the old address, including its text field undo stack. Ignore
+    // events queued by the previous view through the invalidation ack.
+    a.pages[i] = Web { id, invalidating: waiting, error: reason.clone() }
+    desktop.sessions.rename(mut a.sessions, id, "New tab")
+}
+
+fn reset_forward(mut a: App) {
+    a.control.binding += 1
+    a.control.local = 0
+    a.control.remote = 0
+    if a.control.pending.source != "" { control_drop(mut a, "forward_lost") }
+    for i in 0..a.pages.len() {
+        if a.pages[i].preview.source == "" { continue }
+        let id = a.pages[i].id
+        a.retire_view(id, "Forward closed. Reopen the preview after reconnecting.")
+    }
+}

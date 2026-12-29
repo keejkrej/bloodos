@@ -44,8 +44,9 @@ lines.on("line", line => {
     if (method === "ping") return reply(id, {})
     if (method === "tools/list") return reply(id, { tools })
     if (method !== "tools/call") return reply(id, undefined, { code: -32601, message: "Unsupported method" })
-    if (!validTool(params?.name, params?.arguments) || pending.has(id) || pending.size >= 8)
+    const args = params?.arguments === undefined ? {} : params.arguments
+    if (!validTool(params?.name, args) || pending.has(id) || pending.size >= 8)
         return result(id, { ok: false, error: "Invalid or busy device tool" })
     pending.add(id)
-    send({ id, name: params.name, args: params.arguments })
+    send({ id, name: params.name, args })
 })

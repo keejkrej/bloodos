@@ -6,17 +6,22 @@ const NAV_H: f32 = 44.0
 
 priv fn keys(a: App, mut v: ui.View<Msg>, p: Profile) {
     v.key(.F { n: 11u8 }, ui.Mods {}, .Do(.Full))
-    v.key(.F { n: 6u8 }, ui.Mods {}, .Cycle(1))
-    v.key(.F { n: 6u8 }, ui.Mods { shift: true }, .Cycle(-1))
-    v.key(.Tab, ui.Mods { ctrl: true }, .Cycle(1))
-    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Cycle(-1))
+    v.key(.F { n: 6u8 }, ui.Mods {}, .Region(1))
+    v.key(.F { n: 6u8 }, ui.Mods { shift: true }, .Region(-1))
+    if a.page(p.active) is .Some(_) { browser_keys(mut v, p.active) }
     for primary in [true, false] {
         let m = ui.Mods { cmd: primary, ctrl: !primary }
         let shift = ui.Mods { cmd: primary, ctrl: !primary, shift: true }
-        v.key(.Char { ch: 'q' }, shift, .Do(.Quit))
+        v.key(.Tab, m, .Cycle(1))
+        v.key(.Tab, shift, .Cycle(-1))
+        // Blood on Linux maps both Q chords to the window manager close event.
+        v.key(.Char { ch: 'q' }, m, .CloseWindow)
+        v.key(.Char { ch: 'q' }, shift, .CloseWindow)
         v.key(.Char { ch: 'p' }, shift, .Do(.Show(.Commands)))
+        v.key(.Char { ch: 'k' }, shift, .Do(.Show(.Switcher)))
         v.key(.Char { ch: 'n' }, m, .Do(.Start(.Chat)))
         v.key(.Char { ch: 'o' }, m, .Do(.Start(.Editor)))
+        v.key(.Char { ch: 'f' }, shift, .Do(.Show(.TextSearch)))
         v.key(.Char { ch: 't' }, m, .Do(.Start(.Browser)))
         v.key(.Char { ch: 't' }, shift, .Do(.Start(.Terminal)))
         v.key(.Char { ch: 'b' }, shift, .Do(.Sidebar))
@@ -33,7 +38,10 @@ fn draw_window(a: App, p: Profile, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box.fill().with_style(base)) { mut v =>
         if !floating { keys(a, mut v, p) }
         v.row("desktop", ui.Box.fill()) { mut v =>
-            if geo.side > 0.0 { sidebar(a, p, geo.side, t, mut v) }
+            // Blood replays draw into a scratch view to find a field or input
+            // handler before committing a frame. Sidebar rows bind buttons and
+            // drags only. Keep the drag pass and every presented frame intact.
+            if geo.side > 0.0 && (!v.is_probe || v.drag_request is .Some(_)) { sidebar(a, p, geo.side, t, mut v) }
             v.col("body", ui.Box.fill().with_pad_all(frame_inset(p))) { mut v =>
                 if geo.second.id == 0 { pane(a, p, geo.first, t, mut v) }
                 else if p.stacked {
@@ -102,7 +110,7 @@ priv fn sidebar(a: App, p: Profile, side: f32, t: Palette, mut v: ui.View<Msg>) 
     v.col("sidebar", ui.Box { w: .Fixed { pt: side - 3.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.deep), clip_children: true, pad: inset }) }) { mut v =>
         v.row("workspace", ui.Box { w: .Fill, h: .Fixed { pt: HEADER }, align: .Center, gap: 8.0 }) { mut v =>
             icon_button(mut v, "menu", "menu", "Workspace menu", t, .Do(.Show(.Project)))
-            label(mut v, "workspace-name", "Workspace ${p.workspace}", t.muted, 13.0, true)
+            row_label(mut v, "workspace-name", a.workspace_name(p.workspace), t.muted)
             icon_button(mut v, "toggle", "sidebar", "Toggle sidebar", t, .Do(.Sidebar))
         }
         pad(mut v, "after-header", 2.0)
@@ -128,7 +136,7 @@ priv fn sidebar(a: App, p: Profile, side: f32, t: Palette, mut v: ui.View<Msg>) 
                         if !r.open || r.kind != kind || r.window != p.id { continue }
                         n += 1
                         if r.id == p.active { selected = true }
-                        if a.pending_approval(r.id) || control_label(a, r.id) != "" { attention = true }
+                        if collapsed && !attention && (a.pending_approval(r.id) || control_label(a, r.id) != "") { attention = true }
                     }
                     v.row(app_name(kind), ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
                         let hint = if n == 0 { "" } else { "$n" }
@@ -147,8 +155,22 @@ priv fn sidebar(a: App, p: Profile, side: f32, t: Palette, mut v: ui.View<Msg>) 
                 for r in a.sessions.rows { if r.window == p.id && r.open { tab(a, p, r, t, mut v) } }
             }
         }
+        if !a.control.rights.is_empty() {
+            let count = a.control.rights.len()
+            let name = if side >= 168.0 { "Agent access · $count" } else { "Access · $count" }
+            item(mut v, "grants", "online", name, "", t, false, .Do(.Show(.AgentAccess)), 28.0)
+        }
+        if a.recovery.notice != "" {
+            v.row("recovery", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+                let icon = if a.recovery.writable && !a.recovery.failed { "history" } else { "dot" }
+                item(mut v, "state", icon, a.recovery.notice, "", t, false, .Do(.Show(.Project)), 28.0)
+                icon_button(mut v, "dismiss", "x", "Dismiss recovery notice", t, .DismissRecovery)
+            }
+        }
         v.row("device", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
-            item(mut v, "status", if a.connected { "online" } else { "dot" }, if a.connected { a.host.clone() } else if a.host_fd >= 0 { "Connecting" } else { "Offline" }, "", t, false, .Do(.Show(.Project)), 28.0, 0, true)
+            let state = a.connection_label()
+            let label = if state == "" { a.host.clone() } else if a.connected && side >= 212.0 { "$state · ${a.host}" } else { state.clone() }
+            item(mut v, "status", if a.connected { "online" } else { "dot" }, label, "", t, false, .Do(.Show(.Project)), 28.0, 0, true)
             icon_button(mut v, "theme", "sun", "Switch appearance", t, .Do(.Theme))
         }
     }
@@ -160,10 +182,10 @@ priv fn tab(a: App, p: Profile, r: desktop.sessions.Row, t: Palette, mut v: ui.V
     let active = r.id == p.active
     let icon = if a.pending_approval(r.id) || r.dirty { "dot" } else if a.is_busy(r.id) || control_label(a, r.id) != "" { "online" } else if a.sessions.grouped { "" } else { app_icon(r.kind) }
     let indent: f32 = if a.sessions.grouped { 24.0 } else { 0.0 }
-    pad(mut v, "gap-${r.id}", 3.0)
-    v.row("row-${r.id}", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+    pad(mut v, "gap-${r.id}", TAB_GAP)
+    v.row("row-${r.id}", ui.Box { w: .Fill, h: .Fixed { pt: TAB_HEIGHT }, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
         let over = v.hover_within(v.scope_id())
-        item(mut v, "tab", icon, r.title, "", t, active, .Do(.Visit(r.id)), 28.0, r.id)
+        item(mut v, "tab", icon, r.label(), "", t, active, .Do(.Visit(r.id)), TAB_HEIGHT, r.id, false, a.insertion_mark)
         if over || active { icon_button(mut v, "menu", "more", "Session options", t, .Menu(r.id)) }
     }
 }
@@ -186,7 +208,7 @@ fn welcome(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
                     }
                     v.scroll("spaces", ui.Box.fill()) { mut v =>
                         for win in a.workspace_ids() {
-                            item(mut v, "space-$win", "group", "Workspace $win", "", t, win == p.workspace, .Do(.Workspace(win)), 32.0)
+                            item(mut v, "space-$win", "group", a.workspace_name(win), "", t, win == p.workspace, .Do(.Workspace(win)), 32.0)
                         }
                     }
                 }
@@ -213,7 +235,7 @@ fn welcome(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
                             pad(mut v, "after", 8.0)
                             recent = true
                         }
-                        item(mut v, "recent-${r.id}", app_icon(r.kind), r.title, app_name(r.kind), t, false, .Do(.Restore(r.id)), 40.0)
+                        item(mut v, "recent-${r.id}", app_icon(r.kind), r.label(), app_name(r.kind), t, false, .Do(.Restore(r.id)), 40.0)
                     }
                 }
             }

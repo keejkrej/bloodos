@@ -1,0 +1,60 @@
+namespace desktop
+
+/// Keep the same coordinate system as the X11 child. Agent controls move
+/// to their own line on narrow tiles so the address never collapses.
+fn browser_height(a: App, page: Web, width: f32) -> f32 {
+    let extra: f32 = if width < 610.0 && control_label(a, page.id) != "" { 36.0 } else { 0.0 }
+    let mapping: f32 = if page.preview.source != "" || pending_preview(a, page) is .Some(_) { 24.0 } else { 0.0 }
+    NAV_H + extra + mapping
+}
+
+priv fn pending_preview(a: App, page: Web) -> Option<Preview> {
+    if !a.remote || !page.editing || page.location.value.is_empty() { return .None }
+    let candidate = a.resolve_preview(page.location.value.trim()) ?? return .None
+    if candidate.source == "" { return .None }
+    .Some(candidate)
+}
+
+fn browser_destination(a: App, page: Web, t: Palette, mut v: ui.View<Msg>) {
+    let p = pending_preview(a, page) ?? page.preview.clone()
+    if p.source == "" { return }
+    let host = short(p.host, 18)
+    v.row("forward", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0,
+        style: v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 0.0) }) }) { mut v =>
+        label(mut v, "kind", "Forwarded", t.accent, 12.0)
+        label(mut v, "mapping", "$host:${a.control.remote} → 127.0.0.1:${a.control.local}", t.muted, 12.0, true)
+    }
+}
+
+fn browser_controls(id: u64, status: str, t: Palette, mut v: ui.View<Msg>) {
+    label(mut v, "control", status, t.warn, 12.0)
+    button(mut v, "pause", if status == "Paused" { "Resume" } else { "Pause" }, 66.0, t, .ToggleControl(id))
+    button(mut v, "stop", "Revoke", 64.0, t, .Revoke(id))
+}
+
+fn browser_history(page: Web, t: Palette, mut v: ui.View<Msg>) {
+    for step in [Travel.Back, Travel.Forward] {
+        let back = step == .Back
+        let enabled = if back { page.back } else { page.forward }
+        let name = if back { "Back" } else { "Forward" }
+        v.stack(name, ui.Box.fixed(28.0, 28.0)) { mut v =>
+            if enabled {
+                let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), radius: 6.0, hover_bg: .Some(t.hover),
+                    pressed_bg: .Some(t.pressed), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+                v.button_box("hit", name, .Fill, .Fill, hit, .WebTravel { id: page.id, step })
+                let owner = v.scope_id().child("hit")
+                focus_shape(mut v, owner, t, 6.0)
+            }
+            v.col("ink", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                v.canvas_static("icon", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                    let st = ui.canvas.StrokeStyle { width: 1.35, ink: if enabled { t.muted } else if t.dark { ui.Color.from_rgb(0x505050, 1.0) } else { ui.Color.from_rgb(0xbcbcbc, 1.0) } }
+                    let tip = ui.canvas.Pt.new(if back { 2.5 } else { 13.5 }, 8.0)
+                    c.line(tip, ui.canvas.Pt.new(if back { 13.5 } else { 2.5 }, 8.0), st)
+                    c.line(tip, ui.canvas.Pt.new(8.0, 2.5), st)
+                    c.line(tip, ui.canvas.Pt.new(8.0, 13.5), st)
+                }
+            }
+        }
+    }
+}

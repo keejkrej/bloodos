@@ -4,6 +4,10 @@ set -euo pipefail
 umask 022
 cd "$(dirname -- "$0")/.."
 name=bloodos-linux-x86_64
+if (( $# != 0 )) && { (( $# != 2 )) || [[ $1 != --verify-local ]]; }; then
+    echo "Usage: scripts/package-linux [--verify-local /absolute/path/to/archive]" >&2
+    exit 2
+fi
 if [[ ! -f out/build-mode || $(<out/build-mode) != --release ||
       ! -f out/host/profile || $(<out/host/profile) != '--release bundle=1' ||
       out/bloodos -nt out/build-mode || out/bloodcode -nt out/build-mode ]]; then
@@ -21,10 +25,10 @@ stage=$(mktemp -d "out/dist/.package.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 pkg="$stage/$name"
 mkdir -p "$pkg"/{host,fonts,licenses/{blood,wgpu-native}}
-for file in bloodos bloodcode bloodos-web.py libwgpu_native.so \
-    host/{client,device,mcp,service,tools}.mjs host/revision \
+for file in launch bloodos bloodcode bloodos-web.py libwgpu_native.so \
+    host/{chat,client,device,mcp,search,service,tools}.mjs host/revision \
     fonts/{inter.ttf,inter-440.ttf,inter-530.ttf,mono.ttf,inter-OFL.txt,ibmplexmono-OFL.txt} \
-    licenses/OpenCode.txt \
+    licenses/{OpenCode,T3Code}.txt \
     licenses/blood/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} \
     licenses/wgpu-native/LICENSE.MIT; do
     src="out/$file"
@@ -34,14 +38,23 @@ for file in bloodos bloodcode bloodos-web.py libwgpu_native.so \
     fi
     install -m 644 "$src" "$pkg/$file"
 done
-chmod 755 "$pkg"/{bloodos,bloodcode}
-install -m 755 scripts/launch "$pkg/launch"
+scripts/verify-fonts "$pkg/fonts"
+chmod 755 "$pkg"/{bloodos,bloodcode,launch}
+install -m 644 LICENSE NOTICE.md "$pkg/"
 install -m 644 docs/toolchain-packaging.md "$pkg/README.md"
 (
     cd "$pkg"
-    find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
-)
+    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+) > "$stage/SHA256SUMS"
+mv "$stage/SHA256SUMS" "$pkg/"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -czf "$stage/$name.tar.gz" -C "$stage" "$name"
+if (( $# == 2 )); then
+    cmp -s "$stage/$name.tar.gz" "$2" || {
+        echo "Archive differs from the local release. Run scripts/package-linux again." >&2
+        exit 1
+    }
+    exit 0
+fi
 chmod 600 "$stage/$name.tar.gz"
 mv -f "$stage/$name.tar.gz" "out/dist/$name.tar.gz"
 echo "Local preview archive saved to out/dist/$name.tar.gz"

@@ -1,8 +1,10 @@
 """Optional synthetic 3 vs. 63 session sample on the private X11 desktop.
 
-Each set has one draft, a 100 KiB file and a live shell with 1,000 lines of
-scrollback. The draft stays unsent, so these numbers exclude chat history.
+Each set has one settled 100-message offline chat, a draft, a 100 KiB file
+and a live shell with 1,000 lines of scrollback. Report the actual delivered
+history size. Time visible glyph changes independently of full-screen grabs.
 """
+import json
 import os
 from pathlib import Path
 import subprocess as sp
@@ -14,10 +16,14 @@ from PIL import ImageChops, ImageGrab
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import desktop as ui
+import stress_history
+import x11_echo
 
 
 def latency(w, label):
-    # Upper bound, including xdotool, Xvfb screen readback and pixel comparison.
+    x11_echo.measure(w, ui.screen, label)
+    # Preserve the original benchmark as an upper bound including xdotool,
+    # full Xvfb screen readback and pixel comparison in the test driver.
     left, top, width, height = ui.bounds(w)
     area = (left + 260, top + 60, left + width - 18, top + height - 15)
 
@@ -39,11 +45,12 @@ def latency(w, label):
             if elapsed > 1:
                 raise AssertionError(f"No visible {label} echo for {char}")
         time.sleep(.015)
-    print(f"{label} visible change, 100 keys, p95 {sorted(samples)[94]:.1f} ms")
+    print(f"{label} full-screen comparison, 100 keys, p95 {sorted(samples)[94]:.1f} ms")
 
 
 def scenario(pid, start, port):
     w = ui.wait("BloodOS window", lambda: next(iter(ui.windows()), None))
+    stress_history.install()
     ui.focus(w)
     for n in range(21):
         # 80 columns including the newline.
@@ -51,20 +58,22 @@ def scenario(pid, start, port):
     sp.run(["git", "add", "."], cwd=ui.PROJECT, check=True)
     ui.wait("isolated server", lambda: any(ui.STATE.glob("workspaces/*/userdata/server-runtime.json")))
     time.sleep(.75)
+    runtime, = ui.STATE.glob("workspaces/*/userdata/server-runtime.json")
+    server = json.loads(runtime.read_text())["pid"]
+    initial = None
     for n in range(21):
         ui.key("ctrl+n")
         time.sleep(.22)
+        stress_history.submit(n)
         ui.type_text(f"Draft {n} ")
-        if n in [0, 20]:
-            latency(w, "Chat")
+
         ui.key("ctrl+shift+t")
         time.sleep(.6)
         marker = ui.PROJECT / f"ready{n}"
         ui.type_text(f"seq 1 1000 && touch {marker.name}")
         ui.key("Return")
         ui.wait("shell scrollback", marker.exists)
-        if n in [0, 20]:
-            latency(w, "Terminal")
+
         ui.command("open file")
         ui.type_text(f"rows{n:02}.txt")
         time.sleep(.35)
@@ -73,10 +82,33 @@ def scenario(pid, start, port):
         print(f"Opened set {n+1}")
         if n in [0, 20]:
             label = f"{3*(n+1)} sessions"
+            stress_history.inspect(n + 1)
+            # Finish opening every tab before timing any of the three. Walk
+            # backwards through this set, then return to the editor for idle.
             latency(w, "Editor")
+            ui.key("ctrl+shift+Tab")
+            time.sleep(.25)
+            latency(w, "Terminal")
+            ui.key("ctrl+shift+Tab")
+            time.sleep(.25)
+            latency(w, "Chat")
+            ui.key("ctrl+Tab")
+            time.sleep(.25)
+            ui.key("ctrl+Tab")
+            time.sleep(.25)
             ui.evidence(w, label)
             print("Settling for 60s")
             time.sleep(60)
+            # The budget compares PSS at the start of the idle CPU interval.
+            groups = ui.usage(pid)
+            assert server in groups["host"], "Measurement excludes the local service"
+            assert "web" not in groups, "Unexpected child outside the local host"
+            memory = groups["desktop"][pid][1] / 1024
+            print(f"{label} after 60s idle, desktop {memory:.1f} MiB PSS")
+            if initial is None:
+                initial = memory
+            else:
+                print(f"Desktop growth from 3 to 63 sessions {memory - initial:+.1f} MiB PSS")
             ui.sample(pid, label, 60)
 
 

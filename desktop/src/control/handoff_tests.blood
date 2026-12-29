@@ -1,0 +1,175 @@
+namespace desktop
+
+fn handoff_fixture() -> App {
+    let a = control_fixture()
+    a.new_page("")
+    a.pages[0] = Web { id: 3, live: true, document: 88,
+        committed: "https://example.org/private", actual_origin: "https://example.org" }
+    a.visit(1)
+    a
+}
+
+fn request_handoff(mut a: App, level: str) {
+    control_call(mut a, "browser.request_tab", AgentArgs {})
+    let nonce = a.control.pending.nonce.clone()
+    select_handoff(mut a, 3, 88, nonce)
+    approve_handoff(mut a, level, 88, nonce)
+    control_apply(mut a)
+    assert a.control.pending.step == .Grant
+    a.control.pending.step = .Granting
+}
+
+test "agent handoff refuses injected targets, old prompts and changed documents without leaking tab data" {
+    let a = handoff_fixture()
+    control_call(mut a, "browser.request_tab", AgentArgs { target: 3 })
+    assert a.control.pending.args.target == 0 && a.out.is_empty()
+    let old = a.control.pending.nonce.clone()
+    control_answer(mut a, false)
+    control_call(mut a, "browser.request_tab", AgentArgs {})
+    select_handoff(mut a, 3, 88, old)
+    assert a.control.pending.args.target == 0
+    let nonce = a.control.pending.nonce.clone()
+    select_handoff(mut a, 3, 88, nonce)
+    approve_handoff(mut a, "control", 88, old)
+    assert a.control.pending.step == .Prompt && a.out.len() == 1
+    approve_handoff(mut a, "control", 88, nonce)
+    a.pages[0].document = 89
+    control_apply(mut a)
+    assert a.control.pending.step == .Idle && a.control.rights.is_empty()
+    for message in a.out {
+        let reply: AgentResult = std.json.decode(message)?
+        assert reply.data == std.json.encode(Failure { error: "denied" })
+    }
+    assert run_label(3, "run:thread:other:ordinal:7") == "Run 7 · session 3"
+    assert run_label(3, "untrusted:ordinal:one") == "Current run · session 3"
+}
+
+test "agent handoff rechecks the exact document and project on helper acknowledgement" {
+    for case in ["rejected", "wrong-document", "host", "checkout", "loading", "read-only", "run-ended"] {
+        let a = handoff_fixture()
+        request_handoff(mut a, "control")
+        if case == "host" { a.host = "other" }
+        if case == "checkout" { a.project = "/other" }
+        if case == "loading" { a.pages[0].loading = true }
+        if case == "read-only" { a.read_only = true }
+        if case == "run-ended" { control_end(mut a, "chat-1", "x") }
+        let kind = if case == "rejected" { "grant_rejected" } else { "granted" }
+        let document = if case == "wrong-document" { 89u64 } else { 88u64 }
+        let _ = process_browser(mut a, browser.Event { id: 3, kind, document, data: "fresh" })
+        assert a.control.rights.is_empty() && a.control.pending.step == .Idle && a.pages[0].live
+    }
+}
+
+test "agent handoff preserves focus and allows only the user to visit a cross-window grant" {
+    let a = handoff_fixture()
+    a.move_window(3, 0)
+    let target = a.window
+    a.enter(1)
+    request_handoff(mut a, "read")
+    assert process_browser(mut a, browser.Event { id: 3, kind: "granted", document: 88, data: "fresh" })
+    assert a.window == 1 && a.sessions.active == 1 && a.activate_window == 0 && a.pages.len() == 1
+    assert a.control.rights.len() == 1 && !shareable(a, a.pages[0])
+    control_call(mut a, "browser.click", AgentArgs { target: 3, ref: "foo" })
+    assert a.out[1].contains("access_denied")
+    a.show(.AgentAccess)
+    access_visit(mut a, 3, false)
+    assert a.window == target && a.activate_window == target && a.sessions.active == 3 && a.window_of(3) == target
+    a.show(.AgentAccess)
+    access_visit(mut a, 3, true)
+    assert a.window == 1 && a.activate_window == 1 && a.sessions.active == 1
+    a.pages[0].document = 89
+    let _ = process_browser(mut a, browser.Event { id: 3, kind: "url", document: 89, data: "https://example.org/other" })
+    assert a.control.rights.is_empty() && a.pages[0].live
+}
+
+test "agent handoff requires current mapped service and a loaded, live tab" {
+    let a = handoff_fixture()
+    a.remote = true
+    a.verified_project = a.project.clone()
+    a.forward_port = 3000
+    a.pages[0].committed = "http://localhost:3000/draft"
+    a.pages[0].actual_origin = "http://127.0.0.1:53200"
+    assert !shareable(a, a.pages[0])
+    assert process_agent(mut a, "{\"event\":\"agent.forward\",\"remotePort\":3000,\"localPort\":53200}")
+    let preview = a.resolve_preview(a.pages[0].committed) ?? Preview {}
+    a.pages[0].preview = move preview
+    assert shareable(a, a.pages[0])
+    request_handoff(mut a, "control")
+    assert process_browser(mut a, browser.Event { id: 3, kind: "granted", document: 88, data: "fresh" })
+    assert a.control.rights.len() == 1
+    reset_forward(mut a)
+    assert a.control.rights.is_empty() && !shareable(a, a.pages[0])
+}
+
+test "agent handoff excludes private, unavailable and loading pages and manages Find from the same panel" {
+    let a = handoff_fixture()
+    a.pages[0].live = false
+    assert !shareable(a, a.pages[0])
+    a.pages[0].live = true
+    a.pages[0].loading = true
+    assert !shareable(a, a.pages[0])
+    a.pages[0].loading = false
+    a.pages[0].error = "unavailable"
+    assert !shareable(a, a.pages[0])
+    a.pages[0].error = ""
+    a.windows.push(Profile { id: 2, workspace: 2 })
+    a.sessions.rows[2].window = 2
+    assert !shareable(a, a.pages[0])
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    a.modal = .None
+    control_answer(mut a, true)
+    control_apply(mut a)
+    a.show(.AgentAccess)
+    control_toggle(mut a, 2)
+    assert access_paused(a, a.control.rights[0])
+    control_toggle(mut a, 2)
+    assert !access_paused(a, a.control.rights[0])
+    control_call(mut a, "computer.act", AgentArgs { target: 2, action: "open", ref: "1-1-1" })
+    assert a.out[1].contains("stale")
+    control_close(mut a, 2)
+    assert a.control.rights.is_empty()
+}
+
+test "agent control callbacks cannot authorize replacement requests or another tool" {
+    let a = control_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    let find = a.control.pending.nonce.clone()
+    update(mut a, .Dismiss, mut cmds)
+    control_call(mut a, "browser.open", AgentArgs { url: "https://example.org/a" })
+    let first = a.control.pending.nonce.clone()
+    update(mut a, .AllowFind { nonce: find.clone() }, mut cmds)
+    update(mut a, .AllowFind { nonce: first.clone() }, mut cmds)
+    assert a.modal == .Control && a.control.pending.step == .Prompt
+    update(mut a, .Dismiss, mut cmds)
+    control_call(mut a, "browser.open", AgentArgs { url: "https://other.invalid/b" })
+    update(mut a, .ControlLevel { level: "control", nonce: first.clone() }, mut cmds)
+    assert a.modal == .Control && a.control.pending.step == .Prompt
+    a.modal = .None
+    update(mut a, .ControlLevel { level: "read", nonce: a.control.pending.nonce.clone() }, mut cmds)
+    assert a.control.pending.step == .Prompt
+    control_drop(mut a, "denied")
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    let now = a.control.pending.nonce.clone()
+    update(mut a, .AllowFind { nonce: find.clone() }, mut cmds)
+    update(mut a, .ControlLevel { level: "control", nonce: now.clone() }, mut cmds)
+    assert a.modal == .Control && a.control.pending.step == .Prompt
+    update(mut a, .AllowFind { nonce: now.clone() }, mut cmds)
+    control_apply(mut a)
+    assert a.control.rights.len() == 1 && a.control.rights[0].id == 2 && a.pages.is_empty()
+}
+
+test "agent control new tab origin preserves the domain suffix and omits the private URL" {
+    let a = control_fixture()
+    let label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let origin = "https://$label.$label.$label.$label.example.org"
+    control_call(mut a, "browser.open", AgentArgs { url: "$origin/private?token=hidden" })
+    assert approval_origin(a.control.pending) == origin
+    assert origin_fits(origin, 560.0, 100.0)
+    assert !origin_fits(origin, 330.0, 40.0)
+    for line in control_details(a) { assert !line.contains("private") && !line.contains("hidden") }
+    // A generic approval with no access mode must never default to control.
+    control_answer(mut a, true)
+    control_apply(mut a)
+    assert a.pages.is_empty() && a.control.rights.is_empty()
+}

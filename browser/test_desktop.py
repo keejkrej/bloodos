@@ -1,0 +1,208 @@
+"""Private-X11 smoke for a real desktop, real WebKit and synthetic SSH events."""
+
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+
+from PIL import ImageGrab
+
+
+# The relay test covers SSH setup separately. Listen on the logical port as
+# well as the two forwarded ports so a device-local fallback is observable.
+RELAY = """
+import { readFileSync, existsSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const send = msg => console.log(JSON.stringify(msg))
+const forward = localPort => send({event:'agent.forward', localPort, remotePort:Number(process.env.BLOODOS_FORWARD_PORT)})
+send({event:'ready', workspace:'/fixture', readOnly:false})
+forward(Number(process.env.FIRST))
+const timer = setInterval(() => {
+    if (!existsSync('event')) return
+    const event = readFileSync('event','utf8')
+    if (event === 'replace' && !timer.replaced) {
+        timer.replaced = true
+        forward(Number(process.env.SECOND))
+    }
+    if (event === 'drop') process.exit()
+}, 40)
+for await (const line of createInterface({input:process.stdin})) {
+    send({...JSON.parse(line), ok:true, chats:[], terminals:[], paths:[]})
+}
+clearInterval(timer)
+"""
+
+
+class Page(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.server.requests.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        color = "#112244" if self.path == "/next" else "#442211"
+        self.wfile.write(f"""<title>Import fixture</title><body style="background:{color}">
+          <input style="width:200px;height:60px">
+          <button style="width:180px;height:50px" onclick="for(let n=1;n<=4;n++)history.pushState(null,'','/phase-'+n)">History</button>
+          </body>""".encode())
+
+
+def wait(label, condition, timeout=9):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = condition()
+        if value:
+            return value
+        time.sleep(.08)
+    raise AssertionError(f"Timed out waiting for {label}")
+
+
+def x(*args):
+    return sp.run(["xdotool", *map(str, args)], capture_output=True, timeout=4).stdout.decode().strip()
+
+
+def key(chord):
+    sp.run(["xdotool", "key", "--clearmodifiers", chord], check=True, timeout=4)
+    time.sleep(.22)
+
+
+def type_address(url):
+    key("ctrl+l")
+    sp.run(["xdotool", "type", "--clearmodifiers", "--delay", "14", "--", url], check=True, timeout=5)
+
+
+def open_page(url):
+    type_address(url)
+    key("Return")
+
+
+def check_address(url):
+    key("ctrl+l")
+    key("ctrl+c")
+    text = sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3).decode()
+    assert text == url, (text, url)
+
+
+def scenario(folder, binary, decoy, first, second):
+    (folder / "relay.mjs").write_text(RELAY)
+    env = dict(os.environ, HOME=str(folder), BLOODOS_HOME=str(folder / "state"), BLOODOS_CLIENT=str(folder / "relay.mjs"),
+               BLOODOS_WEB_HELPER=str(Path(__file__).with_name("bloodos-web.py").resolve()),
+               BLOODOS_SSH="devbox", BLOODOS_FORWARD_PORT=str(decoy.server_port),
+               FIRST=str(first.server_port), SECOND=str(second.server_port))
+    app = sp.Popen([binary, "--workspace", "/fixture", "--fresh"], cwd=folder, env=env)
+    try:
+        w = wait("BloodOS", lambda: x("search", "--onlyvisible", "--name", "^BloodOS$"))
+        x("windowactivate", "--sync", w)
+        time.sleep(.7)
+        x0, y0 = (int(s.split("=")[1]) for s in x("getwindowgeometry", "--shell", w).splitlines() if s.startswith(("X=", "Y=")))
+
+        def color():
+            return ImageGrab.grab(bbox=(x0+360, y0+350, x0+361, y0+351)).getpixel((0, 0))
+
+        home, next_page = (68, 34, 17), (17, 34, 68)
+        logical = f"http://localhost:{decoy.server_port}"
+        key("ctrl+n")
+        key("ctrl+t")
+        open_page(logical + "/")
+        wait("mapped preview", lambda: color() == home)
+        # Keep the pointer over the WebView while the URL is selected.
+        # With ancestor focus alone X11 can still send typing into the page.
+        x("mousemove", "--window", w, 320, 150, "click", 1)
+        time.sleep(.3)
+        open_page(logical + "/next")
+        wait("address edit after child focus", lambda: color() == next_page)
+        key("alt+Left")
+        wait("native back", lambda: color() == home)
+        key("72")  # F6 on Xvfb
+        key("alt+Right")
+        wait("child forward", lambda: color() == next_page)
+        key("ctrl+Tab")
+        wait("chat", lambda: color() not in (home, next_page))
+        key("ctrl+shift+Tab")
+        wait("preserved browser", lambda: color() == next_page)
+        # Escape, entering WebKit by keyboard and returning by pointer all
+        # abandon an unsubmitted URL. Ctrl+L must select the logical address.
+        for chord in ("Escape", "72", "pointer"):
+            type_address("https://unused.invalid")
+            if chord == "pointer":
+                x("mousemove", "--window", w, 320, 150, "click", 1)
+                time.sleep(.3)
+            else:
+                key(chord)
+            check_address(logical + "/next")
+
+        # Push four same-document entries, then traverse two interior ones.
+        # Both history controls stay enabled, so WebKit need not emit a load.
+        x("mousemove", "--window", w, 530, 155, "click", 1)
+        time.sleep(.4)
+        check_address(logical + "/phase-4")
+        key("alt+Left")
+        check_address(logical + "/phase-3")
+        key("alt+Left")
+        check_address(logical + "/phase-2")
+        # A stuck Loading label occupies the trailing edge of the toolbar.
+        bar = ImageGrab.grab(bbox=(x0+1120, y0+63, x0+1183, y0+92))
+        assert not any(b > r + 35 and b > 180 for r, _, b in bar.getdata()), "stuck Loading"
+        (folder / "event").write_text("replace")
+        wait("retirement", lambda: color() not in (home, next_page))
+        key("alt+Left")
+        key("ctrl+r")
+        assert second.requests == [] and color() not in (home, next_page)
+        open_page(logical + "/again")
+        wait("explicit reopen", lambda: color() == home)
+        assert second.requests[0] == "/again"
+        (folder / "event").write_text("drop")
+        wait("relay EOF", lambda: color() not in (home, next_page))
+        count = len(second.requests)
+        key("alt+Left")
+        key("ctrl+r")
+        open_page(logical + "/offline")
+        time.sleep(.4)
+        assert len(second.requests) == count and decoy.requests == []
+        assert first.requests[:2] == ["/", "/next"]
+    except Exception:
+        ImageGrab.grab().save(folder / "failure.png")
+        raise
+    finally:
+        app.terminate()
+        app.wait(timeout=5)
+
+
+def run(binary):
+    folder = Path(tempfile.mkdtemp(prefix="bloodos-preview."))
+    print(f"Preview test directory {folder}")
+    with ExitStack() as stack:
+        servers = []
+        for _ in range(3):
+            server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Page))
+            server.requests = []
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            stack.callback(server.shutdown)
+            servers.append(server)
+        wm = sp.Popen(["openbox", "--sm-disable"], env=dict(os.environ, HOME=str(folder)))
+        try:
+            time.sleep(.4)
+            scenario(folder, binary, *servers)
+        finally:
+            wm.terminate()
+            wm.wait(timeout=5)
+    print("ok: remote mapping, child focus, URL drafts, same-document history, tab cycling, forward replacement and relay loss")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--private":
+        run(Path(sys.argv[2]))
+    else:
+        binary = Path(sys.argv[1] if len(sys.argv) > 1 else "out/bloodos").resolve()
+        with tempfile.TemporaryDirectory() as runtime:
+            sp.run(["xvfb-run", "-a", "-s", "-screen 0 1350x900x24 -nolisten tcp -noreset",
+                    "dbus-run-session", "--", sys.executable, "-I", __file__, "--private", binary],
+                   env=dict(PATH=os.environ["PATH"], HOME=runtime, XDG_RUNTIME_DIR=runtime, LANG="C.UTF-8",
+                            GDK_BACKEND="x11", LIBGL_ALWAYS_SOFTWARE="1"), check=True)

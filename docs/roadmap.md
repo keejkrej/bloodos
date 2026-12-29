@@ -1,0 +1,49 @@
+# BloodOS release roadmap
+
+The first production target is a full day of development on x86-64 Linux. Start in a local checkout, connect to a devbox, let an agent test a preview while you edit, then close the desktop and pick up the work again.
+
+The [developer preview](../README.md) includes the recovery and navigation features below, plus a local installer. Its automated desktop tests use a private X11 display, synthetic projects and an offline provider. The next step is to repeat the workflow with a real provider, a second machine and a hardware GPU. Public binary distribution remains on hold.
+
+The [loopback OpenSSH test](../host/README.md#build-and-check) passed on one Linux machine with separate client and host directories. It covered remote search, chat recovery, a forwarded WebKit preview and revocation when the connection dropped. The page stayed disconnected until explicitly reopened. Run `scripts/test-desktop --ssh` to repeat it.
+
+## A. Recover work after an interruption
+
+The preview includes [device checkpoints](../README.md#recovery-and-privacy), read-only connections and [host reconciliation](../host/README.md#reconnect-after-a-failure). Run [the recovery suite](../scripts/test-recovery) with the offline provider for local coverage. It simulates a dropped relay. Repeat these checks in a disposable checkout on a real devbox before release.
+
+| Outcome | Acceptance check |
+| --- | --- |
+| Recover the last device checkpoint | Put a draft and a dirty file in separate windows. Hide one workspace, kill the client and reopen the same checkout. Check the original session IDs, layout and drafts. Repeat with another host, a second launch and a damaged checkpoint. Keep recovery data private to the device and isolate each host and checkout. |
+| Quit deliberately | Edit files in two workspaces. Save one, cancel the next prompt and check the remaining draft. Repeat with Discard and verify the discarded edit stays gone after restart. |
+| Reconnect safely | Drop SSH during a prompt, approval, terminal command and save. Verify each effect occurs at most once. Reattach to the surviving shell and thread. A stopped shell stays stopped. Retain both versions when the file changed on disk. |
+| Respect effective access | Reconnect read-only. Show the host, checkout and access level. Retain drafts and block writes in the desktop and host. Never restore an agent grant or automatically load a previous page. |
+| Build from a fresh clone | Run [Linux CI](../.github/workflows/linux.yml) with an empty cache, no sibling checkout and no provider credentials. Build the pinned sources, run the [offline checks](../README.md#development) and reject a damaged download. |
+| Keep typing responsive | Profile the expanded, collapsed and hidden sidebar with the same sessions. Measure input handling separately from display and test-driver costs. Verify that optimizing hidden rows preserves focus, selection and tear-off. |
+
+## B. Work across apps without losing focus
+
+| Available in the preview | What to verify on a candidate |
+| --- | --- |
+| [Keyboard navigation and session names](design.md#sidebar-grouping) | Run `scripts/test-desktop --organization`. Move and rename tabs across multiple windows. Use Back, Forward and the address field from inside a page. Repeat the [interaction checks](design.md#interaction-checks) at both display scales and in both themes. |
+| Search saved files and jump into a draft | Run `scripts/test-desktop --search`. Check repeated matches, Unicode and stale results in a checkout with unsaved edits. Repeat with read-only access on a devbox. |
+| [Share an existing page](browser.md#share-a-page-you-already-opened) and supervise grants | Run `scripts/test-agent`, then repeat the [Browser acceptance run](browser.md#first-acceptance-run) with a real provider. Start with a partially filled form. Keep typing in the editor while the agent uses it. Pause and revoke from another app. Check late replies and stale references. |
+| [Forward a devbox preview](../browser/README.md#remote-previews) | Put distinct fixtures on the same loopback port on both machines. Open the approved forward as a user and as an agent. Both must reach the devbox. Drop the tunnel and check that neither reaches the local fixture. Require a fresh mapping and permission to resume. |
+| [Incremental chat updates](../host/README.md#state-and-trust) | Run `node host/test/run.mjs`. Attach to a populated thread, stream a long response and measure bytes on the [control connection](spec.md#what-crosses-the-network). Drop an update and check that a fresh snapshot restores the conversation without duplicating text. |
+
+## C. Qualify a public Linux release
+
+Keep the [preview archive](toolchain-packaging.md) private while distribution checks are open. Record the commit, build profile, host revision, display backend, test results and outstanding failures for each candidate.
+
+- **Installation and upgrades.** Run `scripts/test-distribution`, `scripts/package-linux` and `scripts/test-installation` after a release build. Extract the archive on a clean machine with only the documented runtime dependencies. Verify the file manifest, launch from a path containing spaces, upgrade a saved workspace and rehearse rollback. Check which local and host data remain after [removal](toolchain-packaging.md#install-for-your-account).
+- **Real work.** Run the [development demo](mvp.md#the-demo) with an authenticated provider and two client machines. Repeat the [release checks](mvp.md#release-checks) against the integrated BloodEdit view. Exercise disconnects, suspend, moving live tabs and repeated WebView startup and shutdown over a workday. Track surviving processes, file descriptors and memory.
+- **Security and privacy.** Review host authorization, agent grants, WebView isolation and the update path. Check which data leave each machine. Document retention, deletion and any telemetry. Inspect logs and public test artifacts for credentials, project contents, prompts and browsing data. Provide a private vulnerability reporting channel.
+- **Distribution.** Original BloodOS contributions use the [MIT license](../LICENSE). Check the [third-party notices](../NOTICE.md) and resolve redistribution of the pinned BloodCode host. Obtain explicit approval to publish binaries. Verify a signed release and reject a modified download before offering installation instructions.
+
+### Performance evidence
+
+Run `scripts/test-desktop --stress` for the [local workload](../tests/stress.py). Compare three sessions with 63. Each set includes a 100-message offline chat, a 100 KiB file and a shell with 1,000 lines of scrollback. Keep older draft-only runs separate. Report the input driver and screen readback method alongside the results.
+
+Compare measurements against the [performance budget](mvp.md#performance-budget) on local and remote hosts. Record launch times, input latency, idle CPU and memory separately for the desktop, host and WebView processes. Report both the software renderer and a hardware GPU. Repeat with live inference and a long conversation to catch stalls during streaming.
+
+## Additional platforms
+
+Qualify native Wayland separately. Test embedding, clipping, focus, trusted overlays and window capture with Xwayland disabled. Run the same [WebView checks](browser.md#engine-feasibility) and desktop workflows on macOS and Windows before advertising support for either platform.

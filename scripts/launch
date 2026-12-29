@@ -1,6 +1,71 @@
 #!/bin/sh
-# Installed next to the executable by scripts/package-linux.
+# Run the same launcher from a source build or an extracted bundle.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ -n "${DISPLAY:-}" ]; then unset WAYLAND_DISPLAY; fi
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+if [ -n "${DISPLAY:-}" ]; then
+    unset WAYLAND_DISPLAY
+elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    unset DISPLAY
+    case " $* " in
+        *' --headless-render '*|*' --doctor '*) ;;
+        *) echo "BloodOS is using native Wayland. Browser and window capture require Xwayland or X11 with DISPLAY set." >&2 ;;
+    esac
+fi
+if [ "${1:-}" = --doctor ]; then
+    if [ "$#" -ne 1 ]; then echo "Use --doctor alone." >&2; exit 2; fi
+    if [ -f "$root/SHA256SUMS" ]; then
+        (cd "$root" && sha256sum --quiet --strict --check SHA256SUMS) || {
+            echo "Bundle checksum verification failed. Extract a fresh copy." >&2
+            exit 1
+        }
+    fi
+    # Leave the project, host service, provider and users' sessions untouched.
+    work=$(mktemp -d "${TMPDIR:-/tmp}/bloodos-doctor.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    failed=0
+    check() {
+        label=$1
+        shift
+        if "$@" >"$work/detail" 2>&1; then
+            printf 'ok    %s\n' "$label"
+        else
+            printf 'FAIL  %s\n' "$label" >&2
+            tail -n 4 "$work/detail" >&2
+            failed=1
+        fi
+    }
+    check_relay() {
+        # An absent checkout exercises Node's static imports and argument
+        # handling without reaching SSH, creating a service or using a key.
+        if env -i PATH="$PATH" HOME="$work" BLOODOS_HOME="$work/state" node "$root/host/client.mjs" \
+            --workspace "$work/missing-checkout" </dev/null >"$work/reply"; then
+            echo "Unexpected success for an absent checkout." >&2
+            return 1
+        fi
+        test -s "$work/reply" && test -s "$root/host/mcp.mjs" && test ! -e "$work/state" &&
+            env -i PATH="$PATH" HOME="$work" node -e '
+                const reply = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+                process.exitCode = Number(reply.event !== "disconnected" || reply.error !== "Workspace directory is unavailable on the host.")
+            ' <"$work/reply"
+    }
+    check "Git on PATH" git --version
+    check "Node 22.4+ with WebSocket" node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exitCode = Number(!globalThis.WebSocket || major < 22 || (major === 22 && minor < 4))'
+    check "Host binary" test -x "$root/bloodcode"
+    check "Host relay and dependencies" check_relay
+    check "WebKitGTK 4.1 and GTK 3 in system Python" /usr/bin/python3 -I -c \
+        'import gi; gi.require_version("Gtk","3.0"); gi.require_version("WebKit2","4.1"); from gi.repository import Gtk, WebKit2'
+    check "WebView helper" test -s "$root/bloodos-web.py"
+    check "Offscreen Vulkan rendering" env -u BLOODOS_SSH "$root/bloodos" --headless-render "$work/check.png" --width 720 --height 480
+    if [ -n "${DISPLAY:-}" ]; then
+        echo "info  X11 or Xwayland selected"
+    elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        echo "info  Native Wayland. Browser and window capture need X11 or Xwayland."
+    else
+        echo "info  No display. Use X11 or Xwayland for the interactive desktop."
+    fi
+    if ! command -v codex >/dev/null 2>&1; then
+        echo "info  No local Codex CLI. Live chat needs Codex on the workspace host."
+    fi
+    exit "$failed"
+fi
 exec "$root/bloodos" "$@"

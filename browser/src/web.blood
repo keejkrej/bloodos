@@ -15,11 +15,20 @@ pub struct Event {
     pub id: u64
     pub kind: str
     pub data: str
+    pub document: u64 = 0
+}
+
+/// Shell-only availability. Never expose a list of history entries to agents.
+@derive(Copy, std.Json)
+pub struct Navigation {
+    pub back: bool
+    pub forward: bool
+    pub loading: bool
 }
 
 priv fn command(id: u64, op: str, data: str) -> bool needs { Native } {
     let msg = std.json.encode(Event { id, kind: op.clone(), data: data.clone() })
-    Native.send(msg, if op == "open" || op == "open_for_agent" { 1i32 } else { 0i32 }) == 1
+    Native.send(msg, if op == "open" || op == "open_for_agent" || op == "open_remote" || op == "open_remote_for_agent" { 1i32 } else { 0i32 }) == 1
 }
 
 /// Opens a new human-controlled tab, initially hidden. Agent access requires a separate grant.
@@ -30,6 +39,13 @@ pub fn open(id: u64, url: str) -> bool needs { Native } {
 
 /// Create a new tab for an approved origin. Block cross-origin redirects.
 pub fn open_for_agent(id: u64, url: str) -> bool needs { Native } { command(id, "open_for_agent", url) }
+
+/// A remote tab is either public HTTPS or restricted to one forwarded
+/// origin. The shell validates the SSH binding before each open.
+pub fn open_remote(id: u64, url: str, agent: bool) -> bool needs { Native } {
+    Native.forget(id)
+    command(id, if agent { "open_remote_for_agent" } else { "open_remote" }, url)
+}
 
 /// Place a tab in device pixels. Pass zero width or height to hide it without unloading.
 pub fn place(id: u64, x: f32, y: f32, w: f32, h: f32) -> bool needs { Native } {
@@ -53,7 +69,16 @@ pub fn close(id: u64) needs { Native } {
     Native.forget(id)
 }
 pub fn focus(id: u64) needs { Native } { let _ = command(id, "focus", "") }
+pub fn back(id: u64) needs { Native } { let _ = command(id, "back", "") }
+pub fn forward(id: u64) needs { Native } { let _ = command(id, "forward", "") }
 pub fn reload(id: u64) needs { Native } { let _ = command(id, "reload", "") }
+
+/// Discard a disconnected preview including profile and history, even while parked.
+pub fn invalidate(id: u64) needs { Native } {
+    let _ = command(id, "invalidate", "")
+    Native.forget(id)
+}
+
 pub fn fd() -> i32 needs { Native } { Native.fd() }
 pub fn shutdown() needs { Native } { Native.shutdown() }
 
@@ -72,11 +97,17 @@ pub fn next_event() -> Option<Event> needs { Native } {
 }
 
 @derive(std.Json)
-priv struct Grant { origin: str, level: str }
+priv struct Grant { origin: str, level: str, document: u64 = 0 }
 
 /// Trusted shell action. Validate the selected device, workspace and agent run before granting.
 pub fn grant(id: u64, origin: str, level: str) -> bool needs { Native } {
     command(id, "grant", std.json.encode(Grant { origin: origin.clone(), level: level.clone() }))
+}
+
+/// Bind an existing-tab approval to the exact document shown to the user.
+pub fn grant_document(id: u64, origin: str, level: str, document: u64) -> bool needs { Native } {
+    if document == 0 { return false }
+    command(id, "grant", std.json.encode(Grant { origin: origin.clone(), level: level.clone(), document }))
 }
 
 pub fn pause(id: u64) needs { Native } { let _ = command(id, "pause", "") }

@@ -1,8 +1,8 @@
-# BloodOS MVP
+# BloodOS MVP acceptance plan
 
 Ship a native development desktop with a flat list of **app sessions**. A BloodCode chat, a Terminal shell, a file in BloodEdit and a Browser tab each count as one session. BloodOS owns navigation, permissions, routing, window placement and tiling.
 
-The [Linux developer preview](../README.md) uses the pinned BloodCode host, a native chat view, a provisional editor, a PTY and WebKitGTK over X11 or Xwayland. The demo and release checks below are targets. Full BloodEdit integration, native Wayland embedding, packaged installation, real-provider and multi-device validation and performance measurements remain release work.
+The [Linux developer preview](../README.md) uses the pinned BloodCode host, a native chat view, a provisional editor, a PTY and WebKitGTK over X11 or Xwayland. The demo and release checks below are targets. The [release roadmap](roadmap.md) distinguishes local test coverage from the work remaining for public distribution.
 
 Use the [OpenCode-inspired workbench design](design.md) for the interface and the [product specification](spec.md) for the wider app family.
 
@@ -65,6 +65,8 @@ Only the user can tile two sessions in the same window, side by side or stacked.
 
 Keep the layout, focus, selection, scroll position and drafts on each device per window through disconnects. A second client chooses its own layout. Closing a chat detaches its view and leaves peer sessions and the agent running. Stopping an agent run revokes its grants. A new run in the same chat requires fresh grants. Closing a terminal view detaches from its PTY. Offer save, discard or cancel before closing dirty files. Only saved edits travel to another device.
 
+After a desktop restart, restore from the latest [device checkpoint](../README.md#recovery-and-privacy) once the host confirms the checkout. Recover drafts and layouts on the original device. Reconcile files with the host and attach only to surviving resources. Leave Browser rows blank. Require fresh agent permission.
+
 ## Host and client behavior
 
 - **Install and connect.** Bundle compatible native views and host components for the selected roles. Require no per-app installers, Blood SDK or app code downloads on connect. Keep provider setup explicit. Give BloodOS a separate data directory and identity from any live T3 Code installation.
@@ -81,7 +83,9 @@ Use the same authenticated BloodCode RPCs without mounting a view. Give a test c
 
 Use host checks for every operation. A terminal grants shell access under the host account. Read-only API permissions cannot confine a program that already has that access.
 
-## Build order
+## Integration milestones
+
+These are the original engineering milestones. For commands to build the current preview and run its offline checks, see [Linux developer build](toolchain.md).
 
 1. **Check compatibility first.** Pin the BloodCode revision. Start with its Blood 0.0.20 pin. Build the chat components, server and shared packages with isolated test data. Render a real Linux window, enter text, test clipboard and PNG capture, and verify SQLite, PTY and provider support. Locate BloodEdit and test whether its view embeds under that pin. Record blockers before selecting another toolchain.
 2. **Prove native embedding.** Host a real WebKitGTK view in both full-width and user-tiled Browser tabs on Wayland and X11. Test resizing, clipping, background automation without focus transfer, overlays and window capture. If embedding fails, record the platform blocker. Offer **Copy URL** or **Open externally** only as explicit user actions for manual testing. Neither fallback passes the Browser release checks.
@@ -95,31 +99,40 @@ Use host checks for every operation. A terminal grants shell access under the ho
 | Scenario | Pass condition |
 | --- | --- |
 | Fresh install | Complete the demo with the bundled tools and a configured provider. The remote client loads no local project or local server. |
+| Local installation | Run `scripts/test-distribution` with a release build, then `scripts/package-linux` and `scripts/test-installation`. Verify the [per-user launcher](toolchain-packaging.md#install-for-your-account) opens its configured checkout. Preserve recovery data across upgrades and removal. Refuse to remove a modified installation. |
 | Independent chats | Choose **New chat** ten times without closing any chat. Enter a different draft in each. Select each row and verify its original draft and caret return. Editing one draft leaves the other nine unchanged. The count stays at ten. |
 | Session identity | Arrange ten chats in two real windows, five per window. Drag one tab outside and verify the third window contains the original chat, draft and caret. Move it back via the row menu. Check the same ten IDs and thread associations and no additional agent run. |
 | Moving live views | Tear off a dirty editor, a running terminal and a page with a filled form in turn. Verify the draft, shell PID and form values survive. Move a tab out of a split and check its peer expands. Close the extra window and verify every session remains reachable in that workspace. |
 | Virtual desktops | Put a split and a separate window in workspace 1. Create workspace 2 and verify both prior windows hide. Open a new chat. Switch back and verify the original windows, rows, divider and focus return without the new chat. Closing the last window of an occupied workspace must never merge its sessions into another. Verify quit catches unsaved edits even in hidden windows. |
 | Optional grouping | Put ten chats in one window. Choose **Group by app**, collapse and expand **BloodCode (10)**, then return to the flat list. Verify all ten IDs, drafts, active session, focus and window placements are unchanged. |
+| Session navigation | Run `scripts/test-desktop --organization`. Name two workspaces and rename a tab. Reorder it by keyboard and drag. Use the switcher to find its original window. Restart and check labels and order. Verify that clearing an alias restores the live title. |
+| Project search | Run `scripts/test-desktop --search`. Jump to a literal hit after a multibyte character. Repeat with a dirty file. Retain the unsaved text, relocate a moved match only when unambiguous and skip excluded paths. |
 | Peer tabs | In a fresh workspace, start each app independently. Verify chat, file, terminal and page appear at the same level. Close chat and keep using the other tabs. Reopen the conversation, stop the agent and verify its grants no longer work. |
 | Independent views | Start with Terminal alone, then open a file and return to Terminal. Drag the file’s sidebar row to split. Repeat by keyboard in the other direction. Select each member of the pair and verify focus moves without changing the layout. Resize and maximize. After full screen and a disconnect, restore the sidebar, views and divider position. Keep a second device on a different layout. Cancel closing a dirty file. Close and reattach to a terminal without restarting its shell. |
 | Approval and access | Deny a requested command and verify it never runs. Pass the headless workflow. Reject paths escaping the checkout, including symlinks. For reads, searches and saves, substitute another registered checkout with the same valid relative path and verify the host refuses each request. |
 | Conflicting edits | Change a dirty file from Terminal, then save different text from BloodEdit. The disk change and editor draft both survive. Reject saves from truncated previews. |
+| Device recovery | Run [the recovery suite](../scripts/test-recovery). Restart after a crash with a draft, two dirty files, a terminal and a web page. Verify the draft, both edits and live shell return. No page reload, agent action or repeated command occurs. A `--fresh` launch leaves the old checkpoint untouched. |
+| Read-only reconnect | Retry a disconnected session with read-only access. Keep drafts on the device. Check that the host and client block saves, prompts, approvals and terminal input until access permits them. |
 | Continuity | Drop SSH during a run, during terminal output and after a save before its reply. Rejoin with no duplicated run, approval, command or output. A second client can scroll independently. |
 | Native control | A real authenticated agent discovers and uses all three computer operations directly, without a third-party automation CLI, extension or desktop driver. Verify the expected fixture line, unchanged file and layout, and every keystroke in the focused composer. |
 | Native boundaries | Deny the grant and verify no view access. With Find granted, reject stale references, approval clicks, attempts to control another view and reuse of the grant in a different workspace. Take over mid-search and verify pending actions stop. Inspect traffic for semantic data only. |
 | Agent opens a page | With permission, `browser.open` adds a Browser row alongside the initiating chat in the workspace. Existing panes, divider position and keyboard focus stay unchanged. No right panel or external browser opens. Denying the request leaves the sidebar and page unchanged. |
 | Full-width chat | Start with chat alone. The new page gets a dedicated sidebar row without narrowing chat. Select it to fill the work area. Return to the thread and verify the draft, caret and scroll position are intact and the reply kept streaming. |
 | User opens a page | From a native split, open a web link and try **New web tab** with a URL. Each selects a new full-width sidebar tab with no agent access. Follow an in-page link and verify the tab ID stays the same. |
+| Keyboard in a page | Use Back, Forward and Reload from the page. Confirm the location and page contents agree. Cycle through the address, page, neighboring pane and sidebar using `F6` and `Shift+F6`. |
 | Return from a page | Open an untiled page over a split. Toggle full screen, return to the pair and verify both views, divider, focus, draft, caret and scroll position. |
 | Explicit Browser tiling | Choose **Tile right** to show Browser and Terminal as peers with no chat visible. Resize, focus each tab and untile. Verify the page keeps its tab ID, form contents and result without a reload and the terminal session remains live. |
 | Background browser control | Keep typing in BloodEdit. Without activating the tab, have the agent take a structured snapshot, fill a field, click submit and verify the result in a fresh snapshot. Check that the editor received every keystroke. Select the row and see the same result across the whole work area. Repeat through the remote forward without an automation CLI or extension. |
 | Browser handoff | Deny observation and control during sign-in and after revocation, an origin change or a disconnect. Verify an unrelated agent, session or tab cannot use the grant. Drop the reply to a submission and confirm the fixture receives it only once. |
+| Existing document | Start with two private tabs. Use [the picker](browser.md#share-a-page-you-already-opened) to share one loaded form. Keep the other hidden from the agent. Pause, resume and revoke from **Agent access** in another app. Share again and reload on the same origin. Verify the grant expires. |
+| Preview expiry | Run distinct fixtures on matching ports on the devbox and device. Check the logical preview URL and listener for both user and agent opens. Drop SSH. Verify the preview cannot reach the local fixture. Reconnect and require an explicit reopen and fresh permission. |
+| Streaming chat | Compare a populated thread with the [relay projection](../host/README.md#state-and-trust). Inject a repeated update, a skipped update and a late reply. Check the fallback snapshot restores messages, approvals and run status without duplicating text or sending a second turn. |
 | Traffic | Inspect BloodOS control traffic separately from WebView page requests, scripts and assets. Conversation, diffs, editor and Browser actions use structured requests, results and events. Only Terminal carries PTY input, output, control sequences, snapshots and grid size. No desktop frames or native UI code travel over the control connection. |
 | Device boundary | Copy text to an external editor and paste it into an unsent draft. Capture the window and inspect the local PNG. Verify no clipboard or screenshot traffic and no other windows in the image. In a full-screen remote terminal, paste multiple lines. Verify the destination host and checkout appear and cancelling sends zero PTY input. |
 
 ## Performance budget
 
-These are provisional targets. Use a release build, a running host and a saved profile. Record hardware, Linux display backend and refresh rate. Run locally and over SSH with a 100 ms round trip. Report host costs separately from client costs, including shell and provider processes.
+These are provisional targets. Follow the [Linux measurement guide](performance.md) to run `scripts/test-desktop --startup` and `scripts/test-desktop --stress`. Use a release build, a running host and a saved profile. Record hardware, Linux display backend and refresh rate. Run locally and over SSH with a 100 ms round trip. Report host costs separately from client costs, including shell and provider processes.
 
 Use a repeatable set of three app sessions with 100 settled chat messages, a 100 KiB text buffer and an idle shell with 1,000 lines of scrollback. Compare one set with the same set plus 20 background sets. Suspend hidden rendering and release idle subscriptions where possible. Measure with no running inference. This tests the three-tool mix. Broader app workloads need later benchmarks.
 

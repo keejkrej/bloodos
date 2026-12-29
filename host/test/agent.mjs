@@ -31,14 +31,25 @@ export async function exercise() {
             assert.equal(message.id, id)
             return message.result
         }
-        async function call(name, args, denied = false) {
+        async function call(name, args, denied = "") {
             const result = await rpc("tools/call", { name, arguments: args })
             const data = JSON.parse(result.content[0].text)
-            assert.equal(data.ok, !denied, name + " " + JSON.stringify(data))
-            if (denied) assert.equal(data.error, "access_denied")
+            assert.equal(data.ok, !denied, name)
+            if (denied) assert.deepEqual(data, { ok: false, error: denied })
             return data.result
         }
         await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {} })
+        if (existsSync(file("ssh-preview"))) {
+            mark("request")
+            const url = readFileSync(file("ssh-preview"), "utf8")
+            const { target, access } = await call("browser_open", { url })
+            assert.equal(access, "control")
+            await call("browser_wait", { target, text: "On the devbox" })
+            mark("verified")
+            await wait("release")
+            peer.stdin.end()
+            return
+        }
         mark("find-request")
         const editor = await call("computer_list", { path: "greeting.txt" })
         const observe = () => call("computer_observe", editor)
@@ -60,8 +71,33 @@ export async function exercise() {
         assert.match(text, /2 rows ready/)
         mark("preview", text)
         await wait("revoked")
-        await call("browser_observe", { target }, true)
+        await call("browser_observe", { target }, "access_denied")
         mark("denied")
+        await wait("handoff")
+        await call("browser_request_tab", { target }, "Invalid or busy device tool")
+        mark("request-selection")
+        await call("browser_request_tab", undefined, "denied")
+        mark("selection-denied")
+        await wait("retry")
+        mark("request-again")
+        const tab = await call("browser_request_tab", {})
+        assert.notEqual(tab.target, target)
+        assert.equal(tab.access, "control")
+        const existing = { target: tab.target }
+        const controls = (await call("browser_observe", existing)).controls
+        await call("browser_click", { ...existing, ref: controls.find(c => c.role === "button").ref })
+        const ready = await call("browser_wait", { ...existing, text: "Draft verified" })
+        assert.match(ready.text, /Draft verified/)
+        mark("verified")
+        await wait("paused")
+        await call("browser_observe", existing, "paused")
+        mark("pause-confirmed")
+        await wait("resumed")
+        await call("browser_observe", existing)
+        mark("resume-confirmed")
+        await wait("end-handoff")
+        await call("browser_observe", existing, "access_denied")
+        mark("handoff-ended")
         peer.stdin.end()
     } catch (e) {
         mark("failure", e.stack)

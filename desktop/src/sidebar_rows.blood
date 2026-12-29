@@ -1,0 +1,144 @@
+namespace desktop
+
+const TAB_HEIGHT: f32 = 28.0
+const TAB_GAP: f32 = 3.0
+
+// Keep a drag over the fixed header or footer from targeting a clipped
+// row behind it. The scene tests pin these bounds to the actual scroll area.
+const SESSION_LIST_TOP: f32 = HEADER + 2.0 + 3.0 * TAB_HEIGHT + 6.0 + 20.0 + TAB_HEIGHT + TAB_GAP
+
+fn App.session_list_bottom(a: App) -> f32 {
+    a.height - 10.0 - TAB_HEIGHT - (if a.recovery.notice == "" { 0.0 } else { TAB_HEIGHT })
+}
+
+@derive(Copy, Eq)
+struct Insertion {
+    anchor: u64 = 0
+    after: bool = false
+}
+
+fn sidebar_key() -> ui.Id {
+    ui.key("window").child("root").child("desktop").child("sidebar")
+}
+
+fn row_key(id: u64) -> ui.Id {
+    sidebar_key().child("sessions").child("row-$id").child("tab").child("hit")
+}
+
+/// In grouped mode rows can only move inside their own app. Arrow focus,
+/// unlike reordering, traverses all expanded groups in display order.
+fn App.visible_rows(a: App, source: u64 = 0) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    if !a.sessions.grouped {
+        for r in a.sessions.rows { if r.open && r.window == a.window { rows.push(r.id) } }
+        return rows
+    }
+    for kind in KINDS {
+        if desktop.sessions.collapsed_group(a.sessions, kind) { continue }
+        if source != 0 {
+            let i = desktop.sessions.row_index(a.sessions, source) ?? return rows
+            if a.sessions.rows[i].kind != kind { continue }
+        }
+        for r in a.sessions.rows {
+            if r.open && r.window == a.window && r.kind == kind { rows.push(r.id) }
+        }
+    }
+    rows
+}
+
+fn App.focus_sidebar(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    let rows = a.visible_rows()
+    if rows.is_empty() { cmds.focus(sidebar_key().child("new").child("hit")); return }
+    let id = if rows.contains(a.sessions.active) { a.sessions.active } else { rows[0] }
+    a.focus_row(id, mut cmds)
+}
+
+fn App.focus_row(mut a: App, id: u64, mut cmds: ui.Cmds<Msg>) {
+    a.want_focus = false
+    a.row_focus = id
+    cmds.focus(row_key(id))
+}
+
+fn App.step_row(mut a: App, id: u64, step: i32, reorder: bool, mut cmds: ui.Cmds<Msg>) {
+    let rows = a.visible_rows(if reorder { id } else { 0 })
+    let i = rows.find_index(|r| r == id) ?? return
+    if (step < 0 && i == 0) || (step > 0 && i + 1 == rows.len()) {
+        if reorder && layout(a).side > 0.0 { a.focus_row(id, mut cmds) }
+        return
+    }
+    let next = if step < 0 { rows[i - 1] } else { rows[i + 1] }
+    if reorder { a.insert_row(id, Insertion { anchor: next, after: step > 0 }) }
+    if layout(a).side > 0.0 { a.focus_row(if reorder { id } else { next }, mut cmds) }
+}
+
+priv fn App.insert_row(mut a: App, id: u64, drop: Insertion) {
+    let at = desktop.sessions.row_index(a.sessions, drop.anchor) ?? return
+    let before = if !drop.after { drop.anchor } else if at + 1 < a.sessions.rows.len() { a.sessions.rows[at + 1].id } else { 0 }
+    desktop.sessions.move_before(mut a.sessions, id, before)
+}
+
+/// The press rect is already scrolled and scaled. Every adjacent tab in
+/// the same group occupies a fixed-height slot relative to that rect.
+fn App.insertion(a: App, id: u64, ev: ui.DragEvent) -> Insertion {
+    if ev.y < SESSION_LIST_TOP || ev.y >= a.session_list_bottom() { return Insertion {} }
+    let rows = a.visible_rows(id)
+    let from = rows.find_index(|r| r == id) ?? return Insertion {}
+    let stride = TAB_HEIGHT + TAB_GAP
+    let first = ev.rect.y - from.to_f32() * stride
+    if ev.y < first - TAB_GAP || ev.y > first + rows.len().to_f32() * stride { return Insertion {} }
+    let i = std.num.min(((ev.y - first + TAB_GAP) / stride).to_u64(), rows.len() - 1)
+    let middle = first + i.to_f32() * stride + TAB_HEIGHT * 0.5
+    let after = ev.y > middle || ev.y == middle && i > from
+    let slot = if after { i + 1 } else { i }
+    if slot == from || slot == from + 1 { return Insertion {} }
+    Insertion { anchor: rows[i], after }
+}
+
+fn App.drag_row(mut a: App, id: u64, ev: ui.DragEvent) {
+    a.insertion_mark = Insertion {}
+    if ev.kind == .Cancel || a.window_of(id) != a.window { return }
+    if ev.dx <= 6.0 && ev.dx >= -6.0 && ev.dy <= 6.0 && ev.dy >= -6.0 {
+        if ev.kind == .End { a.visit(id) }
+        return
+    }
+    let p = layout(a)
+    if ev.x >= 0.0 && ev.x < p.side && ev.y >= 0.0 && ev.y < a.height {
+        let drop = a.insertion(id, ev)
+        if ev.kind == .Move { a.insertion_mark = drop }
+        else if ev.kind == .End && drop.anchor != 0 { a.insert_row(id, drop) }
+        return
+    }
+    if ev.kind != .End || a.drag_out(id, ev.x, ev.y) { return }
+    if ev.x > p.side && ev.y > p.top {
+        desktop.sessions.tile(mut a.sessions, id, ev.y > a.height * 0.75)
+    }
+}
+
+/// Consult presented rectangles only on explicit focus or selection. Wheel
+/// scrolling and background host updates must never force the active tab back.
+fn reveal_row(mut w: ui.Scene<Routed>, id: u64) -> bool {
+    let list = sidebar_key().child("sessions")
+    let viewport = w.rect_of(list) ?? return false
+    let row = w.rect_of(row_key(id)) ?? return false
+    // Include a neighboring row or the app heading when wrapping. Keep
+    // the focus ring clear of the viewport edge on very short windows.
+    let space = std.num.min(TAB_HEIGHT + TAB_GAP, std.num.max(2.0, (viewport.h - row.h) * 0.5))
+    let delta = if row.y < viewport.y + 2.0 { row.y - viewport.y - space }
+        else if row.y + row.h > viewport.y + viewport.h - 2.0 { row.y + row.h - viewport.y - viewport.h + space }
+        else { return false }
+    let range = w.scroll_range(viewport.x + 5.0, viewport.y + 5.0) ?? return false
+    if range.key != list.bits { return false }
+    let t = w.now_ns
+    let moved = w.eph.scroll_by(list, delta, range.most, t)
+    if moved { w.scroll_moved = true }
+    moved
+}
+
+fn reveal_tab(mut r: ui.app.Runner<u64, Routed>, win: u64, id: u64) -> bool {
+    if id == 0 { return false }
+    let i = r.find_slot(win) ?? return false
+    let slot = r.take_slot(i) ?? return false
+    let moved = reveal_row(mut slot.session.scene, id)
+    r.restore_slot(i, move slot)
+    moved
+}

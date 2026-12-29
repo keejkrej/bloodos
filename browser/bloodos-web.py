@@ -24,11 +24,30 @@ gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GdkX11, GLib, Gtk, WebKit2 as WebKit
 
 
+CTRL, SHIFT, ALT = (Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.SHIFT_MASK, Gdk.ModifierType.MOD1_MASK)
+SHORTCUTS = {
+    (0, Gdk.KEY_F11): "f11", (0, Gdk.KEY_F6): "f6", (SHIFT, Gdk.KEY_F6): "shift-f6",
+    (CTRL, Gdk.KEY_Tab): "cycle", (CTRL | SHIFT, Gdk.KEY_Tab): "cycle-back",
+    (CTRL, Gdk.KEY_l): "location", (CTRL, Gdk.KEY_w): "close",
+    (CTRL, Gdk.KEY_n): "chat", (CTRL, Gdk.KEY_o): "editor", (CTRL, Gdk.KEY_t): "browser",
+    (CTRL | SHIFT, Gdk.KEY_t): "terminal", (CTRL | SHIFT, Gdk.KEY_p): "palette",
+    (CTRL | SHIFT, Gdk.KEY_k): "switcher", (CTRL | SHIFT, Gdk.KEY_f): "text-search",
+    (CTRL | SHIFT, Gdk.KEY_b): "sidebar",
+    (CTRL, Gdk.KEY_q): "quit", (CTRL | SHIFT, Gdk.KEY_q): "quit",
+}
+HISTORY_KEYS = {
+    (ALT, Gdk.KEY_Left): "back", (ALT, Gdk.KEY_Right): "forward",
+    (CTRL, Gdk.KEY_r): "reload", (0, Gdk.KEY_F5): "reload",
+}
+
+
 # GTK keeps the popup as a toplevel so its frame clock survives relocation.
 # Reparent only the underlying X11 child through GTK's own display connection.
 x11 = ctypes.CDLL("libX11.so.6")
 gdk = ctypes.CDLL("libgdk-3.so.0")
 gdk.gdk_x11_get_default_xdisplay.restype = ctypes.c_void_p
+x11.XGetInputFocus.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int)]
+x11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
 x11.XReparentWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
                               ctypes.c_int, ctypes.c_int]
 
@@ -87,7 +106,7 @@ SCRIPT = r"""
   const signature = el => [el.tagName,el.type,el.name,label(el),el.getAttribute('href')];
   if (args.op === 'observe') {
     const refs = new Map(), controls = [];
-    globalThis.bloodosRefs = {generation:args.generation, refs};
+    globalThis.bloodosRefs = {generation:args.generation, document:args.document, refs};
     let scanned = 0;
     for (const el of document.querySelectorAll('input,textarea,button,a[href],select')) {
       if (++scanned > 4096) break;
@@ -115,7 +134,8 @@ SCRIPT = r"""
     window.scrollBy(0, (args.direction === 'up' ? -1 : 1)*innerHeight);
     return ok({top:scrollY,bottom:scrollY+innerHeight});
   }
-  if (globalThis.bloodosRefs?.generation !== args.generation) return err('stale');
+  if (globalThis.bloodosRefs?.generation !== args.generation ||
+      globalThis.bloodosRefs.document !== args.document) return err('stale');
   const old = globalThis.bloodosRefs.refs.get(args.ref);
   if (!old || !visible(old.el) || old.sig !== JSON.stringify(signature(old.el))) return err('stale');
   const el = old.el, box = el.getBoundingClientRect();
@@ -146,10 +166,24 @@ SCRIPT = r"""
 """
 
 
+def public_https(target):
+    # Reject numeric aliases, localhost, local names and ambiguous suffixes.
+    if not target or not target.startswith("https://"):
+        return False
+    host = urlsplit(target).hostname
+    labels = host.split(".")
+    return (len(labels) >= 2 and labels[-1].isalpha()
+            and labels[-1] not in ("local", "localhost"))
+
+
 class Tab:
-    def __init__(self, owner, ident, url, agent):
+    def __init__(self, owner, ident, url, agent, remote):
+        self.remote = remote
+        self.preview = origin(url) if remote and url.startswith("http://") else None
         self.owner, self.ident = owner, ident
         self.generation = self.level = self.origin = self.pending = None
+        self.paused_origin = self.navigation = self.committed = None
+        self.closed = False
         self.loading = True
         self.parent = owner.parking
         self.approved = origin(url) if agent else None
@@ -169,6 +203,11 @@ class Tab:
         self.web.connect("load-failed", self.failed)
         self.web.connect("web-process-terminated", self.terminated)
         self.web.connect("notify::title", self.title)
+        self.web.connect("notify::uri", self.location)
+        # WebKit may update the URI while busy for an in-document history
+        # step and then clear is-loading without a load-changed event.
+        self.web.connect("notify::is-loading", self.location)
+        self.history_watch = self.web.get_back_forward_list().connect("changed", self.navigation_state)
         self.web.connect("decide-policy", self.policy)
         self.web.connect("permission-request", self.deny)
         self.web.connect("show-notification", lambda *_: True)
@@ -179,10 +218,11 @@ class Tab:
         self.web.connect("script-dialog", lambda *_: True)
         self.web.connect("button-press-event", self.pointer)
         self.web.connect("scroll-event", self.intervene)
-        self.web.connect("key-press-event", self.key)
         # Reparent before mapping. A background tab never maps a window or
         # activates a keyboard seat. Keep a real viewport for DOM layout.
         self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
+        # Consume shell shortcuts before GtkWindow forwards them to WebKit.
+        self.win.connect("key-press-event", self.key)
         self.win.set_focus_on_map(False)
         self.win.set_default_size(900, 600)
         self.win.add(self.web)
@@ -192,7 +232,47 @@ class Tab:
         self.web.load_uri(url)
 
     def send(self, kind, data=""):
-        self.owner.send(self.ident, kind, data)
+        if not self.closed:
+            self.owner.send(self.ident, kind, data, self.document)
+
+    def close(self):
+        self.retire("revoked")
+        self.closed = True
+        self.blur()
+        self.web.get_back_forward_list().disconnect(self.history_watch)
+        self.web.stop_loading()
+        self.win.destroy()
+
+    def navigation_state(self, *_):
+        state = dict(back=self.web.can_go_back(), forward=self.web.can_go_forward(), loading=self.loading)
+        if state != self.navigation:
+            self.navigation = state
+            self.send("navigation", json.dumps(state))
+
+    def location(self, view, *_):
+        # WebKit also notifies provisional URIs. Publish only committed URLs,
+        # plus same-document history changes after the load has finished.
+        url = view.get_uri()
+        if (self.loading or view.is_loading() or self.failed_load or not self.committed
+                or url == self.committed or not origin(url) or origin(url) != origin(self.committed)):
+            return
+        self.document = secrets.randbelow((1 << 53) - 1) + 1
+        self.committed = url
+        self.send("url", url[:8192])
+
+    def navigate(self, kind):
+        if kind == "back" and not self.web.can_go_back():
+            return
+        if kind == "forward" and not self.web.can_go_forward():
+            return
+        self.retire("revoked")
+        self.approved = None
+        if kind == "back":
+            self.web.go_back()
+        elif kind == "forward":
+            self.web.go_forward()
+        else:
+            self.web.reload()
 
     def place(self, xid, x, y, w, h, retiring=None):
         show = w > 0 and h > 0
@@ -214,7 +294,9 @@ class Tab:
         if show:
             self.win.resize(w, h)
             self.win.move(x, y)
-            self.win.show()
+            if not self.win.get_visible():
+                self.win.show()
+                self.keyboard(False)
             window.move_resize(x, y, w, h)
         # Release the old parent only after the X server completed the move.
         window.get_display().sync()
@@ -223,14 +305,37 @@ class Tab:
         else:
             self.send("placed", str(target.get_xid()) if show else "0")
 
+    def keyboard(self, enabled):
+        # With focus on a parent, X11 can still deliver keystrokes to the
+        # descendant under the pointer. Opt the child out during shell input.
+        win = self.win.get_window()
+        keys = Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.KEY_RELEASE_MASK
+        mask = win.get_events()
+        win.set_events(mask | keys if enabled else mask & ~keys)
+
+    def transfer_focus(self, target):
+        # WM activation alone is unreliable for an embedded popup. The
+        # destination can be unmapped asynchronously on workspace changes.
+        screen = self.win.get_display()
+        screen.error_trap_push()
+        x11.XSetInputFocus(gdk.gdk_x11_get_default_xdisplay(), target.get_xid(), 2, Gdk.CURRENT_TIME)
+        screen.sync()
+        screen.error_trap_pop_ignored()
+
     def blur(self):
-        if self.win.get_visible() and self.win.has_toplevel_focus():
-            self.parent.focus(Gdk.CURRENT_TIME)
+        if not self.win.get_visible() or self.parent.is_destroyed():
+            return
+        self.keyboard(False)
+        current, revert = ctypes.c_ulong(), ctypes.c_int()
+        x11.XGetInputFocus(gdk.gdk_x11_get_default_xdisplay(), ctypes.byref(current), ctypes.byref(revert))
+        if current.value == self.win.get_window().get_xid():
+            self.transfer_focus(self.parent)
 
     def focus(self):
         if self.win.get_visible():
             self.web.grab_focus()
-            self.win.get_window().focus(Gdk.CURRENT_TIME)
+            self.keyboard(True)
+            self.transfer_focus(self.win.get_window())
 
     def pointer(self, *_):
         self.send("focus")
@@ -245,15 +350,21 @@ class Tab:
         return False
 
     def key(self, _, event):
-        shortcuts = {Gdk.KEY_F11: "f11", Gdk.KEY_F6: "f6"}
-        if event.state & Gdk.ModifierType.SHIFT_MASK:
-            shortcuts[Gdk.KEY_F6] = "shift-f6"
-            if event.state & Gdk.ModifierType.CONTROL_MASK:
-                shortcuts[Gdk.KEY_P] = shortcuts[Gdk.KEY_p] = "palette"
-        if event.keyval in shortcuts:
-            self.parent.focus(event.time)
-            self.send("shortcut", shortcuts[event.keyval])
+        key = Gdk.KEY_Tab if event.keyval == Gdk.KEY_ISO_Left_Tab else Gdk.keyval_to_lower(event.keyval)
+        chord = (event.state & Gtk.accelerator_get_default_mod_mask(), key)
+        if chord in SHORTCUTS:
+            if SHORTCUTS[chord] == "location":
+                self.intervene()
+            self.blur()
+            self.send("shortcut", SHORTCUTS[chord])
             return True
+        if chord in HISTORY_KEYS:
+            self.navigate(HISTORY_KEYS[chord])
+            return True
+        # GDK's is_modifier bit is unreliable for synthetic X11 events.
+        if event.is_modifier or key in (Gdk.KEY_Control_L, Gdk.KEY_Control_R, Gdk.KEY_Alt_L,
+                                        Gdk.KEY_Alt_R, Gdk.KEY_Shift_L, Gdk.KEY_Shift_R):
+            return False
         return self.intervene()
 
     def cancel(self, _, request):
@@ -268,58 +379,87 @@ class Tab:
         self.send("title", (view.get_title() or "")[:160])
 
     def failed(self, _view, _event, _uri, _error):
-        if self.failed_load:
+        if self.failed_load or self.closed:
             return True
         self.failed_load = True
+        self.loading = False
+        self.navigation_state()
         self.retire("revoked")
         self.send("error", "Page failed to load")
         return True
 
     def terminated(self, *_):
         self.failed_load = True
+        self.loading = False
+        self.navigation_state()
         self.retire("revoked")
         self.send("error", "Web process stopped")
+
+    def allows(self, target):
+        # This restriction belongs to the WebView, independent of temporary
+        # agent access, user takeover, explicit navigation and history.
+        if self.preview:
+            return target == self.preview
+        return public_https(target) if self.remote else bool(target)
 
     def policy(self, _view, decision, kind):
         if kind == WebKit.PolicyDecisionType.RESPONSE:
             if decision.is_mime_type_supported():
                 return False
         elif kind == WebKit.PolicyDecisionType.NAVIGATION_ACTION:
-            target = origin(decision.get_navigation_action().get_request().get_uri())
+            action = decision.get_navigation_action()
+            target = origin(action.get_request().get_uri())
             authorized = self.origin or self.approved
-            if target and (not authorized or target == authorized):
+            history = action.get_navigation_type() == WebKit.NavigationType.BACK_FORWARD
+            if self.allows(target) and (not authorized or (target == authorized and not history)):
                 return False
         self.failed_load = True
+        self.loading = False
+        self.navigation_state()
         decision.ignore()
         self.retire("revoked")
         self.send("error", "Navigation blocked")
         return True
 
     def loaded(self, view, event):
+        if self.closed:
+            return
         if event == WebKit.LoadEvent.STARTED:
             self.loading = True
             self.failed_load = False
-            self.document += 1
+            self.document = secrets.randbelow((1 << 53) - 1) + 1
+            self.navigation_state()
             if self.pending:
                 self.reply(self.pending, error="stale")
         if event == WebKit.LoadEvent.COMMITTED:
-            self.document += 1
+            self.document = secrets.randbelow((1 << 53) - 1) + 1
             url = view.get_uri()
             authorized = self.origin or self.approved
-            if authorized and origin(url) != authorized:
+            if not self.allows(origin(url)) or (authorized and origin(url) != authorized):
                 self.failed_load = True
                 self.retire("revoked")
                 view.stop_loading()
                 self.send("error", "Unexpected origin")
                 return
+            if self.paused_origin and origin(url) != self.paused_origin:
+                self.retire("revoked")
+            self.committed = url
             self.send("url", url[:8192])
         if event == WebKit.LoadEvent.FINISHED:
             self.loading = False
+            # A parser script may have replaced the committed URL while
+            # provisional URI notifications were suppressed.
+            self.location(view)
+            self.navigation_state()
             if not self.failed_load:
                 self.send("loaded", origin(view.get_uri()) or "")
 
     def retire(self, status):
-        active = self.generation
+        active = self.generation or (status == "revoked" and self.paused_origin)
+        if status == "paused":
+            self.paused_origin = self.origin or self.paused_origin
+        else:
+            self.paused_origin = None
         self.generation = self.level = self.origin = None
         if self.pending:
             self.reply(self.pending, error=status)
@@ -330,9 +470,14 @@ class Tab:
         grant = json.loads(data)
         target = grant.get("origin")
         level = grant.get("level")
-        if self.loading or self.failed_load or level not in ("read", "control") or not target or target != origin(self.web.get_uri()):
-            self.send("error", "Grant requires a matching, loaded origin")
+        if grant.get("document") and grant["document"] != self.document:
+            self.send("grant_rejected", "Page changed before approval")
             return
+        if (self.loading or self.web.is_loading() or self.failed_load or level not in ("read", "control")
+                or not target or target != origin(self.committed) or target != origin(self.web.get_uri())):
+            self.send("grant_rejected", "Grant requires a matching, loaded origin")
+            return
+        self.paused_origin = None
         self.retire("revoked")
         self.origin, self.level = target, level
         self.generation = secrets.token_hex(16)
@@ -350,7 +495,9 @@ class Tab:
         op = request.get("op")
         if not self.generation or self.generation != request.get("generation"):
             return self.reply(request, error="access_denied")
-        if self.pending or self.loading:
+        if request.get("document") and request["document"] != self.document:
+            return self.reply(request, error="stale")
+        if self.pending or self.loading or self.web.is_loading():
             return self.reply(request, error="busy")
         if op not in ("observe", "wait", "fill", "click", "scroll"):
             return self.reply(request, error="unsupported")
@@ -373,7 +520,7 @@ class Tab:
         if document != self.document or origin(self.web.get_uri()) != self.origin:
             self.reply(request, error="stale")
             return False
-        args = dict(request, origin=self.origin, nonce=secrets.token_hex(12))
+        args = dict(request, origin=self.origin, document=document, nonce=secrets.token_hex(12))
         if request["op"] == "wait":
             args["op"] = "observe"
         script = SCRIPT + "(" + json.dumps(args) + ")"
@@ -404,45 +551,71 @@ class Tab:
 class Browser:
     def __init__(self, child_socket, parent):
         self.sock, self.parent, self.tabs = child_socket, parent, {}
+        self.commands = self.idle_timer = 0
         self.staging = Gtk.Window(type=Gtk.WindowType.POPUP)
         self.staging.realize()
         self.parking = self.staging.get_window()
         GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, self.receive)
 
-    def send(self, ident, kind, data=""):
-        message = json.dumps(dict(id=ident, kind=kind, data=data), ensure_ascii=False).encode()
+    def send(self, ident, kind, data="", document=0):
+        message = json.dumps(dict(id=ident, kind=kind, data=data, document=document), ensure_ascii=False).encode()
         if len(message) > 65536:
             return self.send(ident, "error", "Oversized WebView reply")
+        self.write(message)
+
+    def write(self, message):
         try:
             self.sock.send(message, socket.MSG_DONTWAIT)
         except OSError:
             Gtk.main_quit()
+
+    def idle(self):
+        # Send an offer to retire. Only the shell knows if it has queued
+        # another command in the meantime, so the helper stays responsive.
+        self.idle_timer = 0
+        if not self.tabs:
+            self.write(f"@idle/{self.commands}".encode())
+        return False
 
     def receive(self, *_):
         packet = self.sock.recv(65536)
         if not packet:
             Gtk.main_quit()
             return False
+        self.commands += 1
+        if self.idle_timer:
+            GLib.source_remove(self.idle_timer)
+            self.idle_timer = 0
         ident = 0
         try:
             message = json.loads(packet)
             ident, kind, data = message["id"], message["kind"], message["data"]
             tab = self.tabs.get(ident)
-            if kind in ("open", "open_for_agent"):
-                if not origin(data):
+            if kind in ("open", "open_for_agent", "open_remote", "open_remote_for_agent"):
+                remote = kind.startswith("open_remote")
+                agent = kind.endswith("_for_agent")
+                target = origin(data)
+                if not target:
                     self.send(ident, "error", "Use an HTTPS or loopback HTTP address")
-                elif tab and kind == "open_for_agent":
+                elif remote and not (public_https(target) or urlsplit(target).hostname == "127.0.0.1"
+                                     and target.startswith("http://")):
+                    self.send(ident, "error", "Remote destination blocked")
+                elif tab and (remote != tab.remote or not tab.allows(target)):
+                    self.send(ident, "error", "Browser context mismatch")
+                elif tab and agent:
                     self.send(ident, "error", "Duplicate tab")
                 elif tab:
                     tab.retire("revoked")
                     tab.approved = None
                     tab.web.load_uri(data)
                 else:
-                    self.tabs[ident] = Tab(self, ident, data, kind == "open_for_agent")
-            elif tab and kind == "close":
-                tab.retire("revoked")
-                tab.win.destroy()
-                del self.tabs[ident]
+                    self.tabs[ident] = Tab(self, ident, data, agent, remote)
+            elif kind in ("close", "invalidate"):
+                if tab:
+                    tab.close()
+                    del self.tabs[ident]
+                if kind == "invalidate":
+                    self.send(ident, "invalidated")
             elif kind == "park":
                 if tab:
                     tab.place(0, 0, 0, 0, 0, data)
@@ -454,9 +627,8 @@ class Browser:
                 tab.focus()
             elif tab and kind == "blur":
                 tab.blur()
-            elif tab and kind == "reload":
-                tab.intervene()
-                tab.web.reload()
+            elif tab and kind in ("back", "forward", "reload"):
+                tab.navigate(kind)
             elif tab and kind in ("pause", "revoke"):
                 tab.retire("paused" if kind == "pause" else "revoked")
             elif tab and kind == "grant":
@@ -467,6 +639,8 @@ class Browser:
                 self.send(ident, "error", "Unknown tab or operation")
         except (ValueError, KeyError, TypeError, AttributeError):
             self.send(ident, "error", "Invalid WebView request")
+        if not self.tabs:
+            self.idle_timer = GLib.timeout_add(5000, self.idle)
         return True
 
 

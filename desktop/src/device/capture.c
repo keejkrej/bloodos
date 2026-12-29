@@ -101,3 +101,30 @@ int32_t bos_device_fullscreen(const uint8_t *title, size_t len) {
     xcb_disconnect(c);
     return result;
 }
+
+// Request activation only after an explicit user switch to another BloodOS
+// window. The desktop window manager retains the final focus decision.
+int32_t bos_device_activate(const uint8_t *title, size_t len) {
+    xcb_window_t w = bos_web_named_parent(title, len);
+    if (!w) return 0;
+    xcb_connection_t *c = xcb_connect(NULL, NULL);
+    xcb_get_geometry_reply_t *geo = xcb_get_geometry_reply(c, xcb_get_geometry(c, w), NULL);
+    xcb_atom_t active = existing_atom(c, "_NET_ACTIVE_WINDOW");
+    int32_t sent = 0;
+    if (geo && active) {
+        xcb_client_message_event_t request = {
+            .response_type = XCB_CLIENT_MESSAGE, .window = w, .type = active, .format = 32,
+            // The shell acts as a task switcher on this explicit user action.
+            .data.data32 = { 2, XCB_CURRENT_TIME, 0, 0, 0 }
+        };
+        xcb_void_cookie_t cookie = xcb_send_event_checked(c, 0, geo->root,
+            XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+            (const char *)&request);
+        xcb_generic_error_t *error = xcb_request_check(c, cookie);
+        sent = !error && !xcb_connection_has_error(c);
+        free(error);
+    }
+    free(geo);
+    xcb_disconnect(c);
+    return sent;
+}

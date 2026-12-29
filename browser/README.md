@@ -4,21 +4,54 @@ The native shell loads WebKitGTK 4.1 on the first page open. A private helper ru
 
 ## Shell contract
 
-Provide `browser.Native` on the shell thread. Allocate a unique nonzero `u64` ID per live tab. Never reuse IDs. Call `browser.open(id, url)` for a human request or `browser.open_for_agent(id, url)` for an explicitly approved agent request. The latter requires a new tab and pins navigation to the approved origin until user takeover. False means the helper could not start or enqueue a request. Each new tab starts hidden in its own ephemeral WebKit context. Human navigation with the same ID retains the live page session and retires agent access.
+Provide `browser.Native` on the shell thread. Allocate a unique nonzero `u64` ID per live tab. Never reuse IDs. For a local checkout, call `browser.open(id, url)` for a human request or `browser.open_for_agent(id, url)` for an explicitly approved agent request. The latter requires a new tab and pins navigation to the approved origin until user takeover. False means the helper could not start or enqueue a request. Each new tab starts hidden in its own ephemeral WebKit context. Human navigation with the same ID retains the live page session and retires agent access.
 
 Call `browser.place_in(id, title, x, y, w, h)` after layout changes, in device pixels. Blood exposes an opaque shell token, so the bridge looks up the XID with the shell PID and a unique exact title and caches it until the placement changes. Use stable, shell-generated titles. Zero width or height hides the child under an unmapped helper window, including during shell dialogs. `browser.place(id, x, y, w, h)` is a convenience for a single-window shell. Reparenting preserves the WebView, page state and tab identity.
 
 Before destroying an old parent, keep it hidden and send `browser.park(id, source)` once per live page. A matching `parked` acknowledgement contains the source window number as a decimal string. This is safe even if a page was already hidden. Subsequent placements can be queued immediately. Destroy the parent only after all matching acknowledgements or helper loss. Ordinary `placed` events report the destination XID, or `0` for hidden, and do not acknowledge retirement.
 
-Use `browser.focus(id)` for explicit user focus and `browser.blur(id)` to return keyboard focus to the host. A mouse press emits `focus`. Call `browser.reload(id)` to reload or `browser.close(id)` to destroy the tab. Call `browser.shutdown()` at exit.
+Use `browser.focus(id)` for explicit user focus and `browser.blur(id)` to return keyboard focus to the host. A mouse press emits `focus`. Call `browser.close(id)` to destroy the tab and `browser.shutdown()` at exit.
 
-Watch `browser.fd()` while nonnegative. Drain `browser.next_event()` on readiness. Events have `id`, `kind` and `data`. Display `title` as untrusted text. `url` gives a committed URL and `loaded` gives the origin. `error` carries a diagnostic. ID zero means all tabs disconnected. `shortcut` carries `f11`, `palette`, `f6` or `shift-f6`.
+Watch `browser.fd()` while nonnegative. Drain `browser.next_event()` on readiness. Refresh the watched descriptor after each drain and after opening a tab. Events have `id`, `kind`, string `data` and an optional private `document` number. Display `title` as untrusted text. `error` carries a diagnostic. An `error` with ID zero means all tabs disconnected.
+
+Five seconds after the last tab is destroyed, the bridge may emit `idle` with ID zero and reset the descriptor to -1. Ignore this event except for updating the watch. Opening a page starts the helper again. Parked or hidden tabs keep it alive. The bridge checks the helper's processed command count before retiring it, so queued opens and parking acknowledgements survive.
+
+## Human navigation and keyboard
+
+Decode `navigation` data as `browser.Navigation`, a JSON object with boolean `back`, `forward` and `loading`. These indicate which buttons to enable and whether to show loading progress. `url` carries the committed address for the local address bar, including same-document changes. Keep it private to the device. Query strings, fragments and paths can contain sign-in credentials. `loaded` carries the exact origin after a successful load. Never send history, raw addresses or titles to the agent as part of navigation state.
+
+Use the shell-only calls `browser.back(id)`, `browser.forward(id)` and `browser.reload(id)`. They return no value. Unavailable history steps are ignored. A dispatched history or reload command revokes existing access before navigating. Alt+Left, Alt+Right, Ctrl+R and F5 use those same commands inside the WebView.
+
+When a WebView owns keyboard focus, the helper consumes these shortcuts before WebKit receives them, returns focus to the shell and emits `shortcut`. Route the event to the window containing the indicated tab.
+
+| Keys | Event data |
+| --- | --- |
+| Ctrl+L | `location` to focus and select the address |
+| Ctrl+Tab, Ctrl+Shift+Tab | `cycle`, `cycle-back` |
+| F6, Shift+F6, F11 | `f6`, `shift-f6`, `f11` |
+| Ctrl+N, Ctrl+O, Ctrl+T, Ctrl+Shift+T | `chat`, `editor`, `browser`, `terminal` |
+| Ctrl+Shift+P, Ctrl+Shift+B | `palette`, `sidebar` |
+| Ctrl+Shift+K, Ctrl+Shift+F | `switcher`, `text-search` |
+| Ctrl+W | `close` closes this tab |
+| Ctrl+Q, Ctrl+Shift+Q | `quit` requests a native window close. Choose **Quit BloodOS** in the workspace menu to exit all workspaces. |
+
+Ctrl+Tab changes sessions in this window. F6 moves through the sidebar, visible pane inputs and focused WebView. Shift+F6 reverses the order. The helper disables its X11 key event mask on blur so typing into the native address field stays there even with the pointer over the page.
+
+## Remote previews
+
+For an SSH checkout, configure `BLOODOS_FORWARD_PORT` at launch. Enter the full logical URL such as `http://localhost:3000/import`. A terminal link fills this field for review. The address bar keeps the devbox URL while the forwarding line identifies the host, service port and device listener.
+
+Both agent and human requests use `App.resolve_preview` before `browser.open_remote(id, url, agent)`. Public HTTPS tabs disallow top-level loopback navigation. A preview stays confined to its verified HTTP listener, including redirects, history, reloads and user takeover. Moving between those contexts destroys the old view. Loss or replacement of a forward clears each affected tab and requires an explicit new open. Recovered tabs start blank.
 
 ## Control broker
 
 These are shell-only calls. The shell checks the requesting device, environment, workspace, agent run and exact origin, and obtains explicit human approval. For a remote preview the shell must verify the live SSH forwarding grant before opening the mapped loopback URL and retire it on disconnect. The adapter checks top-level navigation and the committed origin. WebKit governs subresource networking. An origin grant does not isolate a site from the network.
 
+Keep the logical devbox address and forward identity in the shell. Pass only the current mapped URL and its exact local origin to the helper. Track every tab using the mapping, even after its agent grant ends. On loss or replacement, immediately stop dispatching, remove grants and call `browser.invalidate(id)` on each affected tab. Mark the view unavailable and clear the mapped address and navigation state. This void call cancels outstanding work and destroys the WebView, history and profile. A live helper acknowledges with `invalidated`. A disconnected helper has already lost the view. Never reconnect using a saved local port or replay history. Use a fresh mapping and a new approved open.
+
 On `loaded`, call `browser.grant(id, origin, level)` with `read` or `control` only for an authorized run. Bind the generation in the `granted` event privately to that grant. Never expose it to the agent or page scripts. Pause before user takeover and revoke on disconnect, agent termination or loss of the approved mapping. Discard in-flight responses immediately, including queued messages. `browser.pause(id)` and `browser.revoke(id)` retire the generation. A fresh grant is required to resume. Never replay a click.
+
+For a handoff of an existing tab, require explicit consent for the selected tab, current committed origin, scope and level. Recheck all of them at grant time. Pass the current document number to `browser.grant_document(id, origin, level, document)` and include it on subsequent handoff actions. A reload changes that number even when the URL stays the same. A stale grant returns `grant_rejected` and leaves the human view available. If the origin changes while paused, discard the previous consent. The helper emits `paused` on direct interaction or Ctrl+L and `revoked` on loss of access. Same-origin agent navigation may retain access, but old element references expire. Agent operations cannot invoke shell history commands.
 
 `browser.action(id, request)` accepts one JSON object encoded as a string, with a unique string `request` ID, `generation` and `op`. Serialize calls per tab. The `reply` event data decodes to `{ "request": "r1", "ok": true, "result": {...} }` or `{ "request": "r1", "ok": false, "error": "stale" }`. Reads use `observe` or `wait` (substring `text`, five seconds). Results contain `text` and `controls` with `name`, `role`, `enabled` and an opaque `ref`. Each observation replaces the previous reference set. Control adds `fill` (requires `ref`, `text`), `click` (`ref`) and `scroll` (`direction` = `up` or `down`). Re-observe after each action.
 
@@ -32,4 +65,14 @@ Run this from the repository root with Xvfb, xdotool, xwininfo, a C compiler and
 xvfb-run -a dbus-run-session -- /usr/bin/python3 -I browser/test_webview.py
 ```
 
-The test compiles the bridge in a temporary directory, starts a disposable loopback page and exercises real WebKit rendering and control across native parent windows. It checks background fill and click, focus, cancellation, stale references, disallowed navigation, missing helpers and disconnected IPC.
+The test compiles the bridge in a temporary directory, starts a disposable loopback page and exercises real WebKit rendering and control across native parent windows. It checks background fill and click, keyboard interception and passthrough, handoff, cross-origin history, stale references, preview invalidation, disallowed navigation, helper loss and idle restart with concurrent parking.
+
+
+To exercise the full native desktop after building, run these checks with Openbox, PIL, Xvfb and Node installed.
+
+```sh
+scripts/blood test desktop/src/browser_tests.blood
+/usr/bin/python3 -I browser/test_desktop.py out/bloodos
+```
+
+The desktop test runs a private X11 server and a synthetic relay. It uses three real HTTP listeners to detect accidental device-local requests, verify replacement of a forwarding port and test loss of the host. It checks address entry after WebKit input, native and child history commands, and session cycling. SSH setup itself is covered separately.

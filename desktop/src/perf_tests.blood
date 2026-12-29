@@ -1,0 +1,113 @@
+/// Isolate event routing and draw work from WebGPU, X11 and screen readback.
+/// BLOODOS_SCENE_PROFILE=1 BLOOD_NO_VERDICT_CACHE=1 scripts/blood test desktop --release --show-output -k "typing workload"
+namespace desktop
+
+priv fn measure_view(a: App, mut v: ui.View<Routed>) { draw_main(1, a, mut v) }
+
+priv fn measure_route(mut a: App, move msg: Routed, move cmds: ui.Cmds<Routed>) -> ui.Cmds<Routed> {
+    route(mut a, move msg, mut cmds)
+    cmds
+}
+
+priv fn workload(sets: u64, mode: str, panel: str) needs { std.sys.Stdio } {
+    let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+    let body = ""
+    for _ in 0..79u64 { body.push("x") }
+    body.push("\n")
+    let text = ""
+    for _ in 0..1280u64 { text.push(body) }
+    for i in 0..sets {
+        a.start(.Chat)
+        a.chats[i].draft.set("Draft")
+        if panel == "history" {
+            for turn in 0..100u64 {
+                a.chats[i].messages.push(Line { role: if turn % 2 == 0 { "user" } else { "assistant" }, text: "Turn $turn: Tell me about these lines.\n$body$body$body" })
+            }
+        }
+        a.start(.Terminal)
+        let path = "rows$i.txt"
+        let id = desktop.sessions.add(mut a.sessions, .Editor, path, false)
+        a.files.push(File { id, buffer: desktop.editor.open(path, text, "1") })
+    }
+    let last = sets - 1
+    let edit = panel == "editor"
+    let current = if edit { a.files[last].id } else { a.chats[last].id }
+    a.visit(current)
+    if mode == "hidden" { a.sidebar = false }
+    if mode == "collapsed" { for k in KINDS { desktop.sessions.toggle_group(mut a.sessions, k) } }
+    let scene = ui.Scene.open<Routed>(1024, a.width, a.height)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, measure_view)
+    let target = input_id(a, current)
+    scene.input_with(mut a, .Focus { id: target }, measure_view, measure_route)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, measure_view)
+    let routed = Vec.with_capacity<u64>(100)
+    let painted = Vec.with_capacity<u64>(100)
+    let allocations = Vec.with_capacity<u64>(100)
+    for n in 0..110u64 {
+        let typed = n % 2 == 0
+        let key: ui.KeyIn = if typed { .Char { ch: 'x' } } else { .Backspace }
+        let count = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        scene.input_with(mut a, .Key { key }, measure_view, measure_route)
+        let t1 = std.perf.now_ns()
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, measure_view)
+        let t2 = std.perf.now_ns()
+        if n >= 10 {
+            allocations.push(std.perf.heap_allocs() - count)
+            routed.push(t1 - t0)
+            painted.push(t2 - t1)
+        }
+        if edit { assert desktop.editor.text(a.files[last].buffer).len() == text.len() + (if typed { 1u64 } else { 0u64 }) }
+        else { assert a.chats[last].draft.value == (if typed { "Draftx" } else { "Draft" }) }
+    }
+    allocations.sort()
+    routed.sort()
+    painted.sort()
+    std.sys.Stdio.eprintln("${sets*3} $mode $panel 100 keys p95 input_us=${routed[94]/1000} draw_us=${painted[94]/1000} allocs=${allocations[94]}")
+}
+
+test "typing workload compares hidden, collapsed and expanded sessions" {
+    provide { std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODOS_SCENE_PROFILE") ?? "") != "1" { return }
+    }
+    provide { std.sys.Host } {
+        for panel in ["chat", "editor", "history"] {
+            workload(1, "expanded", panel)
+            for mode in ["hidden", "collapsed", "expanded"] { workload(21, mode, panel) }
+        }
+    }
+}
+
+test "session probes preserve history scroll, composer focus and sidebar drag after Ctrl Tab" {
+    let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+    a.start(.Chat)
+    for i in 0..50u64 {
+        a.chats[0].messages.push(Line { role: "assistant", text: "Message $i" })
+    }
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "rows.txt", false)
+    a.files.push(File { id, buffer: desktop.editor.open("rows.txt", "abc", "1") })
+    let scene = ui.Scene.open<Routed>(1024, a.width, a.height)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, measure_view)
+    let target = input_id(a, id)
+    scene.input_with(mut a, .Focus { id: target }, measure_view, measure_route)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, measure_view)
+    scene.input_with(mut a, .Key { key: .Tab, mods: ui.Mods { cmd: true, shift: true } }, measure_view, measure_route)
+    assert a.sessions.active == 1 && desktop.editor.text(a.files[0].buffer) == "abc"
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, measure_view)
+    scene.input_with(mut a, .Wheel { x: 500.0, y: 240.0, dy: -100.0 }, measure_view, measure_route)
+    assert a.chats[0].scroll > 0
+    let composer = input_id(a, 1)
+    scene.input_with(mut a, .Focus { id: composer }, measure_view, measure_route)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, measure_view)
+    scene.input_with(mut a, .Key { key: .Char { ch: 'x' } }, measure_view, measure_route)
+    assert a.chats[0].draft.value == "x"
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, measure_view)
+    let list = ui.key("window").child("root").child("desktop").child("sidebar").child("sessions")
+    let .Some(hit) = scene.rect_of(list.child("row-$id").child("tab").child("hit")) else { assert false; return }
+    scene.input_with(mut a, .Down { x: hit.x + 8.0, y: hit.y + 8.0 }, measure_view, measure_route)
+    scene.input_with(mut a, .Move { x: -24.0, y: hit.y }, measure_view, measure_route)
+    scene.input_with(mut a, .Up { x: -24.0, y: hit.y }, measure_view, measure_route)
+    assert a.window_of(id) == 2 && a.window_of(1) == 1
+}

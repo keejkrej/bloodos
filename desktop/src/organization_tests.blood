@@ -1,0 +1,209 @@
+namespace desktop
+
+priv fn organizer() -> App {
+    let a = App { project: "/work", verified_project: "/work", host: "Local", prefix: "view", connected: true }
+    a.recovery.scope = a.recovery_scope()
+    a
+}
+
+priv fn name_tab(mut a: App, id: u64, value: str) {
+    a.begin_rename(id)
+    a.query.set(value)
+    a.finish_rename()
+}
+
+test "organization upgrades the original v1 checkpoint without adding a title to browser tabs" {
+    let a = organizer()
+    a.start(.Browser)
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let legacy = std.json.encode(s).replace(",\"alias\":\"\"", "").replace(",\"workspace_names\":[]", "")
+    assert !legacy.contains("alias") && !legacy.contains("workspace_names")
+    let b = organizer()
+    assert b.restore_checkpoint(legacy)
+    assert b.workspace_name(1) == "Workspace 1" && b.title(1) == "New tab" && !b.pages[0].live
+    assert b.sessions.rows[0].alias == "" && b.effects.is_empty()
+}
+
+test "organization saves only explicit names and restores automatic titles after reset" {
+    let a = organizer()
+    a.start(.Chat)
+    a.start(.Browser)
+    desktop.sessions.rename(mut a.sessions, 1, "PRIVATE-SUBJECT")
+    desktop.sessions.rename(mut a.sessions, 2, "PRIVATE-PAGE")
+    a.pages[0].committed = "https://private.example/capability"
+    a.begin_rename(2)
+    assert a.query.value == ""
+    name_tab(mut a, 0, " Design 🪟 ")
+    name_tab(mut a, 2, "Docs")
+    name_tab(mut a, 1, "Planning")
+    desktop.sessions.rename(mut a.sessions, 2, "PRIVATE-NAVIGATION")
+    desktop.sessions.rename(mut a.sessions, 1, "PRIVATE-HOST")
+    assert a.title(1) == "Planning" && a.title(2) == "Docs"
+    a.close(1, false)
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let raw = std.json.encode(s)
+    assert !raw.contains("PRIVATE-") && !raw.contains("https://")
+    let b = organizer()
+    assert b.restore_checkpoint(raw)
+    assert b.workspace_name(1) == "Design 🪟" && b.title(1) == "Planning" && b.title(2) == "Docs"
+    assert !b.sessions.rows[0].open && !b.pages[0].live && b.pages[0].location.value == ""
+    b.begin_rename(2)
+    assert b.query.selected() == "Docs"
+    name_tab(mut b, 2, "")
+    name_tab(mut b, 0, "  ")
+    assert b.title(2) == "New tab" && b.workspace_name(1) == "Workspace 1" && b.workspace_names.is_empty()
+    name_tab(mut a, 2, "")
+    assert a.title(2) == "PRIVATE-NAVIGATION"
+    s.tabs[1].alias = "line\nbreak"
+    let c = organizer()
+    assert !c.restore_checkpoint(std.json.encode(s)) && c.sessions.rows.is_empty()
+    s.tabs[1].alias = "Docs"
+    s.workspace_names.push(WorkspaceName { id: 2, name: "Foreign" })
+    assert !c.restore_checkpoint(std.json.encode(s)) && c.workspace_names.is_empty()
+}
+
+test "organization switches hidden owners while preserving parked tiles and filters local tiling" {
+    let a = organizer()
+    a.start(.Chat)
+    a.start(.Chat)
+    a.start(.Chat)
+    name_tab(mut a, 0, "Studio")
+    name_tab(mut a, 1, "Plan")
+    name_tab(mut a, 3, "Design")
+    a.visit(2)
+    desktop.sessions.tile(mut a.sessions, 1, true)
+    desktop.sessions.resize(mut a.sessions, 0.6)
+    a.move_window(3, 0)
+    a.switch_workspace(0)
+    name_tab(mut a, 0, "Review")
+    a.start(.Browser)
+    let cmds = ui.Cmds.new<Msg>()
+    a.show(.Commands)
+    a.query.set("plan")
+    let items = a.choices()
+    assert items.len() == 1 && items[0].hint == "Studio · Window 1" && items[0].job == .Locate(1)
+    a.submit(mut cmds)
+    assert a.workspace == 1 && a.window == 1 && a.activate_window == 1 && a.sessions.active == 1
+    assert a.sessions.ratio == 0.6 && a.sessions.stacked && a.sessions.primary == 2 && a.sessions.secondary == 1
+    a.show(.Switcher)
+    a.query.set("STUDIO")
+    assert a.choices().len() == 3
+    a.query.set("Window 2")
+    assert a.choices().len() == 1
+    a.submit(mut cmds)
+    assert a.window == 2 && a.sessions.active == 3 && a.activate_window == 2
+    assert a.window_of(1) == 1 && a.window_of(3) == 2 && a.window_of(4) == 3
+    a.show(.Commands)
+    a.query.set("tile right")
+    assert a.choices().is_empty()
+    a.act(.Tile { id: 1, stacked: false }, mut cmds)
+    assert a.sessions.secondary == 0 && a.sessions.active == 3
+    a.close_window(mut cmds)
+    assert a.window == 1 && a.window_of(3) == 1 && a.sessions.active == 3
+    assert a.sessions.primary == 2 && a.sessions.secondary == 1 && a.sessions.ratio == 0.6
+    a.locate(4)
+    a.close(4, false)
+    a.close_window(mut cmds)
+    assert a.workspace == 1 && a.workspace_names.len() == 1 && a.workspace_name(1) == "Studio"
+    a.locate(4)
+    assert a.workspace == 1 && a.window == 1
+}
+
+test "organization arrow focus respects collapsed groups, grouping and owner while reordering stays local" {
+    let a = organizer()
+    a.start(.Chat)
+    a.start(.Browser)
+    a.start(.Chat)
+    a.start(.Terminal)
+    a.start(.Chat)
+    a.move_window(5, 0)
+    a.enter(1)
+    let cmds = ui.Cmds.new<Msg>()
+    a.visit(1)
+    desktop.sessions.toggle_group(mut a.sessions, .Terminal)
+    assert a.visible_rows() == [1, 3, 2]
+    a.step_row(3, 1, false, mut cmds)
+    assert a.sessions.active == 1 && a.row_focus == 2
+    a.step_row(3, 1, true, mut cmds)
+    assert a.visible_rows() == [1, 3, 2] && a.row_focus == 3
+    a.step_row(3, -1, true, mut cmds)
+    assert a.visible_rows() == [3, 1, 2] && a.sessions.active == 1
+    a.sessions.grouped = false
+    a.step_row(1, 1, true, mut cmds)
+    assert a.visible_rows() == [3, 2, 1, 4] && a.window_of(5) == 2
+    a.cycle(1)
+    assert a.sessions.active == 4 && a.window == 1
+    a.close(3, false)
+    assert a.visible_rows() == [2, 1, 4]
+}
+
+priv fn organization_view(a: App, mut v: ui.View<Routed>) { draw_main(a.window, a, mut v) }
+
+priv fn organization_route(mut a: App, move msg: Routed, move cmds: ui.Cmds<Routed>) -> ui.Cmds<Routed> {
+    route(mut a, move msg, mut cmds)
+    cmds
+}
+
+test "organization restores the active sidebar row below the fold and keyboard focus does not activate" {
+    let a = organizer()
+    a.height = 440.0
+    for _ in 0..28u64 { a.start(.Chat) }
+    let scene = ui.Scene.open<Routed>(1024, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, organization_view)
+    let list = sidebar_key().child("sessions")
+    let .Some(viewport) = scene.rect_of(list) else { assert false; return }
+    assert viewport.y == SESSION_LIST_TOP && viewport.y + viewport.h == a.session_list_bottom()
+    let .Some(before) = scene.rect_of(row_key(28)) else { assert false; return }
+    assert before.y > viewport.y + viewport.h
+    assert reveal_row(mut scene, 28)
+    scene.invalidate()
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, organization_view)
+    let .Some(bottom) = scene.rect_of(row_key(28)) else { assert false; return }
+    assert bottom.y + bottom.h <= viewport.y + viewport.h && bottom.y > viewport.y
+    assert !reveal_row(mut scene, 28)
+    scene.input_with(mut a, .Focus { id: row_key(28) }, organization_view, organization_route)
+    scene.input_with(mut a, .Key { key: .Up }, organization_view, organization_route)
+    assert a.sessions.active == 28 && a.row_focus == 27 && scene.focused() == row_key(27)
+    scene.input_with(mut a, .Key { key: .Enter }, organization_view, organization_route)
+    assert a.sessions.active == 27 && a.out.is_empty()
+    assert reveal_row(mut scene, 1)
+    scene.invalidate()
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, organization_view)
+    let .Some(top) = scene.rect_of(row_key(1)) else { assert false; return }
+    assert top.y >= viewport.y && top.y + top.h < viewport.y + viewport.h
+}
+
+test "organization row drag previews drop, respects clipped bounds and separates clicks, reorder and tiling" {
+    let a = organizer()
+    a.recovery.notice = "Drafts recovered"
+    a.height = 440.0
+    for _ in 0..15u64 { a.start(.Chat) }
+    let scene = ui.Scene.open<Routed>(1024, a.width, a.height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, organization_view)
+    let .Some(viewport) = scene.rect_of(sidebar_key().child("sessions")) else { assert false; return }
+    assert viewport.y == SESSION_LIST_TOP && viewport.y + viewport.h == a.session_list_bottom()
+    let .Some(one) = scene.rect_of(row_key(1)) else { assert false; return }
+    let .Some(three) = scene.rect_of(row_key(3)) else { assert false; return }
+    let x = one.x + 14.0
+    let y = one.y + 14.0
+    scene.input_with(mut a, .Down { x, y }, organization_view, organization_route)
+    scene.input_with(mut a, .Move { x, y: three.y + 21.0 }, organization_view, organization_route)
+    assert a.insertion_mark == Insertion { anchor: 3, after: true }
+    scene.input_with(mut a, .Move { x, y: a.height - 33.0 }, organization_view, organization_route)
+    assert a.insertion_mark.anchor == 0
+    scene.input_with(mut a, .Cancel, organization_view, organization_route)
+    assert a.sessions.active == 15 && a.sessions.rows[0].id == 1
+    scene.input_with(mut a, .Down { x, y }, organization_view, organization_route)
+    scene.input_with(mut a, .Up { x, y: three.y + 21.0 }, organization_view, organization_route)
+    assert a.sessions.rows[2].id == 1 && a.sessions.active == 15 && a.sessions.secondary == 0
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, organization_view)
+    scene.input_with(mut a, .Down { x, y }, organization_view, organization_route)
+    scene.input_with(mut a, .Up { x: x + 2.0, y: y + 3.0 }, organization_view, organization_route)
+    assert a.sessions.active == 2 && a.sessions.secondary == 0
+    let _ = scene.step_with(a, mut shell, ui.OutlineText {}, organization_view)
+    scene.input_with(mut a, .Down { x, y: three.y + 10.0 }, organization_view, organization_route)
+    scene.input_with(mut a, .Up { x: 700.0, y: 180.0 }, organization_view, organization_route)
+    assert a.sessions.primary == 2 && a.sessions.secondary == 1 && a.sessions.active == 1
+}

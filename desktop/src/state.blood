@@ -13,10 +13,15 @@ struct Chat {
     key: str
     started: bool = false
     detached: bool = false
+    refreshing: bool = false
+    unavailable: bool = false
+    sequence: u64 = 0
+    full_only: bool = false
     draft: ui.TextField = ui.TextField {}
     messages: Vec<Line> = []
     approvals: Vec<Approval> = []
     status: str = "idle"
+    model: str = ""
     diff: str = ""
     scroll: u64 = 0
     diff_open: bool = false
@@ -26,6 +31,13 @@ struct Web {
     id: u64
     location: ui.TextField = ui.TextField {}
     committed: str = ""
+    actual_origin: str = ""
+    document: u64 = 0
+    preview: Preview = Preview {}
+    invalidating: u64 = 0
+    editing: bool = false
+    back: bool = false
+    forward: bool = false
     live: bool = false
     loading: bool = false
     error: str = ""
@@ -35,6 +47,8 @@ struct File {
     id: u64
     buffer: desktop.editor.Buffer
     close_on_save: bool = false
+    refreshing: bool = false
+    unavailable: bool = false
 }
 
 struct Term {
@@ -43,10 +57,12 @@ struct Term {
     pane: desktop.terminal.Pane
     started: bool = false
     ended: bool = false
+    refreshing: bool = false
+    resize_due: bool = false
 }
 
 @derive(Copy, Eq)
-enum Panel { None, New, Commands, File, Row, Dirty, Paste, History, Project, SavePng, Control }
+enum Panel { None, New, Commands, File, TextSearch, Row, Dirty, Unstored, Paste, History, Project, SavePng, Control, AgentAccess, Switcher, RenameSession, RenameSpace }
 
 @derive(Copy, Eq)
 enum Job {
@@ -54,6 +70,9 @@ enum Job {
     MoveWindow(u64)
     Workspace(u64)
     Visit(u64)
+    Locate(u64)
+    Rename(u64)
+    ShiftRow { id: u64, step: i32 }
     Restore(u64)
     Tile { id: u64, stacked: bool }
     Close(u64)
@@ -78,11 +97,12 @@ enum Fx {
     Copy(str)
     Paste { id: u64, terminal: bool }
     Capture(Snapshot)
-    WebOpen { id: u64, url: str }
-    WebReload(u64)
+    WebOpen { id: u64, url: str, preview: Preview }
+    WebInvalidate(u64)
+    WebEnter(u64)
+    WebTravel { id: u64, step: Travel }
     WebClose(u64)
     Reconnect
-    SavePreferences
 }
 
 enum Msg {
@@ -97,15 +117,23 @@ enum Msg {
     Query(ui.FieldChange)
     Submit
     Dismiss
+    DismissRecovery
+    FinishQuit
+    DiscardDrafts
     Step(i32)
     Cycle(i32)
     Resize { x: f32, y: f32 }
-    Drag { id: u64, x: f32, y: f32 }
+    Drag { id: u64, event: ui.DragEvent }
+    StepRow { id: u64, step: i32 }
+    FocusRow(u64)
     SideWidth(f32)
     ApproveClose(bool)
     ConfirmPaste
-    InvokeControl { allow: bool }
-    ControlLevel(str)
+    AllowFind { nonce: str }
+    ControlLevel { level: str, nonce: str }
+    SharePage { id: u64, document: u64, nonce: str }
+    ShareLevel { level: str, document: u64, nonce: str }
+    AccessVisit { target: u64, chat: bool }
     ToggleControl(u64)
     CopyChat { id: u64, index: u64 }
     ChatScroll { id: u64, offset: u64 }
@@ -116,11 +144,15 @@ enum Msg {
     Approval { id: u64, request: str, allow: bool }
     ChatInput { id: u64, change: ui.FieldChange }
     WebInput { id: u64, change: ui.FieldChange }
+    Region(i32)
+    FocusRegion(Region)
+    WebLocation(u64)
+    WebCancel(u64)
     WebFocus(u64)
     WebGo(u64)
     Revoke(u64)
     Fullscreen(u64)
-    WebReload(u64)
+    WebTravel { id: u64, step: Travel }
     Editor { id: u64, msg: desktop.editor.Msg }
     Terminal { id: u64, msg: desktop.terminal.Msg }
     FocusInput(u64)
@@ -128,24 +160,34 @@ enum Msg {
 }
 
 struct App {
+    recovery: Recovery = Recovery {}
     sync_window: u64 = 0
     window: u64 = 1
     workspace: u64 = 1
+    workspace_names: Vec<WorkspaceName> = []
+    row_focus: u64 = 0
+    insertion_mark: Insertion = Insertion {}
     next_window: u64 = 2
     next_workspace: u64 = 2
     windows: Vec<Profile> = []
     parking: Vec<Parking> = []
     now_ms: u64 = 0
     control: Control = Control {}
+    activate_window: u64 = 0
     sessions: desktop.sessions.Model = desktop.sessions.Model {}
     chats: Vec<Chat> = []
     files: Vec<File> = []
     terms: Vec<Term> = []
     pages: Vec<Web> = []
     project: str
+    verified_project: str = ""
+    read_only: bool = false
+    loading_resources: bool = false
+    connection_error: str = ""
     host: str
     prefix: str
     remote: bool = false
+    forward_port: u64 = 0
     dark: bool = true
     connected: bool = false
     hairline: f32 = 1.0
@@ -160,15 +202,15 @@ struct App {
     cursor: u64 = 0
     capture_due: Option<Snapshot> = .None
     paste: str = ""
-    paths: Vec<str> = []
+    search: ProjectSearch = ProjectSearch {}
     seq: u64 = 0
-    find_seq: u64 = 0
     pending: Vec<Pending> = []
     effects: Vec<Fx> = []
     out: Vec<str> = []
     host_fd: i32 = -1
     web_fd: i32 = -1
     web_focused: u64 = 0
+    region_step: i32 = 0
     news: bool = false
     web_news: bool = false
     want_focus: bool = false
@@ -210,7 +252,7 @@ fn leaf(path: str) -> str {
 
 fn App.title(a: App, id: u64) -> str {
     let i = desktop.sessions.row_index(a.sessions, id) ?? return ""
-    a.sessions.rows[i].title.clone()
+    a.sessions.rows[i].label()
 }
 
 fn App.is_busy(a: App, id: u64) -> bool {

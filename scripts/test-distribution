@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Run after scripts/build --release. All mutations stay in a private scratch tree.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+lab=$(mktemp -d "${TMPDIR:-/tmp}/bloodos-dist.XXXXXXXX")
+trap 'rm -rf -- "$lab"' EXIT
+reject() {
+    local expected=$1
+    shift
+    if "$@" >"$lab/log" 2>&1 || ! grep -Fq "$expected" "$lab/log"; then
+        cat "$lab/log" >&2
+        echo "Expected failure containing $expected" >&2
+        exit 1
+    fi
+}
+# Simulate a damaged download without depending on external network access.
+mkdir "$lab/bin"
+cat > "$lab/bin/curl" <<'STUB'
+#!/bin/sh
+while [ "$1" != -o ]; do shift; done
+printf damaged >"$2"
+STUB
+chmod +x "$lab/bin/curl"
+(
+    export PATH="$lab/bin:$PATH" BLOODOS_OFFLINE=0
+    digest=$(sha256sum <host/server.lock)
+    fetch=(scripts/fetch-verified https://example.invalid/test "${digest%% *}" "$lab/cache")
+    reject "Checksum mismatch" "${fetch[@]}"
+    test ! -e "$lab/cache"
+    cp host/server.lock "$lab/cache"
+    BLOODOS_OFFLINE=1 "${fetch[@]}"
+    printf damaged >>"$lab/cache"
+    reject "Checksum mismatch" "${fetch[@]}"
+    echo "ok    damaged downloads and cache entries rejected"
+)
+
+mkdir "$lab/fonts"
+cp out/fonts/inter-{440,530}.ttf "$lab/fonts/"
+scripts/verify-fonts "$lab/fonts"
+printf damaged >>"$lab/fonts/inter-530.ttf"
+reject "Invalid generated Inter" scripts/verify-fonts "$lab/fonts"
+echo "ok    damaged generated font rejected"
+
+# A fallback fetch must never expose the checkout's lock to a mutating command.
+mkdir "$lab/project"
+cp --parents -- workspace.blood package.lock */package.blood "$lab/project"
+cat > "$lab/bin/compiler" <<'STUB'
+#!/bin/sh
+if [ "$3" = --frozen ]; then exit 1; fi
+echo changed >>package.lock
+STUB
+chmod +x "$lab/bin/compiler"
+(
+    cd "$lab/project"
+    reject "copied package.lock" "$root/scripts/fetch-locked" "$lab/bin/compiler"
+    cmp package.lock "$root/package.lock"
+    echo "ok    dependency changes blocked without touching the checkout"
+)
+
+scripts/package-linux
+bundle=bloodos-linux-x86_64
+mkdir "$lab/relocated bundle"
+tar -xzf "out/dist/$bundle.tar.gz" -C "$lab/relocated bundle"
+cd "$lab/relocated bundle/$bundle"
+test ! -e test-only
+cmp "$root/LICENSE" LICENSE
+cmp "$root/host/licenses/T3Code.txt" licenses/T3Code.txt
+cmp "$root/out/bloodos" bloodos
+cmp "$root/out/bloodcode" bloodcode
+sha256sum --quiet --strict --check SHA256SUMS
+mkdir "$lab/home"
+export HOME="$lab/home" TMPDIR="$lab" XDG_CACHE_HOME="$lab/home/.cache" XDG_CONFIG_HOME="$lab/home/.config"
+# Validate all arguments before falling back to PWD, opening the display,
+# creating a recovery file, or touching the requested output path.
+reject_args() {
+    local status=0
+    env -i HOME="$HOME" PATH="$PATH" BLOODOS_HOME="$lab/host-state" XDG_STATE_HOME="$lab/device-state" \
+        "$@" >"$lab/log" 2>&1 || status=$?
+    if [[ $status != 2 ]] || ! grep -Fq 'Usage: bloodos' "$lab/log"; then
+        cat "$lab/log" >&2
+        echo "Expected argument error from $1, received status $status" >&2
+        exit 1
+    fi
+}
+for entry in ./bloodos ./launch "$root/scripts/run"; do
+    env -i HOME="$HOME" PATH="$PATH" "$entry" --help >"$lab/help"
+    grep -Fq 'Usage: bloodos' "$lab/help"
+    reject_args "$entry" --workspace
+    reject_args "$entry" --workspace ""
+    reject_args "$entry" --workspace --fresh
+    reject_args "$entry" --workspace="$lab/project"
+    reject_args "$entry" --workspace "$lab/project" --workspace "$PWD"
+    reject_args "$entry" --unknown
+    reject_args "$entry" --light --dark
+    reject_args "$entry" --width 700 --width 900
+    reject_args "$entry" --height invalid
+    reject_args "$entry" --headless-render "$lab/unexpected.png" --workspace
+    reject_args env BLOODOS_SSH=devbox "$entry" --workspace .
+done
+[[ ! -e "$lab/host-state" && ! -e "$lab/device-state" && ! -e "$lab/unexpected.png" ]]
+echo "ok    malformed arguments rejected before implicit workspace selection"
+./launch --doctor
+# A missing import could also be absent from a freshly generated manifest.
+# Exercise that case separately from the damaged-archive checksum check.
+mv SHA256SUMS "$lab/manifest"
+mv host/chat.mjs "$lab/chat.mjs"
+reject "FAIL  Host relay and dependencies" ./launch --doctor
+mv "$lab/chat.mjs" host/chat.mjs
+mv "$lab/manifest" SHA256SUMS
+test ! -e "$HOME/.local/state/bloodos"
+echo "ok    relocated host imports resolved and missing dependency rejected"
+printf damaged >>host/revision
+reject "Bundle checksum verification failed" ./launch --doctor
+echo "ok    relocated package verified and corrupted package rejected"

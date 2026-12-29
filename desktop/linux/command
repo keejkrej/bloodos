@@ -1,0 +1,77 @@
+#!/usr/bin/python3 -I
+"""Launcher for a single user's local BloodOS desktop."""
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+root = Path(__file__).resolve().parent
+args = sys.argv[1:]
+menu = args == ["--desktop"]
+
+
+def fail(message):
+    print("BloodOS: " + message, file=sys.stderr)
+    if menu:
+        try:
+            import gi
+            gi.require_version("Gtk", "3.0")
+            from gi.repository import Gtk
+            dialog = Gtk.MessageDialog(text="Cannot start BloodOS", message_type=Gtk.MessageType.ERROR,
+                                       buttons=Gtk.ButtonsType.CLOSE)
+            dialog.format_secondary_text(message)
+            dialog.run()
+            dialog.destroy()
+        except (ImportError, ValueError, RuntimeError):
+            pass
+    raise SystemExit(1)
+
+
+if args in (["--help"], ["-h"]):
+    print("Usage: bloodos [--workspace PATH] [--fresh] [--light | --dark]\n"
+          "               [--width PX] [--height PX] [--headless-render PATH [--scale-1x]]\n"
+          "       bloodos --doctor\n\n"
+          "Open your saved project, select a checkout for one launch, or check local dependencies.\n"
+          "Local paths may be relative. BLOODOS_SSH requires an absolute remote path.\n"
+          "Use --fresh to skip local checkpoint recovery and saving for this launch.")
+    raise SystemExit(0)
+
+# Validate user input before supplying a default. A misspelled workspace
+# must never start a host in the saved project.
+if menu:
+    args = []
+    os.environ.pop("BLOODOS_SSH", None)
+    os.environ.pop("BLOODOS_FORWARD_PORT", None)
+if args != ["--doctor"]:
+    remaining = iter(args)
+    for option in remaining:
+        if option in ("--fresh", "--dark", "--light", "--scale-1x"):
+            continue
+        if option not in ("--workspace", "--headless-render", "--width", "--height"):
+            fail("Unknown argument. Use bloodos --workspace PATH or bloodos --help.")
+        value = next(remaining, "")
+        if not value or value.startswith("--") or (option == "--workspace" and args.count(option) != 1):
+            fail(f"Supply one value after {option}.")
+        if option in ("--width", "--height") and not value.isdecimal():
+            fail(f"Supply a number after {option}.")
+
+try:
+    settings = json.loads((root / "install.json").read_text())
+    node = Path(settings["node"])
+    workspace = Path(settings["workspace"])
+except (OSError, KeyError, TypeError, ValueError):
+    fail("Missing or damaged installation settings. Reinstall from your checkout.")
+
+if node.is_file() and os.access(node, os.X_OK):
+    os.environ["PATH"] = str(node.parent) + os.pathsep + os.environ.get("PATH", os.defpath)
+elif not shutil.which("node") and "--doctor" not in args:
+    fail("Node 22.4+ is unavailable. Reinstall with Node on your PATH.")
+if "--workspace" not in args and "--doctor" not in args and not os.getenv("BLOODOS_SSH"):
+    if not workspace.is_dir():
+        fail("The saved workspace is unavailable. Run bloodos --workspace /path/to/checkout or reinstall.")
+    args.extend(["--workspace", str(workspace)])
+try:
+    os.execv(root / "launch", ["launch", *args])
+except OSError as error:
+    fail(str(error))

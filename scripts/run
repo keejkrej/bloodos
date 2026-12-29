@@ -1,21 +1,8 @@
-#!/usr/bin/env bash
-set -euo pipefail
-root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-if [[ ! -x "$root/out/bloodos" ]]; then
-    echo "Missing desktop executable. Run scripts/build first." >&2
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+if [ ! -x "$root/out/bloodos" ] || [ ! -x "$root/out/launch" ]; then
+    echo "Missing desktop executable or launcher. Run scripts/build first." >&2
     exit 1
 fi
-# WebKitGTK children and visible window capture share the shell's X11 display.
-if [[ -n ${DISPLAY:-} ]]; then
-    unset WAYLAND_DISPLAY
-elif [[ -n ${WAYLAND_DISPLAY:-} ]]; then
-    unset DISPLAY
-    headless=false
-    for arg do
-        if [[ "$arg" == --headless-render ]]; then headless=true; fi
-    done
-    if [[ "$headless" == false ]]; then
-        echo "BloodOS is using native Wayland. Browser and window capture require Xwayland or X11 with DISPLAY set." >&2
-    fi
-fi
-exec "$root/out/bloodos" "$@"
+exec "$root/out/launch" "$@"

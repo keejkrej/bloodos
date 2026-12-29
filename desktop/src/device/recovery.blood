@@ -1,0 +1,16 @@
+/// Linux checkpoint storage holds one workspace lock until close. The UI
+/// validates a loaded snapshot before enabling writes.
+namespace desktop.device
+
+pub extern service Store {
+    fn open(base: [u8], key: [u8]) -> i32 = "bos_device_recovery_open"
+    fn read(mut dst: [u8]) -> i32 = "bos_device_recovery_read"
+    fn write(data: [u8]) -> i32 = "bos_device_recovery_write"
+    fn close() = "bos_device_recovery_close"
+}
+
+pub fn load(n: u64) -> Option<str> needs { Store } {
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    if Store.read(mut buf) != 1 { return .None }
+    .Some(std.text.from_utf8(buf) catch { std.Malformed { .. } => return .None })
+}

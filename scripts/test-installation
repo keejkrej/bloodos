@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Drive a private, uncredentialed X11 desktop. Run scripts/package-linux first.
+set -euo pipefail
+cd "$(dirname -- "$0")/.."
+for tool in xvfb-run dbus-run-session openbox xdotool desktop-file-validate gtk-launch git node; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+done
+lab=$(mktemp -d /tmp/bloodos-install-test.XXXXXXXX)
+trap 'rm -rf -- "$lab"' EXIT
+mkdir -m 700 "$lab"/{bin,home,runtime}
+ln -s "$(command -v node)" "$lab/bin/node"
+drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+env -i HOME="$lab/home" PATH="$lab/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$lab/runtime" \
+    USER=fixture LOGNAME=fixture SHELL=/bin/bash LANG=C.UTF-8 GDK_BACKEND=x11 \
+    VK_DRIVER_FILES="${drivers[0]}" LIBGL_ALWAYS_SOFTWARE=1 \
+    xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp -noreset' \
+    dbus-run-session -- /usr/bin/python3 -I -B tests/install_linux.py "$lab"

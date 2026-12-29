@@ -89,7 +89,7 @@ test "Line and grapheme movement, selection, clipboard, and CRLF replacement" {
     assert text(b) == "AB\r\n\r\nsecond"
 }
 
-test "Reload requires explicit discard and retains the last saved base until reply" {
+test "Reload requires explicit discard and retains the last verified disk version until reply" {
     let b = open("main", "saved", "a")
     let cmds = ui.Cmds.new<Msg>()
     paste(mut b, "new ")
@@ -99,7 +99,7 @@ test "Reload requires explicit discard and retains the last saved base until rep
     assert text(b) == "new saved"
     assert on(mut b, .Reload, mut cmds) is .None && b.confirm
     assert on(mut b, .Discard, mut cmds) is .Reload && !b.dirty
-    assert text(b) == "saved" && b.revision == "a"
+    assert text(b) == "changed" && b.revision == "b"
 }
 
 test "Visual columns and pointer hit testing agree on two-column tab stops and Unicode" {
@@ -143,4 +143,85 @@ test "Find steps backward and wraps without modifying the draft" {
     assert b.match_line == 3
     previous_match(mut b)
     assert b.match_line == 1 && !b.dirty
+}
+
+test "conflicting disk revisions require review and a separate guarded save" {
+    let b = open("main", "base", "a")
+    let cmds = ui.Cmds.new<Msg>()
+    paste(mut b, "my ")
+    refresh(mut b, "external", "b", false)
+    assert !can_save(b) && b.dirty && b.revision == "a"
+    let _ = on(mut b, .KeepDraft, mut cmds)
+    assert !can_save(b) && b.revision == "a"
+    let _ = on(mut b, .Compare, mut cmds)
+    assert b.compare && !can_save(b)
+    assert on(mut b, .KeepDraft, mut cmds) is .None
+    assert !b.compare && b.dirty && can_save(b) && text(b) == "my base" && b.revision == "b"
+    refresh(mut b, "another change", "c", false)
+    assert !can_save(b) && b.dirty && b.revision == "b"
+    refresh(mut b, "my base", "d", false)
+    assert !b.dirty && b.disk is .None && b.revision == "d"
+}
+
+test "undo to the prior base during a lost save preserves that intentional edit" {
+    let b = open("main", "old", "a")
+    paste(mut b, "new ")
+    assert begin_save(mut b)
+    change(mut b, .Undo)
+    assert b.dirty && text(b) == "old"
+    interrupted(mut b)
+    assert !can_save(b) && b.dirty
+    refresh(mut b, "new old", "b", false)
+    assert text(b) == "old" && b.revision == "b" && b.dirty && can_save(b)
+}
+
+test "an undo remains dirty until the remote save outcome is known" {
+    for success in [true, false] {
+        let b = open("main", "old", "a")
+        paste(mut b, "new ")
+        assert begin_save(mut b)
+        change(mut b, .Undo)
+        assert b.dirty && !can_save(b)
+        if success { saved(mut b, "b") }
+        else { save_failed(mut b) }
+        assert text(b) == "old" && b.dirty == success && can_save(b) == success
+    }
+}
+
+test "a recovering draft cannot reload from an empty placeholder base" {
+    let b = recover("main", "a", true, "local edit", ui.FieldSelection {})
+    let cmds = ui.Cmds.new<Msg>()
+    assert on(mut b, .Reload, mut cmds) is .None && !b.confirm
+    assert on(mut b, .Discard, mut cmds) is .None && b.recovering && b.dirty
+    assert text(b) == "local edit" && !can_save(b)
+    assert on(mut b, .Retry, mut cmds) is .Reload && b.recovering && text(b) == "local edit"
+    assert refresh_recovery(mut b, "actual contents", "a", false)
+    assert can_save(b) && b.base == "actual contents" && text(b) == "local edit"
+    assert on(mut b, .Reload, mut cmds) is .None && b.confirm
+    assert on(mut b, .Discard, mut cmds) is .Reload && text(b) == "actual contents" && !b.dirty
+}
+
+test "discarding a recovered conflict uses disk contents even when the file reverts" {
+    let b = recover("main", "a", true, "local edit", ui.FieldSelection {})
+    let cmds = ui.Cmds.new<Msg>()
+    assert refresh_recovery(mut b, "outside", "b", false)
+    assert b.disk is .Some(_) && b.dirty && !can_save(b)
+    assert on(mut b, .Reload, mut cmds) is .None && b.confirm
+    assert on(mut b, .Discard, mut cmds) is .Reload && !b.dirty
+    assert text(b) == "outside" && b.revision == "b" && !can_save(b)
+    refresh(mut b, "original", "a", false)
+    assert !b.dirty && b.revision == "a" && text(b) == "original"
+    paste(mut b, "edited ")
+    assert can_save(b) && text(b) == "edited original"
+}
+
+test "session switching shortcuts never insert a tab into the editor" {
+    let b = open("main", "text", "a")
+    for mods in [ui.Mods { ctrl: true }, ui.Mods { shift: true, ctrl: true }, ui.Mods { cmd: true, shift: true }, ui.Mods {}] {
+        let e = ui.InputEvent { kind: .Key { key: .Tab, repeat: false }, mods, x: 0.0, y: 0.0,
+            rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 }, time_ns: 1 }
+        let reply = route(b, move e, ui.Id.none(), 8.0)
+        if mods.ctrl || mods.cmd { assert reply is .Pass }
+        else { assert reply is .Send(_) }
+    }
 }

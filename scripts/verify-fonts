@@ -1,0 +1,12 @@
+#!/bin/sh
+# Static instances of the pinned Inter input, generated without timestamp edits.
+set -eu
+cd "$1"
+if ! sha256sum --strict --quiet --check <<'HASHES'
+68ac1bf0cdcf5e9d68c00772ef33b00419b6a96378ffe8caae9a3c0837a2181c  inter-440.ttf
+eae49e9052311fca73429abb7808d18031f2a5b69600daaf0372d0b888c4d95d  inter-530.ttf
+HASHES
+then
+    echo "Invalid generated Inter fonts in $PWD. Remove both static weights there and rebuild." >&2
+    exit 1
+fi

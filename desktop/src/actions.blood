@@ -1,13 +1,17 @@
 namespace desktop
 
 fn App.visit(mut a: App, id: u64) {
-    if a.window_of(id) != a.window { return }
+    let i = desktop.sessions.row_index(a.sessions, id) ?? return
+    if a.sessions.rows[i].window != a.window || !a.sessions.rows[i].open { return }
+    let kind = a.sessions.rows[i].kind
+    if kind == .Browser && a.valid_page(id) { a.cancel_address(id) }
+    if a.sessions.grouped { a.sessions.collapsed.retain(|k| k != kind) }
     desktop.sessions.select(mut a.sessions, id)
     a.want_focus = true
 }
 
-fn App.attach(mut a: App, id: u64) {
-    if !a.connected { return }
+fn App.attach(mut a: App, id: u64, resync: bool = false) {
+    if !a.check_attach(id) { return }
     if a.term(id) is .Some(i) {
         let key = a.terms[i].key.clone()
         if a.terms[i].ended { return }
@@ -16,8 +20,10 @@ fn App.attach(mut a: App, id: u64) {
         let (cols, rows) = desktop.terminal.grid(a.terms[i].pane)
         a.issue(id, Request { op: if fresh { "terminal.open" } else { "terminal.attach" }, session: key, cols, rows })
     } else if a.chat(id) is .Some(i) {
-        if !a.chats[i].started { return }
         a.chats[i].detached = false
+        // A send subscribes on dispatch. Reopening its tab must not wait on
+        // an attach for a thread that might not exist yet, or disable Stop.
+        if !a.chats[i].started || (!resync && a.sending(id)) { return }
         let key = a.chats[i].key.clone()
         a.issue(id, Request { op: "chat.attach", session: key })
     } else if a.file(id) is .Some(i) {
@@ -29,7 +35,7 @@ fn App.attach(mut a: App, id: u64) {
 fn App.detach_idle(mut a: App, id: u64) {
     let i = a.chat(id) ?? return
     let row = desktop.sessions.row_index(a.sessions, id) ?? return
-    if a.sessions.rows[row].open || !a.chats[i].started || a.chats[i].detached || a.is_busy(id) { return }
+    if a.sessions.rows[row].open || !a.chats[i].started || a.chats[i].detached || a.is_busy(id) || a.sending(id) { return }
     control_stop(mut a, id)
     a.chats[i].detached = true
     if a.connected {
@@ -39,19 +45,24 @@ fn App.detach_idle(mut a: App, id: u64) {
 }
 
 fn App.close(mut a: App, id: u64, discard: bool) {
+    if a.pending.find_index(|p| p.view == id && p.op == "file.write") is .Some(_) {
+        a.warning = "Wait for the file save to finish before closing."
+        return
+    }
     if !desktop.sessions.close(mut a.sessions, id, discard) {
         if a.file(id) is .Some(_) { a.target = id; a.show(.Dirty) }
         return
     }
     control_close(mut a, id)
     a.detach_idle(id)
-    if a.term(id) is .Some(i) && a.terms[i].started && !a.terms[i].ended && a.connected {
+    if a.term(id) is .Some(i) && a.terms[i].started && !a.terms[i].ended && a.connected && !a.read_only && !a.loading_resources {
         let key = a.terms[i].key.clone()
         a.issue(id, Request { op: "terminal.detach", session: key })
     }
     if a.file(id) is .Some(i) {
         desktop.editor.revoke(mut a.files[i].buffer)
         let _ = a.files.remove(i) ?? return
+        if discard { a.checkpoint_now() }
     }
     if a.page(id) is .Some(i) {
         if a.pages[i].live { a.effects.push(.WebClose(id)) }
@@ -70,10 +81,17 @@ fn App.navigate(mut a: App, id: u64) {
         return
     }
     control_close(mut a, id)
+    let preview = a.resolve_preview(url) ?? {
+        a.pages[i].error = "Use public HTTPS or the configured SSH preview port."
+        return
+    }
+    if a.pages[i].preview != preview { a.retire_view(id, "") }
+    a.pages[i].preview = preview.clone()
     a.pages[i].location.set(url)
-    a.pages[i].loading = true
+    a.pages[i].editing = false
+    if !a.pages[i].live { a.pages[i].loading = true }
     a.pages[i].error = ""
-    a.effects.push(.WebOpen { id, url })
+    a.effects.push(.WebOpen { id, url, preview })
 }
 
 fn App.new_page(mut a: App, url: str) {
@@ -85,6 +103,7 @@ fn App.new_page(mut a: App, url: str) {
 }
 
 fn App.start(mut a: App, kind: desktop.sessions.Kind) {
+    if kind == .Terminal && !a.can_start_terminal() { return }
     if kind == .Editor { a.show(.File); return }
     if kind == .Browser { a.new_page(""); return }
     let id = desktop.sessions.add(mut a.sessions, kind, app_label(kind), false)
@@ -103,7 +122,7 @@ fn App.show(mut a: App, modal: Panel) {
     a.modal = modal
     a.cursor = 0
     a.query.set("")
-    if modal == .File { a.paths = []; a.issue(0, Request { op: "file.search" }) }
+    if search_panel(modal) { a.lookup() }
     if modal == .SavePng { a.query.set("bloodos-${a.prefix}.png") }
     a.want_focus = true
 }
@@ -114,12 +133,16 @@ fn App.act(mut a: App, job: Job, mut cmds: ui.Cmds<Msg>) {
     match job {
         .Start(kind) => a.start(kind)
         .Visit(id) => a.visit(id)
+        .Locate(id) => a.locate(id)
+        .Rename(id) => a.begin_rename(id)
+        .ShiftRow { id, step } => a.step_row(id, step, true, mut cmds)
         .Restore(id) => { if a.window_of(id) != a.window { return }; desktop.sessions.reopen(mut a.sessions, id); a.visit(id); a.attach(id) }
         .MoveWindow(win) => a.move_window(a.target, win)
         .Workspace(win) => a.switch_workspace(win)
         .Close(id) => a.close(id, false)
         .End(id) => {
             let i = a.term(id) ?? return
+            if !a.connected || a.read_only || a.loading_resources || a.terms[i].refreshing || a.terms[i].ended { return }
             let key = a.terms[i].key.clone()
             a.issue(id, Request { op: "terminal.close", session: key })
         }
@@ -144,9 +167,10 @@ fn App.act(mut a: App, job: Job, mut cmds: ui.Cmds<Msg>) {
 }
 
 fn App.submit(mut a: App, mut cmds: ui.Cmds<Msg>) {
-    if a.modal == .File {
-        let path = if a.cursor < a.paths.len() { a.paths[a.cursor].clone() } else { a.query.value.clone() }
-        if path != "" { a.modal = .None; a.read_path(path) }
+    if search_panel(a.modal) {
+        a.search_submit()
+    } else if a.modal == .RenameSession || a.modal == .RenameSpace {
+        a.finish_rename()
     } else if a.modal == .SavePng {
         if a.query.value == "" { return }
         a.modal = .None
@@ -159,11 +183,12 @@ fn App.submit(mut a: App, mut cmds: ui.Cmds<Msg>) {
 
 fn App.send_chat(mut a: App, id: u64) {
     let i = a.chat(id) ?? return
-    if a.is_busy(id) || !a.connected || a.chats[i].draft.value.trim().is_empty() { return }
+    if !a.can_send(id) || a.chats[i].draft.value.trim().is_empty() { return }
     let text = a.chats[i].draft.value.clone()
     if a.chats[i].messages.is_empty() { desktop.sessions.rename(mut a.sessions, id, short(ui.field_single_line(text), 60)) }
     let key = a.chats[i].key.clone()
-    a.chats[i].started = true
+    // Keep an unconfirmed first turn recoverable as a draft. The host
+    // identifies committed threads on reconnect even after a lost reply.
     a.chats[i].scroll = 0
     a.chats[i].status = "running"
     a.issue(id, Request { op: "chat.send", text, session: key })
@@ -181,7 +206,13 @@ fn App.cycle(mut a: App, step: i32) {
 /// A pane's focus follows its own view scope, including the tile slot.
 fn input_id(a: App, id: u64) -> ui.Id {
     let root = ui.key("window").child("root")
-    if a.modal != .None { return root.child("dialog").child("at").child("panel").child("search").child("query") }
+    if a.modal != .None {
+        let panel = root.child("dialog").child("at").child("panel")
+        if a.modal == .Dirty || a.modal == .Unstored || a.modal == .Paste || a.modal == .Control || a.modal == .AgentAccess {
+            return panel.child("details").child("buttons").child("cancel").child("hit")
+        }
+        return panel.child("search").child("query")
+    }
     let p = layout(a)
     let body = root.child("desktop").child("body")
     let tiles = if p.second.id == 0 { body } else { body.child("tiles") }
@@ -199,6 +230,23 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .News => a.news = true
         .WebNews => a.web_news = true
         .Clear => a.warning = ""
+        .DismissRecovery => {
+            a.recovery.notice = ""
+            a.want_focus = true
+        }
+        .FinishQuit => {
+            if !a.recovery.finishing { return }
+            a.recovery.finishing = false
+            if !a.recovery.quitting || a.modal != .None { return }
+            if a.recovery.failed { a.show(.Unstored) }
+            else { cmds.quit() }
+        }
+        .DiscardDrafts => {
+            if a.modal != .Unstored || !a.recovery.quitting { return }
+            a.recovery.due = 0
+            a.recovery.failed = false
+            cmds.quit()
+        }
         .Do(job) => a.act(job, mut cmds)
         .Group(kind) => desktop.sessions.toggle_group(mut a.sessions, kind)
         .Menu(id) => { a.target = id; a.show(.Row) }
@@ -206,32 +254,40 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Query(ch) => {
             let _ = a.query.apply_change(ch)
             a.cursor = 0
-            if a.modal == .File {
-                let query = a.query.value.clone()
-                a.paths = []
-                a.issue(0, Request { op: "file.search", query })
-            }
+            if search_panel(a.modal) { a.lookup() }
         }
         .Dismiss => {
             let control = a.modal == .Control
+            if a.modal == .Dirty || a.modal == .Unstored { a.recovery.quitting = false }
             a.act(.Cancel, mut cmds)
             if control { control_answer(mut a, false) }
         }
-        .ControlLevel(level) => { a.modal = .None; a.want_focus = true; control_level(mut a, level) }
+        .SharePage { id, document, nonce } => select_handoff(mut a, id, document, nonce)
+        .ShareLevel { level, document, nonce } => approve_handoff(mut a, level, document, nonce)
+        .AccessVisit { target, chat } => access_visit(mut a, target, chat)
+        .ControlLevel { level, nonce } => {
+            if current_prompt(a, nonce, "browser.open") && (level == "open" || level == "read" || level == "control") {
+                a.modal = .None
+                a.want_focus = true
+                control_level(mut a, level)
+            }
+        }
         .ToggleControl(id) => control_toggle(mut a, id)
         .CopyChat { id, index } => {
             let i = a.chat(id) ?? return
             if index < a.chats[i].messages.len() { a.effects.push(.Copy(a.chats[i].messages[index].text.clone())) }
         }
         .ChatScroll { id, offset } => { if a.chat(id) is .Some(i) { a.chats[i].scroll = offset } }
-        .InvokeControl { allow } => {
-            a.modal = .None
-            a.want_focus = true
-            control_answer(mut a, allow)
+        .AllowFind { nonce } => {
+            if current_prompt(a, nonce, "computer.list") {
+                a.modal = .None
+                a.want_focus = true
+                control_answer(mut a, true)
+            }
         }
         .Submit => a.submit(mut cmds)
         .Step(delta) => {
-            let n = if a.modal == .File { a.paths.len() } else { a.choices().len() }
+            let n = if search_panel(a.modal) { a.search.hits.len() } else { a.choices().len() }
             if n > 0 { a.cursor = if delta < 0 { (a.cursor + n - 1) % n } else { (a.cursor + 1) % n } }
         }
         .Cycle(step) => a.cycle(step)
@@ -241,19 +297,23 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let ratio = if a.sessions.stacked { (y - p.first.y) / (p.first.h + p.second.h) } else { (x - p.first.x) / (p.first.w + p.second.w) }
             desktop.sessions.resize(mut a.sessions, ratio.to_f64())
         }
-        .Drag { id, x, y } => {
-            let p = layout(a)
-            if a.drag_out(id, x, y) { return }
-            if x > p.side && y > p.top {
-                let stacked = y > a.height * 0.75
-                desktop.sessions.tile(mut a.sessions, id, stacked)
-            }
-        }
+        .Drag { id, event } => a.drag_row(id, event)
+        .StepRow { id, step } => a.step_row(id, step, false, mut cmds)
+        .FocusRow(id) => cmds.focus(row_key(id))
         .ApproveClose(save) => {
+            if a.modal != .Dirty { return }
             let id = a.target
             a.modal = .None
-            if !save { a.close(id, true) }
-            else if a.file(id) is .Some(i) && desktop.editor.begin_save(mut a.files[i].buffer) { a.write(id, true) }
+            a.want_focus = true
+            if !save {
+                a.close(id, true)
+                if a.recovery.quitting { a.quit(mut cmds) }
+            } else if a.can_write(id) && a.file(id) is .Some(i) && desktop.editor.begin_save(mut a.files[i].buffer) {
+                a.write(id, true)
+            } else {
+                a.recovery.quitting = false
+                a.warning = "Save unavailable. Your draft is still open."
+            }
         }
         .ConfirmPaste => {
             let data = a.paste.clone()
@@ -285,24 +345,37 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             apply_draft(mut a.chats[i].draft, change)
             desktop.sessions.select(mut a.sessions, id)
         }
+        .Region(step) => a.region_step = step
+        .FocusRegion(target) => a.focus_region(target, mut cmds)
+        .WebLocation(id) => {
+            let i = a.page(id) ?? return
+            desktop.sessions.select(mut a.sessions, id)
+            control_pause(mut a, id)
+            a.pages[i].location.select_all()
+            cmds.focus(input_id(a, id))
+        }
         .WebInput { id, change } => {
-            control_close(mut a, id)
+            control_pause(mut a, id)
             let i = a.page(id) ?? return
             let _ = a.pages[i].location.apply_change(change)
+            a.pages[i].editing = a.pages[i].location.value != a.pages[i].committed
             desktop.sessions.select(mut a.sessions, id)
         }
+        .WebCancel(id) => a.cancel_address(id)
         .WebFocus(id) => {
             if a.page(id) is .None || a.modal != .None { return }
+            a.cancel_address(id)
             a.web_focused = id
             desktop.sessions.select(mut a.sessions, id)
             cmds.focus(ui.Id.none())
         }
         .WebGo(id) => a.navigate(id)
-        .WebReload(id) => { control_close(mut a, id); a.effects.push(.WebReload(id)) }
+        .WebTravel { id, step } => a.travel(id, step)
         .Revoke(id) => control_close(mut a, id)
         .Fullscreen(id) => { a.visit(id); a.act(.Full, mut cmds) }
         .Editor { id, msg } => {
             let i = a.file(id) ?? return
+            if msg is .Discard { a.checkpoint_now() }
             if desktop.editor.wants_focus(msg) { desktop.sessions.select(mut a.sessions, id) }
             let sub = ui.Cmds.new<desktop.editor.Msg>()
             let action = desktop.editor.on(mut a.files[i].buffer, move msg, mut sub)

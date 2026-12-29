@@ -1,6 +1,6 @@
 # BloodOS product and architecture specification
 
-**Product targets** · [Run the Linux preview](../README.md) · [MVP plan](mvp.md) · [Design guide](design.md) · [Browser specification](browser.md)
+**Product targets** · [Run the Linux preview](../README.md) · [Release roadmap](roadmap.md) · [MVP plan](mvp.md) · [Design guide](design.md) · [Browser specification](browser.md)
 
 ## A workday in BloodOS
 
@@ -37,6 +37,8 @@ Drag a sidebar row beyond its window and release to move the same app session in
 
 Each window can show a flat list or collapsible groups such as **BloodCode (10)** and **Terminal (2)**. Count the open tabs in that window, including collapsed rows. Grouping leaves session IDs, lifetimes, focus and window layout unchanged.
 
+[Name and organize sessions](design.md#sidebar-grouping) on the device. Renaming a file tab changes only its display name. Search open sessions across workspaces by alias, original title or location. Selecting a result activates its window. Use **Reopen a session** for detached work.
+
 Any session can be first or the only one open. Selecting an untiled view fills the work area and saves the previous layout for return. Opening a view never creates or changes a split.
 
 Only explicit tiling arranges two peer sessions side by side or stacked within one native window. Choose two tabs through the menu or keyboard, or drag a row into the work area. Browser and Terminal can fill that window together without any chat. Resize the divider or remove the split without restarting either app. The [layout rules](design.md#vertical-tabs-and-tiling) preserve the same page throughout.
@@ -51,6 +53,10 @@ Closing a chat view detaches it. Other sessions stay open, and an agent can keep
 
 Each device owns its layout, focus, selection, scroll position, unsaved drafts and WebViews. Connecting elsewhere can recover host work without transferring this device state. BloodOS must show when a session needs its original device.
 
+A restart on the same device can restore the [latest private checkpoint](../README.md#recovery-and-privacy). Scope it to the canonical checkout and, for remote work, the SSH alias. Restore window layouts, session names, drafts and selections after host identification. Leave Browser rows blank. Exclude WebView data, service credentials, approvals and agent grants. Drafts themselves can contain sensitive text. `--fresh` skips reading and writing this checkpoint. It leaves host history intact.
+
+Reattach only to confirmed threads and living terminal processes. If an unsaved file changed on the host, preserve both versions for review.
+
 ## Testing a web app together
 
 Open a web link from the workspace or enter a URL in **New web tab**. BloodOS selects a new full-width sidebar tab. It starts private to you. Ordinary navigation within the page keeps the same tab.
@@ -59,7 +65,9 @@ While you edit a file, an agent calls `browser.open` with the development URL. W
 
 The client loads the system WebView on demand. BloodOS renders the surrounding controls in Blood and relies on the system engine to render web content. This keeps a custom web renderer and a bundled Chromium distribution out of the installation.
 
-Take control of the same tab to sign in privately, then let the agent resume the test. The client enforces the grant for each action. Revoke it at any time or disconnect to end control. The temporary signed-in profile stays on the device. Resuming the thread elsewhere gives the host no control over the original tab.
+To [share a page already open](browser.md#share-a-page-you-already-opened), select it in a native picker. The agent cannot browse the tab list. Approve observation or control of that document for the requesting run. Changing the document ends the handoff even if the origin stays the same.
+
+Use **Agent access** to pause control before signing in. The client enforces the grant for each action. Revoke it at any time or disconnect to end control. The temporary signed-in profile stays on the device. Resuming the thread elsewhere gives the host no control over the original tab.
 
 Treat page content as untrusted. Page scripts have no automatic bridge to BloodOS operations, host files or the shell. The [Browser specification](browser.md) defines the grant, handoff and release checks.
 
@@ -76,13 +84,19 @@ The design separates presentation, application logic and data. Actual deployment
 
 For a devbox, SSH carries structured requests and events over standard input and output. The host can keep working when that connection closes. Control operations stay structured even when a terminal is active. Only Terminal needs the byte stream from a host PTY. The client draws its own window, so working remotely requires no desktop stream or graphical session on the host.
 
-Browser makes ordinary web requests from the device. The page’s HTML, scripts and assets travel separately from BloodOS commands and PTY traffic. A server bound to the devbox’s loopback address needs explicit forwarding to the device.
+Chat attachments start with a bounded snapshot. The desktop requests [sequenced updates](../host/README.md#state-and-trust) to avoid transferring the entire conversation on every change. It ignores duplicates. On a gap it reattaches for a new snapshot and uses full snapshots until reconnect.
+
+Browser makes ordinary web requests from the device. The page’s HTML, scripts and assets travel separately from BloodOS commands and PTY traffic. A server bound to the devbox’s loopback address needs [explicit forwarding](../browser/README.md#remote-previews). Show its logical URL and device listener separately. If the mapping expires, clear the affected views, history and grants. Require an explicit reopen through the new mapping.
 
 A remote checkout can open without importing local data or copying the checkout to the device. Text, diffs and terminal output can still be large or sensitive. Limit responses to authorized resources, bound history and measure traffic and latency before drawing performance conclusions.
 
 ## Where work runs
 
-The host enforces permissions on its own operations and coordinates storage. The client enforces access to device-local views. The [Linux preview](../README.md) connects a native Blood desktop to a [BloodCode service](../host/README.md) through a Node relay. The service owns threads, files and PTYs for one canonical checkout. The client provides its own chat and provisional editor views. The [MVP plan](mvp.md) describes the remaining integration checks.
+The host enforces permissions on its own operations and coordinates storage. The client enforces access to device-local views. The [Linux preview](../README.md) connects a native Blood desktop to a [BloodCode service](../host/README.md) through a Node relay. The service owns threads, files and PTYs for one canonical checkout. The client provides its own chat and provisional editor views.
+
+The host confirms its canonical checkout and effective access level during the [connection handshake](../host/README.md#reconnect-after-a-failure). On reconnect, reject a changed checkout and refresh views before accepting mutations. A read-only connection allows local drafts and file inspection. It cannot issue host writes, run terminals or approve agent actions.
+
+Project search runs against saved files on that host. Return a bounded set of paths or literal matches with line numbers, UTF-8 byte offsets and snippets. When jumping to a result, keep an existing editor draft and check that the match still applies. In-buffer Find runs on the device and includes unsaved changes.
 
 Rendering, execution and storage have independent lifecycles.
 

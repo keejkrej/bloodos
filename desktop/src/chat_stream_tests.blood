@@ -1,0 +1,107 @@
+namespace desktop
+
+priv fn stream_shell() -> App {
+    let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+    a.start(.Chat)
+    a.chats[0].started = true
+    a.chats[0].draft.set("typing during a stream")
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 1, status: "running",
+        messages: [Line { role: "user", text: "Which test?" }, Line { role: "assistant", text: "猫💡" }],
+        approvals: [Approval { requestId: "pending" }] }))
+    a
+}
+
+test "chat deltas preserve Unicode and apply tool rows, status and approvals atomically" {
+    let a = stream_shell()
+    let delta = Reply { event: "chat.delta", session: "view-1", sequence: 2, status: "running",
+        skip: 1, keep: 1, trimBytes: 3, append: " café", messages: [Line { role: "tool", text: "stdout\n" }] }
+    a.receive(std.json.encode(delta))
+    assert a.chats[0].messages.len() == 2 && a.chats[0].approvals.is_empty()
+    assert a.chats[0].messages[0].text == "💡 café" && a.chats[0].messages[1].role == "tool"
+    a.receive(std.json.encode(delta))
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 1, status: "failed" }))
+    assert a.chats[0].messages[0].text == "💡 café" && a.is_busy(1) && a.out.is_empty()
+    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 3, status: "idle",
+        keep: 2, append: "ok", messages: [Line { role: "assistant", text: "Done" }] }))
+    assert a.chats[0].messages[1].text == "stdout\nok" && a.chats[0].messages[2].text == "Done"
+    assert !a.is_busy(1) && a.chats[0].draft.value == "typing during a stream"
+}
+
+test "chat labels follow the latest committed update and clear on legacy hosts" {
+    let a = stream_shell()
+    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 2, model: "custom-model" }))
+    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 2, model: "stale" }))
+    assert a.chats[0].model == "custom-model"
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 3 }))
+    assert a.chats[0].model == ""
+}
+
+test "a long live transcript retains all 100 rows and slides in order" {
+    let a = stream_shell()
+    for i in 2u64..100 {
+        a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: i, status: "running",
+            keep: i, messages: [Line { role: "assistant", text: "Offline message $i" }] }))
+    }
+    assert a.chats[0].messages.len() == 100
+    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 100, status: "idle",
+        skip: 2, keep: 98, append: " complete", messages: [Line { role: "tool", text: "ok" }] }))
+    for i in 0u64..97 { assert a.chats[0].messages[i].text == "Offline message ${i + 2}" }
+    assert a.chats[0].messages[97].text == "Offline message 99 complete"
+    assert a.chats[0].messages[98].text == "ok" && a.out.is_empty()
+}
+
+test "a sequence gap or malformed slice requests one full state and never replays input" {
+    for bad in [Reply { sequence: 3 }, Reply { sequence: 2, keep: 3 }, Reply { sequence: 2, skip: 3 },
+        Reply { sequence: 2, skip: 1, keep: 1, trimBytes: 1 }, Reply { sequence: 2, append: "no row" }] {
+        let a = stream_shell()
+        let frame = bad.clone()
+        frame.event = "chat.delta"
+        frame.session = "view-1"
+        a.receive(std.json.encode(frame))
+        a.receive(std.json.encode(frame))
+        a.send_chat(1)
+        assert a.out.len() == 1 && a.chats[0].refreshing && a.chats[0].approvals.is_empty()
+        let req: Request = std.json.decode(a.out[0])?
+        assert req.op == "chat.attach" && !req.chatDeltas && req.session == "view-1"
+        assert a.chats[0].messages[1].text == "猫💡"
+        a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", status: "idle",
+            messages: [Line { role: "assistant", text: "fresh" }] }))
+        a.receive(std.json.encode(Reply { op: "chat.attach", id: req.id, ok: true }))
+        assert !a.chats[0].refreshing && a.chats[0].messages.len() == 1 && a.chats[0].messages[0].text == "fresh"
+        a.receive(std.json.encode(frame))
+        assert a.chats[0].unavailable && !a.can_send(1)
+        assert a.out.len() == 1 && a.chats[0].draft.value == "typing during a stream"
+    }
+}
+
+test "chat rejects missing and excessive snapshots without erasing drafts" {
+    let a = stream_shell()
+    a.attach(1)
+    a.receive(std.json.encode(Reply { op: "chat.attach", id: a.seq, ok: true }))
+    assert a.chats[0].unavailable && !a.chats[0].refreshing && !a.can_send(1)
+    let b = stream_shell()
+    let rows: Vec<Line> = []
+    for _ in 0..250u64 { rows.push(Line { text: "x" }) }
+    b.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 1, messages: rows.clone() }))
+    assert b.chats[0].refreshing && b.chats[0].messages.len() == 2
+    rows.push(Line { text: "x" })
+    b.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", messages: rows }))
+    assert b.chats[0].unavailable && b.chats[0].draft.value == "typing during a stream" && b.out.len() == 1
+}
+
+test "chat reconnect forgets the old sequence, including when a legacy host only sends snapshots" {
+    let a = stream_shell()
+    for number in [1u64, 0u64] {
+        a.disconnect("lost")
+        a.connection_error = ""
+        a.receive(std.json.encode(Reply { event: "ready", workspace: "/work", readOnly: true }))
+        a.receive(std.json.encode(Reply { op: "sessions.list", id: a.seq, ok: true, chats: [Resource { session: "view-1" }] }))
+        assert a.chats[0].refreshing && a.chats[0].sequence == 0 && a.out.len() == 2
+        let req: Request = std.json.decode(a.out[1])?
+        assert req.op == "chat.attach" && req.chatDeltas
+        a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: number, status: "idle",
+            messages: [Line { role: "assistant", text: "restored $number" }] }))
+        assert !a.chats[0].refreshing && a.chats[0].messages[0].text == "restored $number"
+        assert a.chats[0].draft.value == "typing during a stream" && a.out.len() == 2
+    }
+}

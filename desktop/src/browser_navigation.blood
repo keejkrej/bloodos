@@ -1,0 +1,175 @@
+namespace desktop
+
+@derive(Copy, Eq)
+enum Travel { Back, Forward, Reload }
+
+/// Drafts only belong in the editable address field. The moment a new
+/// document commits or focus returns to WebKit, show its logical URL again.
+fn Web.restore_address(mut page: Web) {
+    page.location.set(page.committed)
+    page.location.select(0, 0)
+    page.editing = false
+}
+
+fn App.cancel_address(mut a: App, id: u64) {
+    let i = a.page(id) ?? return
+    if a.pages[i].editing { a.pages[i].restore_address() }
+}
+
+fn App.travel(mut a: App, id: u64, step: Travel) {
+    let i = a.page(id) ?? return
+    if !a.valid_page(id) || (step == .Back && !a.pages[i].back) || (step == .Forward && !a.pages[i].forward) { return }
+    desktop.sessions.select(mut a.sessions, id)
+    control_close(mut a, id)
+    a.pages[i].error = ""
+    a.cancel_address(id)
+    // WebKit reports real loads. A same-document or no-op history step
+    // may never emit another loading-state change.
+    a.effects.push(.WebTravel { id, step })
+}
+
+fn App.browser_shortcut(a: App, id: u64, chord: str) -> Option<Msg> {
+    if !a.valid_page(id) || a.placement(id) is .None || a.modal_visible(a.window_of(id)) { return .None }
+    let m: Msg = match chord {
+        "location" => .WebLocation(id)
+        "f6" => .Region(1)
+        "shift-f6" => .Region(-1)
+        "cycle" => .Cycle(1)
+        "cycle-back" => .Cycle(-1)
+        "f11" => .Do(.Full)
+        "palette" => .Do(.Show(.Commands))
+        "chat" => .Do(.Start(.Chat))
+        "editor" => .Do(.Start(.Editor))
+        "terminal" => .Do(.Start(.Terminal))
+        "browser" => .Do(.Start(.Browser))
+        "switcher" => .Do(.Show(.Switcher))
+        "text-search" => .Do(.Show(.TextSearch))
+        "sidebar" => .Do(.Sidebar)
+        "close" => .Do(.Close(id))
+        "quit" => .CloseWindow
+        _ => return .None
+    }
+    .Some(move m)
+}
+
+/// Update trusted page metadata before the control broker checks pending
+/// grants. Events from a retired view are ignored until its ordered ack.
+fn App.browser_event(mut a: App, ev: browser.Event) {
+    let id = ev.id
+    if a.finish_parking(ev) { return }
+    if id == 0 {
+        if ev.kind != "error" { return }
+        let _ = process_browser(mut a, ev)
+        a.parking.clear()
+        a.web_focused = 0
+        a.warning = ev.data.clone()
+        for page in mut a.pages {
+            page.invalidating = 0
+            if !page.live { continue }
+            page.live = false
+            page.loading = false
+            page.back = false
+            page.forward = false
+            page.document = 0
+            page.preview = Preview {}
+            page.actual_origin = ""
+            page.committed = ""
+            page.error = ev.data.clone()
+        }
+        return
+    }
+    let i = a.page(id) ?? return
+    if ev.kind == "invalidated" {
+        if a.pages[i].invalidating > 0 { a.pages[i].invalidating -= 1 }
+        return
+    }
+    if !a.valid_page(id) { return }
+    match ev.kind {
+        "title" => desktop.sessions.rename(mut a.sessions, id, short(ui.field_single_line(ev.data), 90))
+        "navigation" => {
+            let state: browser.Navigation = std.json.decode(ev.data) catch { std.json.Bad { .. } => { return } }
+            a.pages[i].back = state.back
+            a.pages[i].forward = state.forward
+            a.pages[i].loading = state.loading
+            a.pages[i].document = ev.document
+        }
+        "url" => {
+            let preview = a.pages[i].preview
+            if preview.source != "" && approved_origin(ev.data) != preview.mapped {
+                a.retire_view(id, "The preview destination changed.")
+                return
+            }
+            let url = preview.to_logical(ev.data)
+            a.pages[i].committed = url
+            a.pages[i].document = ev.document
+            a.pages[i].restore_address()
+        }
+        "loaded" => {
+            if a.pages[i].preview.source != "" && ev.data != a.pages[i].preview.mapped {
+                a.retire_view(id, "The preview destination changed.")
+                return
+            }
+            a.pages[i].actual_origin = ev.data.clone()
+            a.pages[i].document = ev.document
+            a.pages[i].loading = false
+            a.pages[i].error = ""
+        }
+        "error" => {
+            a.pages[i].error = ev.data.clone()
+            a.pages[i].actual_origin = ""
+            a.pages[i].document = 0
+            a.pages[i].loading = false
+        }
+        _ => {}
+    }
+    let _ = process_browser(mut a, ev)
+}
+
+fn browser_keys(mut v: ui.View<Msg>, id: u64) {
+    v.key(.Left, ui.Mods { opt: true }, .WebTravel { id, step: .Back })
+    v.key(.Right, ui.Mods { opt: true }, .WebTravel { id, step: .Forward })
+    v.key(.F { n: 5u8 }, ui.Mods {}, .WebTravel { id, step: .Reload })
+    for m in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+        v.key(.Char { ch: 'l' }, m, .WebLocation(id))
+        v.key(.Char { ch: 'r' }, m, .WebTravel { id, step: .Reload })
+    }
+}
+
+/// F6 cycles visible regions without switching tabs. A browser contributes
+/// an address field and, when loaded, a separate native child.
+@derive(Copy, Eq)
+struct Region { id: u64, web: bool = false }
+
+fn App.next_region(a: App, step: i32, sidebar: bool) -> Option<Region> {
+    let geo = layout(a)
+    let regions: Vec<Region> = []
+    if geo.side > 0.0 { regions.push(Region { id: 0 }) }
+    for id in [geo.first.id, geo.second.id] {
+        if id == 0 { continue }
+        regions.push(Region { id })
+        if a.valid_page(id) && a.page(id) is .Some(i) && a.pages[i].error == "" {
+            regions.push(Region { id, web: true })
+        }
+    }
+    if regions.is_empty() { return .None }
+    let current = if sidebar { Region { id: 0 } } else { Region { id: a.sessions.active, web: a.web_focused == a.sessions.active } }
+    let n = regions.len()
+    let idx = regions.find_index(|r| r == current) ?? return .Some(regions[0])
+    .Some(regions[if step < 0 { (idx + n - 1) % n } else { (idx + 1) % n }])
+}
+
+fn App.focus_region(mut a: App, target: Region, mut cmds: ui.Cmds<Msg>) {
+    if a.modal != .None { return }
+    if target.id == 0 {
+        a.focus_sidebar(mut cmds)
+        return
+    }
+    let id = target.id
+    desktop.sessions.select(mut a.sessions, id)
+    if target.web {
+        a.cancel_address(id)
+        control_pause(mut a, id)
+        cmds.focus(ui.Id.none())
+        a.effects.push(.WebEnter(id))
+    } else { cmds.focus(input_id(a, id)) }
+}

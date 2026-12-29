@@ -1,0 +1,76 @@
+/// Explicit local names never replace or capture a browser's title, a file
+/// path, a chat subject or a host handle. Empty names restore the defaults.
+namespace desktop
+
+@derive(std.Json)
+struct WorkspaceName { id: u64, name: str }
+
+fn valid_name(name: str) -> bool {
+    if name.len() > 128 || name != name.trim() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+fn App.workspace_name(a: App, id: u64) -> str {
+    for w in a.workspace_names { if w.id == id { return w.name.clone() } }
+    "Workspace $id"
+}
+
+fn App.begin_rename(mut a: App, id: u64) {
+    if id == 0 {
+        a.show(.RenameSpace)
+        for w in a.workspace_names { if w.id == a.workspace { a.query.set(w.name); break } }
+    } else {
+        let i = desktop.sessions.row_index(a.sessions, id) ?? return
+        if a.sessions.rows[i].window != a.window || !a.sessions.rows[i].open { return }
+        a.target = id
+        a.show(.RenameSession)
+        a.query.set(a.sessions.rows[i].alias)
+    }
+    a.query.select_all()
+}
+
+fn App.finish_rename(mut a: App) {
+    let name = a.query.value.trim().clone()
+    if !valid_name(name) { return }
+    if a.modal == .RenameSpace {
+        let id = a.workspace
+        a.workspace_names.retain(|w| w.id != id)
+        if name != "" { a.workspace_names.push(WorkspaceName { id, name }) }
+    } else if a.modal == .RenameSession && a.window_of(a.target) == a.window {
+        desktop.sessions.rename(mut a.sessions, a.target, name, true)
+    }
+    a.modal = .None
+    a.want_focus = true
+}
+
+/// User-selected search results may cross workspaces. Never transfer the
+/// placement or open a replacement if the result disappeared.
+fn App.locate(mut a: App, id: u64) {
+    let i = desktop.sessions.row_index(a.sessions, id) ?? return
+    let row = a.sessions.rows[i]
+    if !row.open { return }
+    let owner = a.profile(row.window)
+    if owner.id == 0 { return }
+    if owner.workspace != a.workspace { a.switch_workspace(owner.workspace) }
+    a.visit_peer(id)
+}
+
+fn App.session_choices(a: App, q: str, mut items: Vec<Choice>) {
+    for row in a.sessions.rows {
+        if !row.open { continue }
+        let win = row.window
+        let owner = a.profile(win)
+        if owner.id == 0 { continue }
+        let space = a.workspace_name(owner.workspace)
+        let name = row.label()
+        if q != "" && !lower(name).contains(q) && !lower(space).contains(q) &&
+            !lower("Window $win").contains(q) && !lower(app_name(row.kind)).contains(q) &&
+            !(row.alias != "" && lower(row.title).contains(q)) { continue }
+        let hint = "${short(space, if a.width < 560.0 { 14 } else { 23 })} · Window $win"
+        items.push(Choice { title: name, icon: app_icon(row.kind), hint, job: .Locate(row.id) })
+    }
+}

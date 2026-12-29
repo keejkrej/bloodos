@@ -11,9 +11,11 @@ pub enum Msg {
     FindStep { root: ui.Id, back: bool }
     Save
     Reload
+    Retry
     Discard
     Cancel
     Compare
+    KeepDraft
     TakeOver
     Resume
     Revoke
@@ -34,11 +36,13 @@ fn route(b: Buffer, move e: ui.InputEvent, root: ui.Id, cell: f32) -> ui.Reply<M
         .Down { button: .Left, .. } | .Wheel { .. } | .Focus | .Blur | .Text { .. } => {}
         .Move | .Up { .. } | .Cancel if b.dragging => {}
         .Key { key: .Char { ch }, .. } if e.mods.cmd || e.mods.ctrl => {
+            if e.mods.shift && ch == 'f' { return .Pass }
             match ch {
                 'a' | 'c' | 'x' | 'v' | 's' | 'z' | 'y' | 'f' => {}
                 _ => return .Pass
             }
         }
+        .Key { key: .Tab, .. } if e.mods.cmd || e.mods.ctrl => return .Pass
         .Key { key: .Hotkey { .. }, .. } | .Key { key: .F { .. }, .. } => return .Pass
         .Key { key: .Escape, .. } if !b.finding => return .Pass
         .Key { .. } => {}
@@ -83,17 +87,21 @@ pub fn on(mut b: Buffer, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Action {
             show_find(mut b, root, mut cmds)
         }
         .Save => if begin_save(mut b) { return .Save }
-        .Reload if b.pending is .None => {
+        .Retry if b.pending is .None => return .Reload
+        .Reload if can_reload(b) => {
             if b.dirty { b.confirm = true } else { return .Reload }
         }
-        .Discard if b.confirm && b.pending is .None => {
-            // Drop this draft only. The shell still protects edits typed while
-            // waiting for the host to send the latest revision.
-            let clean = open(b.path, b.base, b.revision)
+        .Discard if b.confirm && can_reload(b) => {
+            // A recovered conflict has no original base text. Its verified
+            // disk snapshot is the only revision we can display until the
+            // next read. Never pair a placeholder with a real revision.
+            let clean = if b.disk is .Some(disk) { open(b.path, disk.value, disk.revision) }
+                else { open(b.path, b.base, b.revision) }
             b = move clean
             return .Reload
         }
         .Cancel => b.confirm = false
+        .KeepDraft => keep_draft(mut b)
         .Compare if b.disk is .Some(_) => {
             b.compare = !b.compare
             b.first = 0

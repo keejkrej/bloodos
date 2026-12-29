@@ -59,13 +59,17 @@ fn App.enter(mut a: App, id: u64) {
     let p = a.profile(id)
     if p.id == 0 { return }
     a.remember()
-    a.window = id
+    a.apply_profile(p)
+}
+
+fn App.apply_profile(mut a: App, p: Profile) {
+    a.window = p.id
     a.workspace = p.workspace
     a.width = p.width
     a.height = p.height
     a.sidebar = p.sidebar
     a.side_w = p.side_w
-    a.sessions.window = id
+    a.sessions.window = p.id
     a.sessions.active = p.active
     a.sessions.primary = p.primary
     a.sessions.secondary = p.secondary
@@ -132,6 +136,7 @@ fn App.switch_workspace(mut a: App, workspace: u64) {
     }
     if id == 0 { return }
     a.enter(id)
+    a.activate_window = id
     a.want_focus = true
 }
 
@@ -163,6 +168,12 @@ fn App.parked(mut a: App, id: u64, source: u64) {
 }
 
 fn App.quit(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    if a.pending.find_index(|p| p.op == "file.write") is .Some(_) {
+        a.warning = "Wait for the file save to finish before quitting."
+        return
+    }
+    a.recovery.advance = false
+    a.recovery.quitting = true
     for i in 0..a.sessions.rows.len() {
         if a.sessions.rows[i].open && a.sessions.rows[i].dirty {
             let id = a.sessions.rows[i].id
@@ -173,6 +184,14 @@ fn App.quit(mut a: App, mut cmds: ui.Cmds<Msg>) {
             a.show(.Dirty)
             return
         }
+    }
+    a.checkpoint_now()
+    // Unsent chat drafts have no host copy. An unavailable store or a
+    // failing final flush must not silently lose them. --fresh opts out.
+    if !a.recovery.fresh && a.chats.find_index(|c| c.draft.value != "") is .Some(_) {
+        if a.recovery.writable { a.recovery.finishing = true }
+        else { a.show(.Unstored) }
+        return
     }
     cmds.quit()
 }
@@ -188,11 +207,13 @@ fn App.close_window(mut a: App, mut cmds: ui.Cmds<Msg>) {
     if source == target {
         for p in a.windows { if p.workspace != a.workspace { target = p.id; break } }
         if source == target { a.quit(mut cmds); return }
-        a.enter(target)
+        let workspace = a.workspace
+        let next = a.profile(target).workspace
+        a.switch_workspace(next)
         if a.sessions.rows.find_index(|r| r.window == source) is .None {
             a.windows.retain(|p| p.id != source)
+            a.workspace_names.retain(|w| w.id != workspace)
         }
-        a.want_focus = true
         return
     }
     let selected = a.sessions.active
@@ -205,6 +226,7 @@ fn App.close_window(mut a: App, mut cmds: ui.Cmds<Msg>) {
     a.enter(target)
     a.windows.retain(|p| p.id != source)
     if selected != 0 { desktop.sessions.select(mut a.sessions, selected) }
+    a.activate_window = target
     a.want_focus = true
 }
 
@@ -257,6 +279,7 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
             a.windows[i].width = w
             a.windows[i].height = h
         }
+        a.checkpoint()
         return
     }
     let passive = r.msg is .Terminal { msg: .Tick(_), .. }
@@ -267,7 +290,13 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
         update(mut a, .Dismiss, mut sub)
         a.want_focus = false
     }
-    if !passive { a.enter(id) }
+    if !passive {
+        a.enter(id)
+        if !(r.msg is .FocusInput(_) || r.msg is .ChatScroll { .. } || r.msg is .Terminal { .. }
+            || r.msg is .FocusRow(_) || r.msg is .StepRow { .. }
+            || r.msg is .Drag { event: ui.DragEvent { kind: .Move, .. }, .. }
+            || r.msg is .FinishQuit || r.msg is .DiscardDrafts) { a.checkpoint() }
+    }
     update(mut a, move r.msg, mut sub)
     sub.drain { move e => cmds.push(e.map(|move m| Routed { id, msg: move m })) }
 }

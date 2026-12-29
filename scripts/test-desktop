@@ -6,8 +6,13 @@ cd "$root"
 case "${1:-}" in
     "") entry=tests/desktop.py ;;
     --agent) entry=host/test/agent.py ;;
+    --ssh) entry=host/test/ssh.py ;;
+    --startup) entry=tests/startup.py ;;
     --stress) entry=tests/stress.py ;;
-    *) echo "Usage: scripts/test-desktop [--agent | --stress]" >&2; exit 2 ;;
+    --recovery) entry=tests/recovery.py ;;
+    --organization) entry=tests/organization.py ;;
+    --search) entry=tests/project_search.py ;;
+    *) echo "Usage: scripts/test-desktop [--agent | --ssh | --startup | --stress | --recovery | --organization | --search]" >&2; exit 2 ;;
 esac
 for tool in xvfb-run dbus-run-session openbox xdotool xwininfo xclip node git python3; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
@@ -25,8 +30,9 @@ chmod 700 "$lab/run"
 # Keep the real login and machine name out of terminal screenshots.
 echo 'PS1="importer $ "' > "$lab/home/.bashrc"
 ln -s "$(command -v node)" "$lab/bin/node"
-git -C "${BLOODCODE_SRC:-../bloodcode}" show "$(cat out/host/revision):tools/platforms/stand-in.mjs" > "$lab/bin/stand-in.mjs"
-if [[ "${1:-}" == --agent ]]; then
+[[ -f out/test-only/stand-in.mjs ]] || { echo "Run scripts/build to prepare the offline provider." >&2; exit 1; }
+cp out/test-only/stand-in.mjs "$lab/bin/"
+if [[ "${1:-}" == --agent || "${1:-}" == --ssh ]]; then
     # Exercise MCP with the same pinned offline turn.
     cp host/test/agent.mjs "$lab/bin/"
     sed -i -e '1i import { exercise } from "./agent.mjs"' \

@@ -92,7 +92,23 @@ export async function connect(root, readOnly, disconnected, output) {
     const ticket = await signIn(origin, home, binary, env, readOnly)
     const socket = new WebSocket(origin.replace("http:", "ws:") +
         "/ws?orchestrationProtocol=2&wsTicket=" + encodeURIComponent(ticket))
-    await once(socket, "open", { signal: AbortSignal.timeout(8000) })
+    // WebSocket is an EventTarget. Waiting only for "open" misses a failed
+    // handshake, and AbortSignal.timeout alone does not keep Node alive.
+    await new Promise((resolve, reject) => {
+        const finish = reason => {
+            clearTimeout(timer)
+            socket.onopen = socket.onerror = null
+            socket.onclose = reason ? null : disconnected
+            if (reason) reject(fault("service_unavailable", reason))
+            else resolve()
+        }
+        const timer = setTimeout(() => {
+            finish("BloodCode connection timed out. Check the workspace service.")
+            socket.close()
+        }, 8000)
+        socket.onopen = () => finish()
+        socket.onerror = socket.onclose = () => finish("BloodCode connection failed during startup. Reconnect to refresh this workspace.")
+    })
     const pending = new Map()
     let sequence = 0
     const send = frame => socket.send(JSON.stringify(frame))
@@ -102,7 +118,6 @@ export async function connect(root, readOnly, disconnected, output) {
     const flush = () => {
         for (const ack of deferred.splice(0)) if (socket.readyState === WebSocket.OPEN) send(ack)
     }
-    socket.onclose = disconnected
     socket.onmessage = ({ data }) => {
         for (const msg of [JSON.parse(data)].flat()) {
             const id = msg.requestId

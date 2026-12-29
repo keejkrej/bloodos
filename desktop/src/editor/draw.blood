@@ -87,20 +87,23 @@ priv fn tool(mut v: ui.View<Msg>, key: str, name: str, p: Colors, move msg: Msg,
     }
 }
 
-priv fn file_bar(b: Buffer, mut v: ui.View<Msg>, p: Colors, width: f32, root: ui.Id) {
+priv fn file_bar(b: Buffer, mut v: ui.View<Msg>, p: Colors, width: f32, root: ui.Id, access: str) {
     let font = ui.Font.sized(13.0, INTER)
     let label = v.style(ui.Style { font, color: .Some(p.fg) })
     let faint = v.style(ui.Style { font, color: .Some(p.faint) })
     let meta = v.style(ui.Style { font: ui.Font.sized(12.0, INTER), color: .Some(p.faint) })
     let pad = ui.Insets { left: 20.0, right: 12.0, top: 0.0, bottom: 0.0 }
-    let status = if b.truncated { "Read only · truncated" } else if b.pending is .Some(_) { "Saving…" }
+    let status = if b.truncated { "Read only · truncated" }
+        else if access != "" { if b.dirty { "$access · draft" } else { access.clone() } }
+        else if b.pending is .Some(_) { "Saving…" }
         else if b.dirty { if width < 400.0 { "●" } else { "Modified" } } else { "" }
     let split: u64 = 0
     for i in 0..b.path.len() { if b.path.byte(i) == '/' { split = i + 1 } }
-    let used = 108.0 + (if can_save(b) { 62.0 } else { 0.0 }) + (if status != "" { 12.0 + v.measure_text(status, ui.Font.sized(12.0, INTER)) } else { 0.0 })
+    let save = access == "" && can_save(b)
+    let used = 108.0 + (if save { 62.0 } else { 0.0 }) + (if status != "" { 12.0 + v.measure_text(status, ui.Font.sized(12.0, INTER)) } else { 0.0 })
     let room = width - used - v.measure_text(b.path[split..b.path.len()], font)
-    let style = v.style(ui.Style { pad, clip_children: true })
-    v.row("file", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center, style }) { mut v =>
+    v.row("file", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center,
+        style: v.style(ui.Style { pad, clip_children: true }) }) { mut v =>
         v.row("path", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             if split > 0 && room > 20.0 {
                 if v.measure_text(b.path[0..split], font) <= room {
@@ -114,8 +117,9 @@ priv fn file_bar(b: Buffer, mut v: ui.View<Msg>, p: Colors, width: f32, root: ui
         if status != "" { v.text("state", status, meta) }
         v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             if !b.compare { tool(mut v, "search", "Find", p, .ShowFind { root }) }
-            if b.pending is .None { tool(mut v, "reload", "Reload", p, .Reload) }
-            if can_save(b) { button(mut v, p, "save", "Save", 54.0, .Save, true) }
+            if access == "Unavailable" { tool(mut v, "retry", "Retry loading", p, .Retry) }
+            else if can_reload(b) && (access == "" || access == "Read only") { tool(mut v, "reload", "Reload", p, .Reload) }
+            if save { button(mut v, p, "save", "Save", 54.0, .Save, true) }
         }
     }
 }
@@ -131,7 +135,7 @@ pub fn draw(b: Buffer, mut v: ui.View<Msg>, dark: bool) {
     draw_in(b, mut v, dark, w, h)
 }
 
-pub fn draw_in(b: Buffer, mut v: ui.View<Msg>, dark: bool, width: f32, height: f32) {
+pub fn draw_in(b: Buffer, mut v: ui.View<Msg>, dark: bool, width: f32, height: f32, access: str = "") {
     let root = v.scope_id()
     let p = colors(dark)
     let measure = v.measure_text("00000000", ui.Font.sized(13.0, MONO)) / 8.0
@@ -139,7 +143,7 @@ pub fn draw_in(b: Buffer, mut v: ui.View<Msg>, dark: bool, width: f32, height: f
     let panel = bar(mut v, p)
     let label = v.style(ui.Style { font: ui.Font.sized(13.0, INTER), color: .Some(p.fg) })
     v.col("editor", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(p.canvas), clip_children: true }) }) { mut v =>
-        file_bar(b, mut v, p, width, root)
+        file_bar(b, mut v, p, width, root, access)
         if b.confirm {
             v.row("confirm", panel) { mut v =>
                 v.text_box("note", "Discard unsaved changes?", .Fill, .Hug, label)
@@ -148,8 +152,9 @@ pub fn draw_in(b: Buffer, mut v: ui.View<Msg>, dark: bool, width: f32, height: f
             }
         } else if b.disk is .Some(_) {
             v.row("conflict", panel) { mut v =>
-                v.text_box("note", if b.compare { "Disk version · read only" } else { "Changed on disk · draft kept" }, .Fill, .Hug, label)
+                v.text_box("note", if b.compare { if width < 460.0 { "Disk version" } else { "Keep draft for the next save?" } } else { "Changed on disk · draft kept" }, .Fill, .Hug, label)
                 button(mut v, p, "compare", if b.compare { "View draft" } else { "View disk" }, 86.0, .Compare, false)
+                if b.compare && access == "" { button(mut v, p, "adopt", "Keep draft", 92.0, .KeepDraft, false) }
             }
         }
         if b.access.scope is .Some(scope) {
@@ -240,6 +245,8 @@ fn visible(value: str, start: u64, end: u64, left: u64, right: u64) -> (str, u64
 /// Only materialize glyphs for visible rows and columns. A minified file
 /// should not send a multi-megabyte line to the font shaper.
 priv fn paint(b: Buffer, mut v: ui.View<Msg>, p: Colors, value: str, lines: Vec<u64>, width: f32, height: f32, cell: f32) {
+    // The parent handles input. Scratch dispatch never presents these glyphs.
+    if v.is_probe { return }
     let rows = cells((height - 44.0) / LINE) + 1
     let right = b.left + cells(width / cell) + 1
     let current = line_at(b, b.caret)

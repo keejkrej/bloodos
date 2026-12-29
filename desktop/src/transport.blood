@@ -5,6 +5,7 @@ namespace desktop
 @derive(std.Json)
 struct Request {
     op: str
+    chatDeltas: bool = false
     id: u64 = 0
     session: str = ""
     path: str = ""
@@ -37,40 +38,165 @@ struct Reply {
     revision: str = ""
     truncated: bool = false
     paths: Vec<str> = []
+    matches: Vec<SearchHit> = []
     messages: Vec<Line> = []
+    sequence: u64 = 0
+    skip: u64 = 0
+    keep: u64 = 0
+    trimBytes: u64 = 0
+    append: str = ""
     approvals: Vec<Approval> = []
     status: str = ""
+    model: str = ""
+    workspace: str = ""
+    readOnly: bool = true
     diff: str = ""
     chats: Vec<Resource> = []
     terminals: Vec<Resource> = []
 }
 
-struct Pending { id: u64, view: u64, window: u64, op: str, sent: str = "" }
+struct Pending { id: u64, view: u64, window: u64, op: str, path: str = "", sent: str = "", jump: Option<SearchHit> = .None }
 
-fn App.issue(mut a: App, view: u64, move r: Request) {
+/// Keep the originally requested path for reconnects. A symlink retargeted to
+/// another checkout must not silently take a draft or command there.
+fn App.checkout(a: App) -> str {
+    if a.verified_project == "" { a.project.clone() } else { a.verified_project.clone() }
+}
+
+fn App.connection_label(a: App) -> str {
+    if !a.connected { if a.host_fd < 0 { "Offline" } else { "Connecting…" } }
+    else if a.read_only { "Read only" }
+    else if a.loading_resources { "Refreshing…" }
+    else { "" }
+}
+
+fn App.file_access(a: App, file: File) -> str {
+    if file.unavailable && a.connected { "Unavailable" }
+    else if file.refreshing && a.connected { "Refreshing…" }
+    else { a.connection_label() }
+}
+
+fn App.can_write(a: App, id: u64) -> bool {
+    let i = a.file(id) ?? return false
+    a.file_access(a.files[i]) == ""
+}
+
+fn App.can_start_terminal(mut a: App) -> bool {
+    if a.read_only { a.warning = "Terminals require write access to this workspace."; return false }
+    if !a.connected && a.host_fd < 0 { a.warning = "Reconnect before starting a terminal."; return false }
+    true
+}
+
+fn App.chat_access(a: App, chat: Chat) -> str {
+    if chat.unavailable && a.connected { "Chat unavailable" }
+    else if chat.refreshing && a.connected { "Refreshing…" }
+    else { a.connection_label() }
+}
+
+fn App.sending(a: App, id: u64) -> bool {
+    a.pending.find_index(|p| p.view == id && p.op == "chat.send") is .Some(_)
+}
+
+fn App.can_send(mut a: App, id: u64) -> bool {
+    let i = a.chat(id) ?? return false
+    let reason = a.chat_access(a.chats[i])
+    if reason != "" {
+        a.warning = "$reason. Your draft has not been sent."
+        return false
+    }
+    !a.is_busy(id) && !a.sending(id)
+}
+
+fn App.check_attach(a: App, id: u64) -> bool {
+    if !a.connected || a.loading_resources { return false }
+    if a.term(id) is .Some(i) { return !a.read_only && !a.terms[i].ended }
+    if a.chat(id) is .Some(i) { return !a.chats[i].unavailable }
+    true
+}
+
+priv fn read_only_op(op: str) -> bool {
+    match op {
+        "sessions.list" | "file.search" | "file.searchContents" | "file.read" | "chat.attach" | "chat.detach" | "chat.diff" => true
+        _ => false
+    }
+}
+
+fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit> = .None) {
     if !a.connected { a.warning = "The host is offline. Reconnect before sending changes."; return }
+    if !read_only_op(r.op) && (a.read_only || a.loading_resources) {
+        a.warning = if a.read_only { "This workspace connection is read only." } else { "Wait for the workspace to refresh." }
+        return
+    }
+    if (r.op == "chat.attach" || r.op == "chat.send") && a.chat(view) is .Some(i) {
+        r.chatDeltas = !a.chats[i].full_only
+        if r.op == "chat.attach" {
+            a.chats[i].refreshing = true
+            a.chats[i].approvals = []
+            a.chats[i].sequence = 0
+        }
+    }
+    if r.op == "file.read" && a.file(view) is .Some(i) {
+        if a.files[i].refreshing { return }
+        a.files[i].refreshing = true
+        desktop.editor.revoke(mut a.files[i].buffer)
+    }
+    if (r.op == "terminal.attach" || r.op == "terminal.open") && a.term(view) is .Some(i) {
+        a.terms[i].refreshing = true
+        a.terms[i].resize_due = false
+    }
+    if r.op == "chat.stop" || r.op == "chat.approve" {
+        let i = a.chat(view) ?? return
+        if a.chat_access(a.chats[i]) != "" { return }
+        if r.op == "chat.approve" {
+            if a.pending.find_index(|p| p.view == view && p.op == "chat.approve") is .Some(_) { return }
+            let j = a.chats[i].approvals.find_index(|p| p.requestId == r.requestId) ?? return
+            let _ = a.chats[i].approvals.remove(j) ?? return
+        }
+    }
     a.seq += 1
     r.id = a.seq
-    if r.op == "file.search" { a.find_seq = r.id }
     if r.op != "terminal.input" && r.op != "terminal.resize" {
-        a.pending.push(Pending { id: r.id, view, window: a.window, op: r.op.clone(), sent: if r.op == "chat.send" { r.text.clone() } else { "" } })
+        a.pending.push(Pending { id: r.id, view, window: a.window, jump: move jump, op: r.op.clone(), path: r.path.clone(),
+            sent: if r.op == "chat.send" { r.text.clone() } else { "" } })
     }
     a.out.push(std.json.encode(r))
 }
 
 fn App.disconnect(mut a: App, why: str) {
+    // Both the relay's diagnostic and an EOF notification may arrive in the
+    // same input batch. Only the first describes why the connection failed.
+    if !a.connected && a.connection_error != "" { return }
     control_reset(mut a)
-    a.warning = if why.is_empty() { "Connection lost. Reconnect to refresh this workspace." } else { why.clone() }
+    a.connection_error = if why.is_empty() { "Connection lost. Reconnect to refresh this workspace." } else { why.clone() }
+    a.warning = a.connection_error.clone()
     a.connected = false
+    a.loading_resources = false
+    a.recovery.quitting = false
     a.host_fd = -1
-    for p in a.pending { if p.op == "chat.send" && a.chat(p.view) is .Some(i) { a.chats[i].status = "failed" } }
-    a.pending = []
-    a.out = []
-    for i in 0..a.files.len() {
-        desktop.editor.revoke(mut a.files[i].buffer)
-        desktop.editor.save_failed(mut a.files[i].buffer)
-        a.files[i].close_on_save = false
+    if a.modal == .Paste { a.modal = .None; a.paste = "" }
+    for chat in mut a.chats {
+        chat.approvals = []
+        chat.sequence = 0
+        chat.full_only = false
+        chat.refreshing = false
+        if chat.status == "running" { chat.status = "failed" }
     }
+    for term in mut a.terms {
+        term.refreshing = false
+        // An open requested during a failed handshake must not be replayed.
+        if !term.started { term.ended = true }
+    }
+    a.pending = []
+    a.search = ProjectSearch {}
+    a.out = []
+    for file in mut a.files {
+        desktop.editor.revoke(mut file.buffer)
+        desktop.editor.interrupted(mut file.buffer)
+        file.refreshing = false
+        file.close_on_save = false
+        desktop.sessions.set_dirty(mut a.sessions, file.id, file.buffer.dirty)
+    }
+    a.checkpoint()
 }
 
 fn App.read_path(mut a: App, path: str) {
@@ -87,9 +213,11 @@ fn App.read_path(mut a: App, path: str) {
 
 fn App.write(mut a: App, id: u64, closing: bool) {
     let i = a.file(id) ?? return
-    if !a.connected {
+    if !a.can_write(id) {
         desktop.editor.save_failed(mut a.files[i].buffer)
-        a.warning = "Offline. Your draft is still here."
+        a.files[i].close_on_save = false
+        a.recovery.quitting = false
+        a.warning = "${a.file_access(a.files[i])}. Your draft has not been saved."
         return
     }
     a.files[i].close_on_save = closing
@@ -97,41 +225,60 @@ fn App.write(mut a: App, id: u64, closing: bool) {
     a.issue(id, move r)
 }
 
-priv fn App.open_file(mut a: App, id: u64, r: Reply) {
+priv fn App.open_file(mut a: App, id: u64, r: Reply, jump: Option<SearchHit>) {
     if id != 0 && a.file(id) is .None { return }
     for i in 0..a.files.len() {
         if a.files[i].buffer.path != r.path || (id != 0 && id != a.files[i].id) || (id == 0 && a.window_of(a.files[i].id) != a.window) { continue }
-        if id == 0 { let existing = a.files[i].id; a.visit(existing); return }
-        if a.files[i].buffer.dirty {
-            if a.files[i].buffer.revision != r.revision && !r.truncated { desktop.editor.conflict(mut a.files[i].buffer, r.text, r.revision) }
-        } else if a.files[i].buffer.revision != r.revision {
-            a.files[i].buffer = desktop.editor.open(r.path, r.text, r.revision)
-            a.files[i].buffer.truncated = r.truncated
+        if id == 0 {
+            let existing = a.files[i].id
+            a.visit(existing)
+            if jump is .Some(hit) { a.jump(i, hit) }
+            return
         }
+        a.files[i].refreshing = false
+        a.files[i].unavailable = a.files[i].buffer.dirty && r.truncated
+        if !desktop.editor.refresh_recovery(mut a.files[i].buffer, r.text, r.revision, r.truncated) {
+            desktop.editor.refresh(mut a.files[i].buffer, r.text, r.revision, r.truncated)
+        }
+        let dirty = a.files[i].buffer.dirty
+        desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+        if a.files[i].unavailable { a.warning = "File exceeds the editor limit. Your draft has not been saved." }
         return
     }
     let fresh = desktop.sessions.add(mut a.sessions, .Editor, leaf(r.path), false)
     let buffer = desktop.editor.open(r.path, r.text, r.revision)
     buffer.truncated = r.truncated
     a.files.push(File { id: fresh, buffer })
+    if jump is .Some(hit) { let index = a.files.len() - 1; a.jump(index, hit) }
     a.want_focus = true
 }
 
 fn App.term_action(mut a: App, id: u64, move action: desktop.terminal.Action) {
     let i = a.term(id) ?? return
+    let active = a.connected && !a.loading_resources && !a.read_only && a.terms[i].started
+        && !a.terms[i].refreshing && !a.terms[i].ended
     match action {
         .None => {}
         .Send { data } => {
             let key = a.terms[i].key.clone()
-            if !a.terms[i].ended { a.issue(id, Request { op: "terminal.input", session: key, data }) }
+            if active { a.issue(id, Request { op: "terminal.input", session: key, data }) }
         }
         .Resize { cols, rows } => {
             let key = a.terms[i].key.clone()
-            if a.connected && !a.terms[i].ended { a.issue(id, Request { op: "terminal.resize", session: key, cols, rows }) }
+            if active { a.issue(id, Request { op: "terminal.resize", session: key, cols, rows }) }
+            else if a.terms[i].refreshing { a.terms[i].resize_due = true }
         }
         .Copy { data } => a.effects.push(.Copy(data))
-        .Paste => a.effects.push(.Paste { id, terminal: true })
-        .Link { url } => { if a.remote { a.warning = "Open remote links explicitly in a new tab." } else { a.new_page(url) } }
+        .Paste => if active { a.effects.push(.Paste { id, terminal: true }) }
+        .Link { url } => {
+            if a.remote {
+                // Show the verified destination before an explicit user open.
+                a.new_page("")
+                let i = a.pages.len() - 1
+                a.pages[i].editing = true
+                a.pages[i].location.set(url)
+            } else { a.new_page(url) }
+        }
     }
 }
 
@@ -142,38 +289,83 @@ fn App.paste_term(mut a: App, id: u64, text: str) {
 }
 
 priv fn App.restore_resources(mut a: App, r: Reply) {
+    a.loading_resources = false
+    // Reconcile by host handle before issuing any attach. Missing resources
+    // stay visible with their previous draft or scrollback, never recreated.
+    for chat in mut a.chats {
+        chat.unavailable = chat.started && r.chats.find_index(|h| h.session == chat.key) is .None
+    }
+    for term in mut a.terms {
+        if (term.started && r.terminals.find_index(|h| h.session == term.key) is .None)
+            || (!term.started && a.read_only) { term.ended = true }
+    }
     for h in r.chats {
-        if a.chats.find_index(|c| c.key == h.session) is .Some(_) { continue }
         let title = if h.title == "" { "Saved chat" } else { h.title.clone() }
+        if a.chats.find_index(|c| c.key == h.session) is .Some(i) {
+            let id = a.chats[i].id
+            a.chats[i].started = true
+            desktop.sessions.rename(mut a.sessions, id, title)
+            continue
+        }
         let id = desktop.sessions.add(mut a.sessions, .Chat, title, true)
         a.chats.push(Chat { id, started: true, key: h.session.clone() })
         let _ = desktop.sessions.close(mut a.sessions, id, true)
     }
     for h in r.terminals {
+        if a.read_only { continue }
         if a.terms.find_index(|t| t.key == h.session) is .Some(_) { continue }
         let id = desktop.sessions.add(mut a.sessions, .Terminal, "Terminal", true)
         desktop.sessions.rename(mut a.sessions, id, "Terminal $id")
         a.terms.push(Term { id, started: true, key: h.session.clone(), pane: desktop.terminal.open() })
         let _ = desktop.sessions.close(mut a.sessions, id, true)
     }
+    for i in 0..a.sessions.rows.len() {
+        if a.sessions.rows[i].open { let id = a.sessions.rows[i].id; a.attach(id) }
+    }
 }
 
 fn App.receive(mut a: App, raw: str) {
     if process_agent(mut a, raw) { return }
-    let r: Reply = std.json.decode(raw) catch { std.json.Bad { .. } => { a.warning = "The host returned an unreadable response."; return } }
+    let r: Reply = std.json.decode(raw) catch { std.json.Bad { .. } => { a.disconnect("The host returned an unreadable response. Check the host version."); return } }
+    if !a.connected && r.event != "ready" && r.event != "disconnected" { return }
     match r.event {
         "ready" => {
+            if a.connected || a.connection_error != "" || !r.workspace.starts_with("/") {
+                a.disconnect("Invalid host handshake. Check the host version.")
+                return
+            }
+            if a.verified_project != "" && a.verified_project != r.workspace {
+                a.disconnect("The checkout changed. Reopen BloodOS to use the new path.")
+                return
+            }
+            a.verified_project = r.workspace.clone()
+            a.read_only = r.readOnly
+            a.loading_resources = true
             a.connected = true
             a.warning = ""
             a.issue(0, Request { op: "sessions.list" })
-            for i in 0..a.sessions.rows.len() {
-                if a.sessions.rows[i].open { let id = a.sessions.rows[i].id; a.attach(id) }
-            }
         }
         "disconnected" => a.disconnect(r.error)
         "terminal.output" | "terminal.exit" => {
             let i = a.terms.find_index(|t| t.key == r.session) ?? return
-            if r.event == "terminal.exit" { a.terms[i].ended = true; return }
+            if r.event == "terminal.exit" {
+                a.terms[i].ended = true
+                a.terms[i].refreshing = false
+                a.checkpoint()
+                return
+            }
+            if a.read_only || a.loading_resources || a.terms[i].ended { return }
+            if r.reset {
+                a.terms[i].refreshing = false
+                // fit() may have measured the newly mounted pane while we
+                // waited for its initial snapshot. Only size is safe to defer.
+                if a.terms[i].resize_due {
+                    a.terms[i].resize_due = false
+                    let id = a.terms[i].id
+                    let (cols, rows) = desktop.terminal.grid(a.terms[i].pane)
+                    a.term_action(id, .Resize { cols, rows })
+                }
+            }
             desktop.terminal.feed(mut a.terms[i].pane, r.data, r.reset)
             let reply = desktop.terminal.take_reply(mut a.terms[i].pane)
             if !r.reset && !reply.is_empty() {
@@ -183,17 +375,9 @@ fn App.receive(mut a: App, raw: str) {
         }
         "chat.error" => {
             let i = a.chats.find_index(|c| c.key == r.session) ?? return
-            a.chats[i].status = "failed"
-            a.warning = r.error.clone()
+            a.stream_error(i, r.error)
         }
-        "chat.state" => {
-            let i = a.chats.find_index(|c| c.key == r.session) ?? return
-            a.chats[i].status = r.status.clone()
-            a.chats[i].messages = r.messages.clone()
-            a.chats[i].approvals = r.approvals.clone()
-            let id = a.chats[i].id
-            a.detach_idle(id)
-        }
+        "chat.state" | "chat.delta" => a.receive_chat(r)
         "" => a.reply(r)
         _ => {}
     }
@@ -206,41 +390,92 @@ priv fn App.reply(mut a: App, r: Reply) {
     }
     let p = a.pending.remove(index) ?? return
     let id = p.view
+    if r.op != p.op || (r.ok && (p.op == "file.read" || p.op == "file.write") &&
+        (r.path != p.path || (!r.truncated && r.revision == ""))) {
+        a.disconnect("The host replied for a different operation. Reconnect to refresh.")
+        return
+    }
+    if search_op(p.op) { a.search_reply(p, r); return }
+    // A user who moved on while a search result was opening keeps their tab.
+    if p.jump is .Some(_) {
+        if a.search.opening != p.id { return }
+        a.search.opening = 0
+        if a.window != p.window || a.sessions.active != a.search.origin || a.modal != .None { return }
+    }
     if !r.ok {
-        if (p.op == "terminal.open" || p.op == "terminal.attach") && a.term(id) is .Some(i) { a.terms[i].ended = true }
+        if p.op == "sessions.list" { a.disconnect(r.error); return }
+        if (p.op == "terminal.open" || p.op == "terminal.attach") && a.term(id) is .Some(i) {
+            a.terms[i].refreshing = false
+            a.terms[i].ended = true
+        }
+        if p.op == "file.read" && a.file(id) is .Some(i) {
+            a.files[i].refreshing = false
+            a.files[i].unavailable = true
+        }
         if p.op == "file.write" && a.file(id) is .Some(i) {
-            desktop.editor.save_failed(mut a.files[i].buffer)
+            a.recovery.quitting = false
             a.files[i].close_on_save = false
-            if r.code == "changed_on_disk" {
+            if r.code == "changed_on_disk" || r.code == "timeout" {
+                desktop.editor.interrupted(mut a.files[i].buffer)
                 let path = a.files[i].buffer.path.clone()
                 a.issue(id, Request { op: "file.read", path })
+            } else {
+                desktop.editor.save_failed(mut a.files[i].buffer)
+                let dirty = a.files[i].buffer.dirty
+                desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+                a.checkpoint()
             }
         }
-        if p.op == "chat.send" && a.chat(id) is .Some(i) { a.chats[i].status = "failed" }
+        if p.op == "chat.attach" && a.chat(id) is .Some(i) {
+            a.stream_error(i, r.error)
+        }
+        if p.op == "chat.send" && a.chat(id) is .Some(i) {
+            a.chats[i].status = if r.code == "send_cancelled" { "idle" } else { "failed" }
+            a.detach_idle(id)
+            a.checkpoint()
+            if r.code == "send_cancelled" { return }
+        }
+        if p.op == "chat.approve" || (p.op == "chat.send" && r.code == "timeout") { a.attach(id) }
         a.warning = if r.error != "" { r.error.clone() } else { "Could not complete ${p.op}" }
         return
     }
+    if p.op == "file.read" || p.op == "file.write" || p.op == "chat.send" || p.op == "terminal.close" { a.checkpoint() }
     match p.op {
         "terminal.close" => { if a.term(id) is .Some(i) { a.terms[i].ended = true } }
-        "chat.send" => { if a.chat(id) is .Some(i) && a.chats[i].draft.value == p.sent { a.chats[i].draft.set("") } }
+        "chat.attach" => {
+            // Both the legacy and current relay send the base before the ACK.
+            if a.chat(id) is .Some(i) && a.chats[i].refreshing && !a.chats[i].detached
+                && a.pending.find_index(|other| other.op == "chat.attach" && other.view == id) is .None {
+                a.stream_error(i, "The host sent no conversation snapshot. Reconnect to refresh.")
+            }
+        }
+        "chat.send" => if a.chat(id) is .Some(i) {
+            a.chats[i].started = true
+            if a.chats[i].draft.value == p.sent { a.chats[i].draft.set("") }
+            a.detach_idle(id)
+        }
         "file.read" => {
             // A late response cannot open a view in another workspace.
-            if id != 0 || p.window == a.window { a.open_file(id, r); return }
+            if id != 0 || p.window == a.window { a.open_file(id, r, p.jump); return }
             if a.profile(p.window).id == 0 { return }
             let active = a.window
             let focus = a.want_focus
             a.enter(p.window)
-            a.open_file(id, r)
+            a.open_file(id, r, p.jump)
             a.enter(active)
             a.want_focus = focus
         }
-        "file.search" => { if r.id == a.find_seq && a.modal == .File { a.paths = r.paths.clone(); a.cursor = 0 } }
         "file.write" => {
             let i = a.file(id) ?? return
             desktop.editor.saved(mut a.files[i].buffer, r.revision)
             let dirty = a.files[i].buffer.dirty
             desktop.sessions.set_dirty(mut a.sessions, id, dirty)
-            if !dirty && a.files[i].close_on_save {
+            let closing = a.files[i].close_on_save
+            a.files[i].close_on_save = false
+            if closing && a.recovery.quitting {
+                if dirty { a.recovery.quitting = false }
+                else { a.recovery.advance = true }
+            } else if !dirty && closing {
                 let active = a.window
                 let focus = a.want_focus
                 let destination = a.window_of(id)

@@ -1,65 +1,124 @@
 # BloodOS
 
-BloodOS is a native [Blood](https://github.com/anomalyco/blood) desktop for development. A chat, an open file, a terminal and a web page are peer [app sessions](docs/spec.md#app-sessions). Each has its own vertical tab. Drag a tab out to give it a native window, or tile two tabs when you want to see both.
+BloodOS is a native development desktop built in [Blood](https://github.com/anomalyco/blood). Every chat, file, terminal and web page gets its own tab in the sidebar. Drag a tab into a new window, tile two apps together or give one the whole screen. An agent can test a page in the background while you keep typing in your editor.
 
-**Linux developer preview.** The desktop uses a pinned BloodCode host, a provisional native editor and the system WebView. The full BloodEdit integration, native Wayland Browser support, Windows and macOS are still ahead. See the [MVP release checks](docs/mvp.md#release-checks) for the target behavior.
+**Linux developer preview** · [Build requirements](docs/toolchain.md#prerequisites) · [Keyboard shortcuts](#keyboard-shortcuts) · [Release roadmap](docs/roadmap.md)
 
-## Build and run locally
+![BloodOS showing the editor tiled beside a live contacts preview, with a chat and terminal in the sidebar](docs/assets/desktop.png)
 
-1. On x86-64 Linux, install the [native prerequisites](docs/toolchain.md#prerequisites), including Clang and LLD 21 and Node 22.4+ with WebSocket support. Use X11 or Xwayland with `DISPLAY`, a session bus and Vulkan. Browser needs WebKitGTK 4.1, GTK 3, Python GI for `/usr/bin/python3` and a working WebKit sandbox.
-2. Place an existing clone of the [BloodCode fork](https://github.com/keejkrej/bloodcode) at `../bloodcode`, or export `BLOODCODE_SRC` with its absolute path. Its Git history must include the [pinned commit](host/build). The build patches a temporary archive and leaves your clone untouched.
-3. From the BloodOS repository root, build and open this checkout.
+*A demo project with a manual split. Opening the preview leaves the layout alone until you choose **Tile right**.*
+
+## Try it locally
+
+Use x86-64 Linux with X11 or Xwayland, a session bus and Vulkan. Install the [native prerequisites](docs/toolchain.md#prerequisites), including Clang and LLD 21, Node 22.4+ with WebSocket support and WebKitGTK 4.1. The first build fetches the pinned toolchain, BloodCode sources and fonts. A separate BloodCode checkout is optional.
 
 ```sh
-scripts/build
+git clone https://github.com/keejkrej/bloodos.git
+cd bloodos
+scripts/build --release
+scripts/run --doctor
 scripts/run --workspace "$PWD"
 ```
 
-The first build needs network access. It calls `scripts/setup-linux` to cache Blood 0.0.20, wgpu-native 29.0.1.1 and fonts, fetches the locked desktop packages and puts the desktop and matching host in `out/`. Running the built bundle requires the runtime dependencies but no source clone. Sign in to Codex on the host for live agent turns. You can try the following workflow without a provider.
+`--doctor` checks dependencies, loads the host relay modules and renders an offscreen frame without starting a service. The last command opens this checkout. To work elsewhere, substitute an absolute project path for `"$PWD"`.
 
-## Package a local preview
+### A first session without a provider
 
-From the repository root, build both release binaries and create a private archive.
+1. Press `Ctrl+Shift+F` and search for `PREVIEW_LIMIT`. Select a match in [preview.mjs](tests/fixture/preview.mjs) to open the editor at that line.
+2. Open a terminal with `Ctrl+Shift+T` and run `node tests/fixture/check.mjs`. Both CSV checks should pass. Choose **Tile right** from the file's row menu to see the editor beside the terminal.
+3. Select the file, press `Ctrl+N` and type a chat draft. Press `Ctrl+T` and enter an HTTPS address or an HTTP loopback URL. The page fills the work area. Switch back to see your draft.
+4. Drag the terminal tab outside the window. Press `Ctrl+Shift+P` and choose **New workspace**. Press `Ctrl+Shift+K` and search for the terminal to return to its window.
+
+A **workspace** is a desktop with its own windows. The `--workspace` flag selects the **checkout** shared by all desktops in that launch. Open another worktree in a separate launch.
+
+### Install for your account
+
+After the release build, quit BloodOS and run these commands from the source checkout as your normal user.
 
 ```sh
-scripts/build --release
 scripts/package-linux
+scripts/install-linux --workspace "$PWD"
 ```
 
-Extract `out/dist/bloodos-linux-x86_64.tar.gz` in a fresh directory. From the extracted folder, run `./launch --workspace /absolute/path/to/checkout`. See the [runtime requirements and notices](docs/toolchain-packaging.md) before moving it to another machine. Keep this archive private. The pinned BloodCode tree has no license file.
+Open **BloodOS** from the application menu or run `~/.local/bin/bloodos`. The installer remembers your local checkout. For [upgrades and removal](docs/toolchain-packaging.md#install-for-your-account), keep the source checkout. Run `scripts/uninstall-linux` there under the same account. It checks for modified files before removal and preserves checkouts, recovery data and host services.
 
-## Try the desktop
+## Keyboard shortcuts
 
-1. Press `Ctrl+O` to open a file, then `Ctrl+Shift+T` to open a terminal. Run `pwd`. Choose **Tile right** on the file’s sidebar row to see both. Toggle full screen with `F11`.
-2. Select the file, then press `Ctrl+N` and type a draft. Press `Ctrl+T` and enter an HTTPS address or an HTTP loopback URL. Select the chat again to return to the draft.
-3. Drag the terminal row beyond the window and release, or choose **Move to new window** from its row menu. The same shell moves to a second window.
-4. Open the command palette with `Ctrl+Shift+P`. Choose **New workspace** for a fresh desktop, then **Switch to workspace 1** to bring back both windows. Use the palette to group or ungroup sessions, reopen a session or save a screenshot.
+| Action | Shortcut |
+| --- | --- |
+| Command palette · Switch session across workspaces | `Ctrl+Shift+P` · `Ctrl+Shift+K` |
+| Next or previous tab in this window | `Ctrl+Tab` · `Ctrl+Shift+Tab` |
+| Next or previous visible region | `F6` · `Shift+F6` |
+| New chat · Line break | `Ctrl+N` · `Shift+Enter` |
+| Open file · Search saved files · Find in the editor · Save | `Ctrl+O` · `Ctrl+Shift+F` · `Ctrl+F` · `Ctrl+S` |
+| New terminal · New web tab | `Ctrl+Shift+T` · `Ctrl+T` |
+| Browser address · Back or forward · Reload | `Ctrl+L` · `Alt+Left` or `Alt+Right` · `Ctrl+R` |
+| Toggle sidebar · Full screen | `Ctrl+Shift+B` · `F11` |
+| Close session · Close native window | `Ctrl+W` · `Ctrl+Q` or `Ctrl+Shift+Q` |
 
-A **workspace** is one BloodOS desktop with its own windows. The launch flag `--workspace` selects the *checkout* shared by desktops in this process. Start a separate launch for another worktree. Switching desktops keeps their views in memory. Save edits before quitting. The independent host keeps chat history and running terminals available for reattachment. Stopping that host ends its terminal processes.
+With a sidebar row focused, use the arrows to move, `Enter` to select, `F2` to rename, `Ctrl+Shift+Up` or `Ctrl+Shift+Down` to reorder and `Shift+F10` for its menu. **Group by app** limits reordering to that app. [Session aliases and workspace names](docs/design.md#sidebar-grouping) stay local.
+
+Terminal handles many shortcuts itself. Use the command palette for desktop actions. Closing a terminal tab detaches its view. **Reopen a session** restores it while the shell is running. **End terminal process** stops the shell. To exit all workspaces, choose **Quit BloodOS** in the palette or workspace menu.
+
+## Work with an agent
+
+Install and sign in to Codex on the [workspace host](host/README.md#local-and-remote-use). A chat can request a new Browser tab or [ask you to share an existing page](docs/browser.md#share-a-page-you-already-opened). Check the requesting run and origin before granting read or control. Sharing an existing page ends when its document changes, even on reload. Choose **Agent access** in the palette to pause, resume or revoke Browser and editor Find permissions from any app.
+
+Use a trusted checkout. Terminal runs with the host account's privileges. WebKit loads pages on your device. Grant control only on trusted previews and take over for sign-in or sensitive actions.
+
+## Recovery and privacy
+
+BloodOS keeps **plain-text, owner-only checkpoints** in `${XDG_STATE_HOME:-$HOME/.local/state}/bloodos/device/`. They can contain checkout paths, names, layouts, unsent prompts and unsaved edits, including drafts for remote projects. Save important work explicitly. A crash can lose recent keystrokes.
+
+- Reopen the same host and checkout to restore the last checkpoint. Browser tabs start blank. Web profiles, navigation history and agent permissions stay out of checkpoints.
+- Run `scripts/run --fresh --workspace "$PWD"` to skip reading and writing checkpoints for one launch. Existing checkpoints, host chat history and running terminals remain in place.
+- Use `BLOODOS_READ_ONLY=1 scripts/run --workspace "$PWD"` to inspect files and chats. You can draft locally. This connection cannot save, send prompts, approve actions or use terminals. Add `--fresh` to skip local recovery as well.
 
 ## Use a devbox
 
-Install the matching `out/bloodcode` and `out/host/` under `~/.local/share/bloodos/` on a compatible Linux devbox. Follow the [host setup](host/README.md#local-and-remote-use) for Node, SSH key login and host verification. Substitute your SSH alias and an absolute path on that machine.
+Follow the [host setup](host/README.md#local-and-remote-use) to install a matching host and configure key-based SSH with a verified host key. Use your SSH alias and the checkout path **on the devbox**.
 
 ```sh
 BLOODOS_SSH=devbox scripts/run --workspace /srv/src/project
 ```
 
-The local desktop talks to the remote host over SSH standard input and output. Add `BLOODOS_FORWARD_PORT=3000` for a preview listening on the devbox’s loopback port 3000. The WebView runs on your device.
+SSH carries [operations and events](docs/spec.md#what-crosses-the-network), including requested file contents and terminal output. To preview a devbox service, add `BLOODOS_FORWARD_PORT=3000` at launch and open `http://localhost:3000` in BloodOS. A lost or replaced forward clears that preview. Reopen it after reconnecting.
 
-**Use a trusted account and checkout.** Terminal has the host account’s privileges. Desktop workspaces share access to the checkout. Grant [Browser control](browser/README.md#control-broker) only on trusted previews and take over for sign-in or sensitive actions. Page labels cannot reliably identify every side effect.
+## Troubleshooting
+
+| Symptom | Next step |
+| --- | --- |
+| Browser or screenshots unavailable | Run `scripts/run --doctor`. Check `DISPLAY`, X11 or Xwayland and the session bus. Keep the WebKit sandbox enabled. |
+| Offline | Check the workspace menu for the error. [Verify the host](host/README.md#reconnect-after-a-failure), then choose **Reconnect workspace**. Check earlier commands before retrying. |
+| Changed on disk | Compare **View disk** and **View draft**. **Keep draft** lets your next save replace the disk version you reviewed. |
+| Recovery off or failed | Choose **Local recovery details**. Check disk space, directory permissions and other instances. An invalid checkpoint stays untouched. |
 
 ## Development
 
-After building, keep the BloodCode clone available for the offline provider fixture.
+See the [build and offline cache guide](docs/toolchain.md#build-and-launch) and [Linux test prerequisites](docs/toolchain.md#clean-checkout-and-release-checks). Desktop tests use a private X11 display and an offline provider fixture.
 
-| Command | What it exercises |
+<details>
+<summary>Verification commands</summary>
+
+| Command | Coverage |
 | --- | --- |
+| `scripts/blood test --all-errors` | Native app and integration logic |
 | `node host/test/run.mjs` | [Host operations and permissions](host/README.md#build-and-check) |
-| [`scripts/test-desktop`](scripts/test-desktop) | Chat, terminal, editing, tear-off, desktop switching, clipboard, WebKit and screenshots |
-| [`scripts/test-agent`](scripts/test-agent) | Agent access to editor Find and Browser through the offline provider |
-| `scripts/test-desktop --stress` | Synthetic latency and resource samples with 3 and 63 sessions |
+| `scripts/test-desktop` | Tiling, window moves, clipboard, WebKit and screenshots |
+| `scripts/test-desktop --organization` | Tab names, ordering, focus, switching and restart |
+| `scripts/test-desktop --search` | File lookup, literal text search and jumping within drafts |
+| `scripts/test-desktop --ssh` | Optional [loopback OpenSSH test](host/README.md#build-and-check) on one machine |
+| `scripts/test-agent` | Editor Find and Browser handoff |
+| `scripts/test-recovery` | Private storage, crash, read-only access, reconnect and conflicts. Requires `cc`. |
+| `scripts/test-distribution` | Input integrity and a relocated release build |
+| `scripts/test-installation` | Application menu, upgrades and removal after packaging |
+| `scripts/test-desktop --startup` | [Ten launches](docs/performance.md#launch) into one saved chat on a running host |
+| `scripts/test-desktop --stress` | [Input latency and resource use](docs/performance.md#typing-and-idle-cost) with 3 and 63 sessions |
 
-The desktop tests use a private display. Install Xvfb, xauth, dbus-run-session, Openbox, xdotool, xwininfo, xclip, Mesa lavapipe and Pillow with XCB support for the system Python. See [Linux developer build](docs/toolchain.md) for focused Blood tests and rendering checks and [Browser integration test](browser/README.md#integration-test) for WebKit.
+</details>
 
-The [product specification](docs/spec.md), [MVP plan](docs/mvp.md), [design guide](docs/design.md) and [Browser specification](docs/browser.md) describe the intended experience and acceptance criteria.
+The [product specification](docs/spec.md), [design guide](docs/design.md) and [release checks](docs/mvp.md#release-checks) describe the target experience. The native editor is provisional. Full BloodEdit integration, native Wayland embedding, macOS and Windows remain [future work](docs/roadmap.md).
+
+## License and distribution
+
+Original BloodOS contributions use the [MIT license](LICENSE). See [third-party notices](NOTICE.md) for bundled components. Keep the [preview archive](docs/toolchain-packaging.md) private pending redistribution review of the pinned BloodCode host.

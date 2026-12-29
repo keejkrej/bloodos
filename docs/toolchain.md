@@ -16,7 +16,9 @@ sudo apt install build-essential clang-21 lld-21 git curl unzip pkg-config \
 
 Install Node 22.4 or newer with WebSocket support on the PATH. The authenticated Codex CLI is needed for live agent runs. Browser additionally requires WebKitGTK 4.1, GTK 3 and Python GI in `/usr/bin/python3`. WebKit needs a functioning process sandbox. Leave it enabled.
 
-The local server build uses revision `33d56af1064ed472284f7f4a0ea2c297e6d8714f` of the BloodCode fork. Put that checkout at `../bloodcode` or set `BLOODCODE_SRC` to its absolute path. The build extracts the pinned tree and applies the Codex integration patch in a temporary directory. It leaves the checkout unchanged.
+BloodOS builds its workspace server from [BloodCode revision `33d56af`](https://github.com/keejkrej/bloodcode/tree/33d56af1064ed472284f7f4a0ea2c297e6d8714f). A fresh clone downloads the public source archive and checks its SHA-256 before extraction. No separate checkout or GitHub credentials are required.
+
+If `../bloodcode` has the pinned commit, the build can use that local copy. To require a specific Git checkout, set `BLOODCODE_SRC` to its absolute path. An explicit checkout missing the pin stops the build. Both paths extract only the server, wire format, SQLite adapter and offline provider fixture. The Codex integration patch applies in a temporary tree. Local edits in the fork stay untouched.
 
 ## Build and launch
 
@@ -24,16 +26,23 @@ From the repository root run
 
 ```sh
 scripts/build
+scripts/run --doctor
 scripts/run --workspace "$PWD"
 ```
 
-The default build uses `--dev` for both executables. Use `scripts/build --release` for an optimized desktop and workspace server. The server cache distinguishes build profiles and bundled library paths. On success, `out/build-mode` records the selected flag. The bundle includes the font licenses in `out/fonts/` and the Blood, OpenCode and wgpu-native notices in `out/licenses/`.
+The default build uses `--dev` for both executables. Use `scripts/build --release` for an optimized desktop and workspace server. The server cache distinguishes build profiles and bundled library paths. On success, `out/build-mode` records the selected flag. The build stages the font licenses in `out/fonts/` and the Blood, OpenCode, T3 Code and wgpu-native notices in `out/licenses/`.
 
-The first build downloads Blood 0.0.20, wgpu-native 29.0.1.1, Inter, IBM Plex Mono and their font licenses into `${XDG_CACHE_HOME:-$HOME/.cache}/bloodos`. Set `BLOODOS_TOOLCHAIN` to an absolute directory to override that location. Downloads are SHA-256 checked. The package manager separately fetches the locked Blood packages. Set `BLOOD_PKG_OFFICIAL_REPO` to a local Blood Git mirror with tag `v0.0.20` if needed.
+The first build downloads Blood 0.0.20, wgpu-native 29.0.1.1, Inter, IBM Plex Mono and their font licenses into `${XDG_CACHE_HOME:-$HOME/.cache}/bloodos`. Set `BLOODOS_TOOLCHAIN` to an absolute directory to override that location. Downloads are SHA-256 checked. The BloodCode archive is cached in the `sources/` subdirectory when downloaded.
 
-The setup step uses Python 3 and a checksum-pinned FontTools 4.61.1 wheel to generate static Inter weights 440 and 530. The wheel runs from the temporary build directory and leaves the system Python installation unchanged.
+Blood keeps its own package cache. [The desktop lock](../package.lock) and [the server lock](../host/server.lock) pin the package trees. Blood 0.0.20 needs a provenance receipt before `pkg fetch --frozen` succeeds. On a cold cache the build runs the first fetch against temporary copies of the manifests, checks the lock byte for byte and performs frozen verification in the actual workspace. Set `BLOOD_PKG_OFFICIAL_REPO` to a local Blood Git mirror with tag `v0.0.20` if needed.
 
-Copy the entire `out/` directory together. The executable finds the bundled WebGPU library through its own directory. Running a built bundle needs the system runtime dependencies and Node. The source checkout and compiler cache can stay on the build machine.
+The setup step uses Python 3 and a checksum-pinned FontTools 4.61.1 wheel to generate static Inter weights 440 and 530. The wheel runs in an isolated Python process with system packages disabled. The generator preserves input timestamps. Both setup and packaging check the resulting files against pinned digests.
+
+For a cached build, run `BLOODOS_OFFLINE=1 scripts/build --release`. Keep the toolchain and Blood package cache, and either the verified source archive or a local Git checkout with the pin. A missing input produces an error. If a checksum fails, inspect the named cache entry before removing it, then rebuild online. You can also use a clean absolute `BLOODOS_TOOLCHAIN` directory.
+
+For a local archive, run `scripts/package-linux` after the release build. It selects only runtime files and notices. This keeps private diagnostics and the offline provider in `out/test-only/` out of the bundle. See the [runtime and redistribution notes](toolchain-packaging.md) before moving it to another machine.
+
+`scripts/run --doctor` checks the local Git, Node and Python WebKit dependencies and renders a temporary offscreen frame. It never connects to a checkout, signs in to Codex or sends a prompt. It reports whether a display is configured. Test the actual WebView and controls separately on X11.
 
 The launcher preserves the working directory. When `DISPLAY` is set, it selects X11 for the shell and embedded WebKit windows, including on desktops that also expose `WAYLAND_DISPLAY`. If only `WAYLAND_DISPLAY` is available, the launcher warns about unavailable features. Browser requests fail without launching a helper and screenshots cannot be saved from the visible window. Enable Xwayland in the desktop session and relaunch with `scripts/run` to use these features. To test the native Wayland shell deliberately, run `env -u DISPLAY scripts/run --workspace "$PWD"` from a Wayland session.
 
@@ -46,6 +55,34 @@ scripts/blood build desktop --dev -o out/bloodos
 ```
 
 Direct compiler builds also search the development cache for WebGPU, so standalone test executables work. Use `scripts/build` for a relocatable bundle. The setup script installs a private Clang driver with an include tree for WebGPU and replaces Blood UI's Linux inline-assembly library declarations with equivalent Clang pragmas at compile time. The upstream sources and package lock remain intact.
+
+## Clean checkout and release checks
+
+The [Linux workflow](../.github/workflows/linux.yml) builds on a fresh Ubuntu 26.04 runner with read-only repository access. It uses a disposable host, provider fixture and WebKit pages. It publishes no archive. Install the extra Ubuntu test packages to run the same checks locally.
+
+```sh
+sudo apt install xvfb xauth dbus-daemon openbox xdotool x11-utils xclip python3-pil desktop-file-utils libgtk-3-bin librsvg2-common
+```
+
+With a release build in place, run these checks from the repository root.
+
+```sh
+scripts/blood check --all-errors
+scripts/blood lint
+scripts/blood test --all-errors
+node host/test/run.mjs
+xvfb-run -a dbus-run-session -- /usr/bin/python3 -I -B browser/test_webview.py
+/usr/bin/python3 -I browser/test_desktop.py out/bloodos
+scripts/test-desktop
+scripts/test-desktop --search
+scripts/test-desktop --organization
+scripts/test-agent
+scripts/test-recovery
+scripts/test-distribution
+scripts/test-installation
+```
+
+The desktop harness creates its own X11 display and uses Mesa lavapipe. Recovery tests also use the C compiler. The distribution check rejects simulated bad downloads, corrupted fonts and dependency changes, then unpacks the private archive into a path containing spaces, verifies its checksums and runs the packaged diagnostics. The installation test uses private home, XDG and display directories to launch the menu entry, upgrade the app and check conservative uninstall behavior.
 
 ## Rendering and device checks
 

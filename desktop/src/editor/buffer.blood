@@ -10,7 +10,10 @@ pub struct Buffer {
     priv doc: ui.doc.Document
     priv value: str
     priv base: str
+    priv recovering: bool = false
+    priv recovery_selection: ui.FieldSelection = ui.FieldSelection {}
     priv pending: Option<str> = .None
+    priv uncertain: Option<str> = .None
     priv disk: Option<Snapshot> = .None
     priv compare: bool = false
     priv confirm: bool = false
@@ -43,7 +46,7 @@ pub fn open(path: str, text: str, revision: str) -> Buffer {
 pub fn text(b: Buffer) -> str { b.value.clone() }
 
 pub fn can_save(b: Buffer) -> bool {
-    b.dirty && !b.truncated && b.pending is .None && b.disk is .None
+    b.dirty && !b.recovering && !b.truncated && b.pending is .None && b.uncertain is .None && b.disk is .None
 }
 
 pub fn begin_save(mut b: Buffer) -> bool {
@@ -59,7 +62,60 @@ pub fn saved(mut b: Buffer, revision: str) {
     b.dirty = b.base != b.value
 }
 
-pub fn save_failed(mut b: Buffer) { b.pending = .None }
+/// Until the reply, even undoing back to the old base is an unsaved edit
+/// relative to the submitted draft. Recovery and close both use this bit.
+fn update_dirty(mut b: Buffer) {
+    b.dirty = b.recovering || b.pending is .Some(_) || b.uncertain is .Some(_) || b.disk is .Some(_) || b.value != b.base
+}
+
+pub fn save_failed(mut b: Buffer) {
+    if b.pending is .None { return }
+    b.pending = .None
+    update_dirty(mut b)
+}
+
+fn can_reload(b: Buffer) -> bool {
+    !b.recovering && b.pending is .None && b.uncertain is .None
+}
+
+/// The service may already have written the submitted snapshot. Preserve the
+/// user's latest text until a full read tells us which version is on disk.
+pub fn interrupted(mut b: Buffer) {
+    if b.pending is .Some(_) {
+        b.uncertain = std.mem.replace(mut b.pending, .None)
+        b.dirty = true
+    }
+}
+
+pub fn refresh(mut b: Buffer, value: str, revision: str, truncated: bool) {
+    if b.dirty || b.disk is .Some(_) || b.uncertain is .Some(_) {
+        if truncated { return }
+        let prior = std.mem.replace(mut b.uncertain, .None)
+        if value == b.value || b.revision == revision || (prior is .Some(sent) && sent == value) {
+            b.base = value.clone()
+            b.revision = revision.clone()
+            b.dirty = b.base != b.value
+            b.disk = .None
+            b.compare = false
+        } else { conflict(mut b, value, revision) }
+    } else if b.revision != revision || b.truncated || truncated {
+        let fresh = open(b.path, value, revision)
+        fresh.truncated = truncated
+        b = move fresh
+    }
+}
+
+/// Adopting a reviewed disk revision only rebases the draft. A separate Save
+/// still has to pass the host revision check, including a second outside edit.
+fn keep_draft(mut b: Buffer) {
+    if !b.compare { return }
+    let .Some(snapshot) = std.mem.replace(mut b.disk, .None) else { return }
+    b.base = snapshot.value.clone()
+    b.revision = snapshot.revision.clone()
+    b.dirty = b.value != b.base
+    b.compare = false
+    reveal(mut b)
+}
 
 pub fn conflict(mut b: Buffer, text: str, revision: str) {
     revoke(mut b)
@@ -131,12 +187,6 @@ fn reveal(mut b: Buffer) {
     if col >= b.left + b.cols { b.left = col + 1 - b.cols }
 }
 
-pub fn goto_line(mut b: Buffer, line: u64) {
-    let index = smaller(larger(line, 1) - 1, b.lines.len() - 1)
-    let offset = b.lines[index]
-    place(mut b, offset, false)
-}
-
 fn place(mut b: Buffer, at: u64, extend: bool) {
     b.caret = at
     if !extend { b.anchor = at }
@@ -150,7 +200,7 @@ fn change(mut b: Buffer, move edit: ui.doc.Edit) {
     revoke(mut b)
     b.value = b.doc.to_str()
     b.lines = starts(b.value)
-    b.dirty = b.value != b.base
+    update_dirty(mut b)
     b.match_line = 0
     let at = ui.doc.boundary(b.value, delta.at + delta.inserted_len, .After)
     place(mut b, at, false)

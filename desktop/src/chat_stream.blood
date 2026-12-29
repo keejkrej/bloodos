@@ -1,0 +1,86 @@
+/// The relay owns transcript history. A delta retains a consecutive slice of
+/// visible rows, then optionally trims UTF-8 bytes from the first and appends
+/// text to the last. Validate the entire change before touching the old view.
+namespace desktop
+
+priv const MAX_CHAT_ROWS: u64 = 250
+// At most three UTF-8 bytes per UTF-16 code unit in the relay's 256 Ki window.
+priv const MAX_CHAT_BYTES: u64 = 3 * 256 * 1024
+priv const MAX_SEQUENCE: u64 = 9_007_199_254_740_991
+
+priv fn message_bytes(lines: Vec<Line>) -> u64 {
+    let bytes: u64 = 0
+    for line in lines { bytes += line.text.len() }
+    bytes
+}
+
+priv fn apply_delta(mut chat: Chat, r: Reply) -> bool {
+    if chat.sequence == 0 || r.sequence > MAX_SEQUENCE || r.sequence != chat.sequence + 1 { return false }
+    let n = chat.messages.len()
+    if r.skip > n || r.keep > n - r.skip || r.keep + r.messages.len() > MAX_CHAT_ROWS { return false }
+    if r.keep == 0 && (r.trimBytes != 0 || r.append != "") { return false }
+    if r.trimBytes > 0 {
+        let first = chat.messages[r.skip].text
+        if r.trimBytes >= first.len() || first.floor_char_boundary(r.trimBytes) != r.trimBytes { return false }
+    }
+    let bytes = message_bytes(r.messages) + r.append.len()
+    for i in r.skip..(r.skip + r.keep) { bytes += chat.messages[i].text.len() }
+    if bytes - r.trimBytes > MAX_CHAT_BYTES { return false }
+
+    if r.skip > 0 {
+        for i in 0..r.keep { chat.messages.swap(i, r.skip + i) }
+    }
+    chat.messages.truncate(r.keep)
+    if r.trimBytes > 0 {
+        let end = chat.messages[0].text.len()
+        chat.messages[0].text = chat.messages[0].text[r.trimBytes..end].clone()
+    }
+    if r.append != "" { chat.messages[r.keep - 1].text.push(r.append) }
+    for line in r.messages { chat.messages.push(line.clone()) }
+    true
+}
+
+fn App.stream_error(mut a: App, i: u64, reason: str) {
+    a.chats[i].refreshing = false
+    a.chats[i].status = "failed"
+    a.chats[i].unavailable = true
+    a.chats[i].approvals = []
+    a.warning = reason.clone()
+}
+
+fn App.receive_chat(mut a: App, r: Reply) {
+    let i = a.chats.find_index(|c| c.key == r.session) ?? return
+    if a.loading_resources || a.chats[i].unavailable || a.chats[i].detached { return }
+    let id = a.chats[i].id
+    // Older relays send full, unnumbered chat.state frames only.
+    if r.sequence != 0 && r.sequence <= a.chats[i].sequence { return }
+    if r.event == "chat.delta" {
+        if a.chats[i].refreshing { return }
+        if a.chats[i].full_only {
+            a.stream_error(i, "The host kept sending invalid conversation updates. Check the host version.")
+            return
+        }
+        if !apply_delta(mut a.chats[i], r) {
+            // Ask once for full snapshots until reconnect. Never loop on a
+            // broken stream, and never replay a send or approval.
+            a.chats[i].full_only = true
+            a.attach(id, true)
+            return
+        }
+    } else {
+        if a.chats[i].full_only && r.sequence != 0 { return }
+        if r.sequence == 0 && a.chats[i].sequence > 0 { return }
+        if r.sequence > MAX_SEQUENCE || r.messages.len() > MAX_CHAT_ROWS || message_bytes(r.messages) > MAX_CHAT_BYTES {
+            a.stream_error(i, "Conversation snapshot exceeds the display limit. Check the host version.")
+            return
+        }
+        a.chats[i].messages = r.messages.clone()
+    }
+    a.chats[i].started = true
+    a.chats[i].sequence = r.sequence
+    a.chats[i].refreshing = false
+    a.chats[i].status = r.status.clone()
+    a.chats[i].model = short(ui.field_single_line(r.model), 64)
+    a.chats[i].approvals = r.approvals.clone()
+    a.detach_idle(id)
+}

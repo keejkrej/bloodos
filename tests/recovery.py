@@ -1,0 +1,302 @@
+"""Restart real native clients against a private checkout and offline provider."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess as sp
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import desktop as ui
+
+
+STORE = Path.home() / ".local/state/bloodos/device"
+DRAFT = "Review the CSV import"
+FOLLOWUP = "Add tests for blank rows"
+EDITOR = "Edit preserved after crash"
+CONFLICT = "A conflicting local draft"
+EXTERNAL = "Change from another client"
+STAND_IN = Path.home() / "stand-in.log"
+ANSWER = "The stand-in ran its command (one two)."
+APP_ROWS = (0, 170, 230, 570)
+
+
+class Preview(ui.Preview):
+    visits = 0
+
+    def do_GET(self):
+        if self.path.startswith("/private"):
+            Preview.visits += 1
+        super().do_GET()
+
+
+def checkpoint(label, matches):
+    def poll():
+        for path in STORE.glob("*.json"):
+            state = json.loads(path.read_text())
+            if matches(state["tabs"]):
+                return path
+    return ui.wait(label, poll)
+
+
+def draft(tabs, text):
+    return any(t.get("draft") == text for t in tabs)
+
+
+def snapshot(path):
+    return json.loads(path.read_text())["tabs"]
+
+
+def online(w):
+    # Green status dot in the default window. A previous client may already
+    # have populated the credentials directory, even while this one is offline.
+    red, green, blue = ui.screen(w).getpixel((27, 756))
+    return green > max(red, blue) + 32
+
+
+@contextmanager
+def launch(log, project=ui.PROJECT, *args, read_only=False):
+    before = set(ui.windows())
+    with ui.client(log, project, *args, read_only=read_only) as app:
+        def opened():
+            assert app.poll() is None, "Desktop exited before mapping a window"
+            return next(iter(set(ui.windows()) - before), None)
+        w = ui.wait("new client", opened)
+        ui.focus(w)
+        ui.x("mousemove", "--window", w, 700, 480)
+        ui.wait("connected host", lambda: online(w))
+        time.sleep(.4)
+        yield app, w
+        ui.wait("closed client", lambda: w not in ui.windows())
+
+
+def copy_all(expected):
+    # A previous process may have exported the same text. Require a new copy.
+    sp.run(["xclip", "-selection", "clipboard", "-i"], input=b"sentinel", check=True,
+           stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=3)
+    ui.check_clipboard(expected.encode())
+
+
+def close(app):
+    ui.key("ctrl+shift+q")
+    assert app.wait(timeout=5) == 0
+
+
+def crash(app):
+    app.kill()
+    assert app.wait(timeout=5) < 0
+
+
+def new_draft(text):
+    ui.key("ctrl+n")
+    time.sleep(.25)
+    ui.type_text(text)
+    copy_all(text)
+
+
+def edit(name, text):
+    ui.command("open file")
+    ui.type_text(name)
+    time.sleep(.4)
+    ui.key("Return")
+    time.sleep(.5)
+    ui.key("ctrl+a")
+    ui.type_text(text)
+    copy_all(text)
+
+
+def reconnect(app, w):
+    # Drop only the UI relay for this test instance. The host and shell survive.
+    def relay():
+        for pid in ui.children(app.pid):
+            try:
+                args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            except FileNotFoundError:
+                continue
+            if bytes(ui.ROOT / "out/host/client.mjs") in args and bytes(ui.PROJECT) in args:
+                return pid
+    pid = ui.wait("private relay", relay)
+    os.kill(pid, signal.SIGTERM)
+    ui.wait("relay exit", lambda: relay() != pid)
+    ui.wait("disconnection", lambda: not online(w))
+    ui.command("reconnect workspace")
+    ui.wait("replacement relay", relay)
+    ui.wait("reconnected host", lambda: online(w))
+    time.sleep(.4)
+
+
+def clean_restart(log):
+    with launch(log) as (app, w):
+        blank = ui.screen(w).crop(APP_ROWS)
+        new_draft(DRAFT)
+        ui.evidence(w, "01-initial-draft")
+        path = checkpoint("initial chat draft on private disk", lambda tabs: draft(tabs, DRAFT))
+        assert not path.stat().st_mode & 0o077 and not path.parent.stat().st_mode & 0o077
+        close(app)
+    return path, blank
+
+
+def populate_and_kill(log, port, path):
+    with launch(log) as (app, w):
+        copy_all(DRAFT)
+        ui.evidence(w, "02-normal-restart")
+        ui.key("Return")
+        ui.wait("one offline turn", lambda: STAND_IN.exists() and ANSWER in STAND_IN.read_text(), timeout=20)
+        time.sleep(.5)
+        ui.type_text(FOLLOWUP)
+        copy_all(FOLLOWUP)
+
+        ui.key("ctrl+t")
+        time.sleep(.25)
+        ui.type_text(f"http://127.0.0.1:{port}/private?secret=fixture")
+        ui.key("Return")
+        ui.wait("local preview", lambda: Preview.visits == 1 and
+                ui.screen(w).getpixel((850, 600)) == (237, 242, 247))
+        ui.command("new terminal")
+        time.sleep(.8)
+        ui.type_text("alias restoretest='touch resumed' && echo once >> count")
+        ui.key("Return")
+        ui.wait("shell command", (ui.PROJECT / "count").exists)
+
+        edit(ui.MODULE.name, EDITOR)
+        edit(ui.SOURCE.name, CONFLICT)
+        ui.command(DRAFT)
+        copy_all(FOLLOWUP)
+
+        def complete(tabs):
+            return (len(tabs) == 5 and all(draft(tabs, text) for text in (EDITOR, CONFLICT, FOLLOWUP))
+                    and sum(t.get("dirty", False) for t in tabs) == 2)
+
+        assert checkpoint("two hidden dirty editors and follow-up", complete) == path
+        # No URL, page title, terminal command, chat transcript or saved file bodies.
+        raw = path.read_text()
+        for private in ("secret=fixture", "Import contacts", "alias restoretest", ANSWER, "const PREVIEW_LIMIT"):
+            assert private not in raw, "Checkpoint contains private session history"
+        ui.evidence(w, "03-before-crash")
+        crash(app)
+
+
+def check_private_launch(log, path, blank):
+    previous = path.read_bytes()
+    with launch(log, ui.PROJECT, "--fresh") as (app, w):
+        assert ui.evidence(w, "04-fresh").crop(APP_ROWS) == blank
+        new_draft("Private session")
+        close(app)
+    assert path.read_bytes() == previous, "Fresh launch replaced the previous layout"
+    with launch(log, ui.PROJECT, "--fresh", read_only=True) as (app, w):
+        ui.key("ctrl+shift+t")
+        time.sleep(.4)
+        assert ui.screen(w).crop(APP_ROWS) == blank, "Read-only client opened a terminal"
+        new_draft("Read only message")
+        ui.key("Return")
+        time.sleep(.4)
+        copy_all("Read only message")
+        edit(ui.SOURCE.name, "Read only local changes")
+        ui.key("ctrl+s")
+        time.sleep(.5)
+        assert ui.SOURCE.read_text() == "Hello\n"
+        ui.evidence(w, "05-read-only")
+        crash(app)
+    assert path.read_bytes() == previous
+
+
+def restore(log, path):
+    ui.SOURCE.write_text(EXTERNAL)
+    with launch(log) as (app, w):
+        copy_all(FOLLOWUP)
+        ui.evidence(w, "06-restored")
+        with launch(log) as (other, second):
+            new_draft("Concurrent session")
+            ui.evidence(second, "07-concurrent")
+            time.sleep(2.2)
+            crash(other)
+        preserved = snapshot(path)
+        assert draft(preserved, FOLLOWUP) and not draft(preserved, "Concurrent session")
+        ui.focus(w)
+        reconnect(app, w)
+        copy_all(FOLLOWUP)
+
+        ui.command(ui.MODULE.name)
+        copy_all(EDITOR)
+        ui.key("ctrl+s")
+        ui.wait("unchanged baseline still writable", lambda: ui.MODULE.read_text() == EDITOR)
+        ui.command(ui.SOURCE.name)
+        copy_all(CONFLICT)
+        ui.key("ctrl+s")
+        time.sleep(.6)
+        assert ui.SOURCE.read_text() == EXTERNAL
+        ui.evidence(w, "08-conflict")
+        ui.x("mousemove", "--window", w, 1140, 118, "click", 1)  # View disk
+        time.sleep(.3)
+        ui.evidence(w, "08-disk")
+        ui.x("mousemove", "--window", w, 1140, 118, "click", 1)  # Keep draft
+        time.sleep(.3)
+        assert ui.SOURCE.read_text() == EXTERNAL, "Conflict choice wrote before Save"
+        ui.key("ctrl+s")
+        ui.wait("explicit conflict resolution", lambda: ui.SOURCE.read_text() == CONFLICT)
+        assert checkpoint("saved text removed from checkpoint", lambda tabs:
+                          draft(tabs, FOLLOWUP) and not draft(tabs, CONFLICT) and not draft(tabs, EDITOR)) == path
+
+        terminal = next(t for t in snapshot(path) if t["app"] == "terminal")
+        ui.command(f"Terminal {terminal['id']}")
+        ui.type_text("restoretest")
+        ui.key("Return")
+        ui.wait("reattached shell retained its alias", (ui.PROJECT / "resumed").exists)
+        assert (ui.PROJECT / "count").read_text() == "once\n", "Command replayed"
+        assert STAND_IN.read_text().count(ANSWER) == 1, "Agent request replayed"
+        assert Preview.visits == 1, "Browser navigated on restore"
+        ui.evidence(w, "09-reattached")
+        crash(app)
+
+
+def other_checkout(log, path, blank):
+    project = ui.PROJECT.parent / "other" / ui.PROJECT.name
+    project.mkdir(parents=True)
+    sp.run(["git", "init", "-q"], cwd=project, check=True)
+    original = path.read_bytes()
+    first, second = project / "first.txt", project / "second.txt"
+    first.write_text("First")
+    second.write_text("Second")
+    with launch(log, project) as (app, w):
+        assert ui.evidence(w, "10-other-checkout").crop(APP_ROWS) == blank
+        new_draft("Other checkout")
+        other = checkpoint("separate checkout state", lambda tabs: draft(tabs, "Other checkout"))
+        assert other != path and len(snapshot(other)) == 1
+        edit(first.name, "Save this edit")
+        edit(second.name, "Discard this edit")
+        ui.key("ctrl+shift+q")
+        time.sleep(.3)
+        ui.x("mousemove", "--window", w, 825, 221, "click", 1)  # Save
+        ui.wait("first file saved", lambda: first.read_text() == "Save this edit")
+        time.sleep(.3)
+        ui.evidence(w, "11-confirm-second")
+        ui.x("mousemove", "--window", w, 746, 221, "click", 1)  # Discard
+        assert app.wait(timeout=5) == 0
+        assert second.read_text() == "Second"
+    other.write_text('{"version":')
+    with launch(log, project) as (app, w):
+        new_draft("Recovered from broken state")
+        # With persistence blocked, an ordinary quit must offer a way back.
+        ui.key("ctrl+shift+q")
+        time.sleep(.3)
+        ui.evidence(w, "12-corrupt-state")
+        ui.key("Escape")
+        time.sleep(.3)
+        copy_all("Recovered from broken state")
+        ui.key("ctrl+shift+q")
+        time.sleep(.3)
+        ui.x("mousemove", "--window", w, 780, 221, "click", 1)  # Discard and quit
+        assert app.wait(timeout=5) == 0
+    assert other.read_text() == '{"version":' and path.read_bytes() == original
+
+
+if __name__ == "__main__":
+    with ui.workspace(Preview) as (log, port):
+        path, blank = clean_restart(log)
+        populate_and_kill(log, port, path)
+        check_private_launch(log, path, blank)
+        restore(log, path)
+        other_checkout(log, path, blank)
+    print("PASS clean restart, crash, isolation, read-only, reconnect, conflicting edits, live shell and no replay")

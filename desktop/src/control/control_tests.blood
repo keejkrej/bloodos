@@ -45,7 +45,7 @@ test "agent control refuses expired approval and opens a background page without
     desktop.sessions.tile(mut a.sessions, 2, false)
     let active = a.sessions.active
     control_call(mut a, "browser.open", AgentArgs { url: "http://127.0.0.1:8000/" })
-    control_answer(mut a, true)
+    control_level(mut a, "control")
     a.now_ms = 201
     control_apply(mut a)
     assert a.pages.is_empty()
@@ -56,7 +56,7 @@ test "agent control refuses expired approval and opens a background page without
     assert a.pages.is_empty()
     control_call(mut a, "browser.open", AgentArgs { url: "https://example.org/a" })
     a.modal = .None
-    control_answer(mut a, true)
+    control_level(mut a, "control")
     control_apply(mut a)
     assert a.pages.len() == 1 && a.sessions.active == active && a.sessions.secondary == 2
     a.control.pending.step = .Loading
@@ -111,6 +111,8 @@ test "agent control read-only cannot mutate, pause discards stale replies, closi
 test "agent control maps only a confirmed remote loopback forward and revokes when lost" {
     let a = control_fixture()
     a.remote = true
+    a.forward_port = 3000
+    a.verified_project = a.project.clone()
     let url = "http://localhost:3000/import?x=y"
     control_call(mut a, "browser.open", AgentArgs { url: url.clone() })
     assert a.out[0].contains("forward_required") && a.pages.is_empty()
@@ -189,4 +191,27 @@ test "agent control clears Find indicators on takeover, revocation and editing w
         provide { browser.Native } { control_effects(mut a) }
         assert a.control.rights.len() == 1 && control_label(a, 3) == "Read only"
     }
+}
+
+test "read only and refreshing connections cannot issue a device grant" {
+    let a = control_fixture()
+    a.read_only = true
+    control_call(mut a, "browser.open", AgentArgs { url: "https://example.org" })
+    assert a.out.is_empty() && a.modal == .None && a.control.pending.step == .Idle && a.pages.is_empty()
+    a.read_only = false
+    a.loading_resources = true
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    assert a.out[0].contains("stale") && a.modal == .None
+    a.loading_resources = false
+    a.files[0].refreshing = true
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    assert a.out[1].contains("unavailable") && a.modal == .None
+    a.files[0].refreshing = false
+    a.verified_project = "/canonical"
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    assert control_details(a)[1] == "devbox · /canonical"
+    a.files[0].refreshing = true
+    control_answer(mut a, true)
+    control_apply(mut a)
+    assert a.control.rights.is_empty() && a.out[2].contains("stale")
 }

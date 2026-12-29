@@ -1,0 +1,69 @@
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang-21 lld-21 git curl unzip pkg-config \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfontconfig-dev libfreetype-dev libharfbuzz-dev libpng-dev libsqlite3-dev \
+            libvulkan1 mesa-vulkan-drivers fonts-dejavu-core python3-gi python3-pil \
+            gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libgtk-3-bin desktop-file-utils librsvg2-common \
+            xvfb xauth dbus-daemon openbox xdotool x11-utils xclip
+          node --version
+
+      - name: Build from an empty cache
+        run: |
+          scripts/build --release
+          git diff --exit-code -- package.lock host/server.lock
+          test -s out/test-only/stand-in.mjs
+
+      - name: Check sources and offline host
+        run: |
+          scripts/blood check --all-errors
+          scripts/blood lint
+          scripts/blood test --all-errors
+          node host/test/run.mjs
+
+      - name: Exercise WebKit and native desktop with the offline provider
+        run: |
+          xvfb-run -a dbus-run-session -- /usr/bin/python3 -I -B browser/test_webview.py
+          /usr/bin/python3 -I browser/test_desktop.py out/bloodos
+          scripts/test-desktop
+          scripts/test-agent
+          scripts/test-recovery
+
+      - name: Check search and workspace organization
+        run: |
+          scripts/test-desktop --search
+          scripts/test-desktop --organization
+
+      - name: Test build integrity and the relocated private bundle
+        run: scripts/test-distribution
+
+      - name: Install, update and remove the app on a temporary X11 desktop
+        run: scripts/test-installation

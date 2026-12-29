@@ -31,7 +31,7 @@ pub struct Observation {
 }
 
 pub fn grant(mut b: Buffer, move scope: GrantScope) -> bool {
-    if b.dirty || b.truncated || b.disk is .Some(_) || b.pending is .Some(_)
+    if b.dirty || b.truncated || b.recovering || b.disk is .Some(_) || b.pending is .Some(_)
         || scope.connection == "" || scope.environment == "" || scope.workspace == ""
         || scope.chat == "" || scope.run == "" || scope.session == "" || scope.view == "" {
         return false

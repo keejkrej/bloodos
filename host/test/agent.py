@@ -10,10 +10,22 @@ import desktop as ui
 
 
 class Importer(ui.Preview):
+    def log_message(self, *_):
+        pass  # Keep private tab paths out of test logs.
+
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
+        if self.path == "/draft":
+            self.wfile.write(b"""<!doctype html><title>Personal draft</title>
+                <style>body{background:#285443;color:white;font:18px sans-serif;padding:2em}
+                input,button{font:18px sans-serif;padding:12px}</style>
+                <h1>Personal draft</h1><input autofocus placeholder="Test value">
+                <button onclick="document.querySelector('p').textContent =
+                    document.querySelector('input').value === 'Keep me' ? 'Draft verified' : 'Missing draft'">
+                    Check</button><p>Waiting</p>""")
+            return
         self.wfile.write(b"""<!doctype html><title>Importer</title>
             <style>body{background:#275985;color:white;font:18px sans-serif;padding:2em}
             textarea,button{display:block;font:16px monospace;margin:10px 0;padding:10px}</style>
@@ -40,8 +52,20 @@ def scenario(pid, start, port):
     fixture = "name,score\nAlice,10\nBob,20\n"
     ui.SOURCE.write_text(fixture)
     time.sleep(.65)
+    ui.key("ctrl+t")
+    time.sleep(.4)
+    ui.type_text(f"http://127.0.0.1:{port}/draft")
+    ui.key("Return")
+    ui.wait("user tab", lambda: ui.screen(w).getpixel((850, 600)) == (40, 84, 67))
+    ui.x("mousemove", "--window", w, 355, 266, "click", 1)
+    ui.type_text("Keep me")
+    time.sleep(.2)
+    ui.evidence(w, "00-user-tab")
+    ui.drag(w, 80, 329, ui.WIDTH + 85, 270)
+    peer = ui.wait("user tab detached", lambda: next((win for win in ui.windows() if win != w), None))
+    ui.focus(w)
     ui.command("open file")
-    ui.type_text("greeting")
+    ui.type_text("greeting.txt")
     time.sleep(.45)
     ui.key("Return")
     time.sleep(.45)
@@ -50,8 +74,8 @@ def scenario(pid, start, port):
     ui.type_text("Find Bob and check the import preview")
     ui.key("Return")
 
-    def click(x, y):
-        ui.x("mousemove", "--window", w, x, y, "sleep", ".12", "mousedown", 1, "sleep", ".12", "mouseup", 1)
+    def click(x, y, window=w):
+        ui.x("mousemove", "--window", window, x, y, "sleep", ".12", "mousedown", 1, "sleep", ".12", "mouseup", 1)
 
     stage("find-request")
     ui.evidence(w, "01-allow-find")
@@ -83,9 +107,47 @@ def scenario(pid, start, port):
     time.sleep(.4)
     (Path.home() / "revoked").touch()
     stage("denied")
+    ui.evidence(w, "06-revoked")
+    ui.command("Find Bob")
+    (Path.home() / "handoff").touch()
+    stage("request-selection")
+    ui.evidence(w, "07-private-picker")
+    ui.key("Escape")
+    stage("selection-denied")
+    (Path.home() / "retry").touch()
+    stage("request-again")
+    click(472, 268)
+    time.sleep(.4)
+    ui.evidence(w, "08-confirm-selection")
+    click(805, 362)
+    stage("verified")
+    assert ui.x("getactivewindow") == w, "The agent switched windows"
+    click(94, 727)  # Sidebar access indicator.
+    time.sleep(.35)
+    ui.evidence(w, "09-agent-access")
+    click(522, 380)
+    (Path.home() / "paused").touch()
+    stage("pause-confirmed")
+    ui.evidence(w, "10-paused")
+    click(522, 380)
+    time.sleep(.45)
+    (Path.home() / "resumed").touch()
+    stage("resume-confirmed")
+    click(380, 380)
+    ui.wait("original browser window", lambda: ui.x("getactivewindow") == peer)
+    ui.wait("original document", lambda: ui.screen(peer).getpixel((850, 600)) == (40, 84, 67))
+    ui.evidence(peer, "11-user-draft")
+    ui.command("Agent access")
+    click(450, 380, peer)
+    ui.wait("requesting chat window", lambda: ui.x("getactivewindow") == w)
+    ui.command("Agent access")
+    click(603, 380)
+    (Path.home() / "end-handoff").touch()
+    stage("handoff-ended")
     ui.wait("provider completion", lambda: "The stand-in ran its command (one two)." in
             (Path.home() / "stand-in.log").read_text())
-    ui.evidence(w, "06-revoked")
+    ui.evidence(w, "12-access-ended")
+    print("PASS existing tab, denial, retained user form, pause/resume, switch, revoke")
     print("PASS native Find line 3, background Browser, 2 rows ready, revoked access denied")
 
 

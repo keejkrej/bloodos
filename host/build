@@ -7,31 +7,53 @@ if [ "$#" -gt 1 ] || { [ "$mode" != --dev ] && [ "$mode" != --release ]; }; then
     exit 2
 fi
 if [ "$mode" = --release ]; then export BLOODOS_BUNDLE=1; fi
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 checkout=${BLOODCODE_SRC:-"$here/../../bloodcode"}
 pin=33d56af1064ed472284f7f4a0ea2c297e6d8714f
+archive_sha=55ce81c97000118c05b4bc6050c2ba6f5f7dc56c0d0fe8f22ef177dbc39954ab
+fixture_sha=302e65dc8d8f37cb7a9ebae2222f6c53b4739dccf75c76deaf6121bca450e398
 dest=${BLOODOS_OUT:-"$here/../out"}
-mkdir -p "$dest/host"
+mkdir -p "$dest/host" "$dest/test-only"
 dest=$(cd "$dest" && pwd)
-if ! git -C "$checkout" cat-file -e "$pin^{commit}" 2>/dev/null; then
-    echo "Missing BloodCode revision $pin. Set BLOODCODE_SRC to the fork checkout." >&2
+if ! git -C "$checkout" --no-replace-objects cat-file -e "$pin^{commit}" 2>/dev/null; then
+    if [ -n "${BLOODCODE_SRC:-}" ]; then
+        echo "BLOODCODE_SRC must contain BloodCode revision $pin. Unset it for automatic download." >&2
+        exit 1
+    fi
+    checkout=
+fi
+if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exitCode = Number(!globalThis.WebSocket || major < 22 || (major === 22 && minor < 4))'; then
+    echo "BloodOS requires Node 22.4 or newer with WebSocket support on PATH." >&2
     exit 1
 fi
-node -e 'if (!globalThis.WebSocket || parseInt(process.version.slice(1)) < 22) throw Error("BloodOS requires Node 22.4+ with WebSocket")'
 cp "$here"/*.mjs "$dest/host/"
 profile="$mode bundle=${BLOODOS_BUNDLE:-0}"
+fixture="$dest/test-only/stand-in.mjs"
 if [ -x "$dest/bloodcode" ] && [ -f "$dest/host/revision" ] &&
    [ -f "$dest/host/profile" ] && [ "$(cat "$dest/host/profile")" = "$profile" ] &&
-   [ "$(cat "$dest/host/revision")" = "$pin" ] && [ "$dest/bloodcode" -nt "$0" ] && [ "$dest/bloodcode" -nt "$here/codex.patch" ]; then
+   [ "$(cat "$dest/host/revision")" = "$pin" ] && [ "$dest/bloodcode" -nt "$0" ] &&
+   [ "$dest/bloodcode" -nt "$here/server.lock" ] && [ "$dest/bloodcode" -nt "$here/codex.patch" ] &&
+   [ -f "$fixture" ] && [ ! -L "$fixture" ] && [ "$(sha256sum <"$fixture")" = "$fixture_sha  -" ]; then
     exit 0
 fi
 stage=$(mktemp -d "${TMPDIR:-/tmp}/bloodos-code.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
+trap 'rm -rf -- "$stage"' EXIT
 compiler=${BLOOD_BIN:-blood}
 case "$compiler" in /*) ;; */*) compiler="$PWD/$compiler";; esac
-git -C "$checkout" archive "$pin" server wire sqlite >"$stage/src.tar"
+# Extract only the host and the offline test provider at the exact same pin.
+if [ -n "$checkout" ]; then
+    git -C "$checkout" --no-replace-objects archive "$pin" server wire sqlite tools/platforms/stand-in.mjs >"$stage/src.tar"
+    tar -xf "$stage/src.tar" -C "$stage"
+else
+    cache=${BLOODOS_TOOLCHAIN:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodos}
+    mkdir -p "$cache/sources"
+    archive="$cache/sources/bloodcode-$pin.tar.gz"
+    "$here/../scripts/fetch-verified" "https://codeload.github.com/keejkrej/bloodcode/tar.gz/$pin" "$archive_sha" "$archive"
+    tar --extract --gzip --file="$archive" --directory="$stage" --strip-components=1 --no-same-owner \
+        "bloodcode-$pin/server" "bloodcode-$pin/wire" "bloodcode-$pin/sqlite" "bloodcode-$pin/tools/platforms/stand-in.mjs"
+fi
 cd "$stage"
-tar -xf src.tar
+echo "$fixture_sha  tools/platforms/stand-in.mjs" | sha256sum --check --quiet
 git apply --no-index "$here/codex.patch"
 grep -q BLOODOS_DEVICE_KEY server/src/provider/session.blood
 cat >workspace.blood <<'WORKSPACE'
@@ -45,8 +67,10 @@ Workspace {
     ]
 }
 WORKSPACE
-"$compiler" pkg lock
+cp "$here/server.lock" package.lock
+"$here/../scripts/fetch-locked" "$compiler"
 "$compiler" build server "$mode" -o "$stage/bloodcode"
-mv -f "$stage/bloodcode" "$dest/bloodcode"
+mv -fT "$stage/bloodcode" "$dest/bloodcode"
+mv -fT tools/platforms/stand-in.mjs "$fixture"
 echo "$pin" >"$dest/host/revision"
 printf '%s\n' "$profile" >"$dest/host/profile"

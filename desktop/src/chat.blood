@@ -139,6 +139,9 @@ priv fn chat_block(text: str, rows: Vec<ChatRow>, first: u64, end: u64, width: f
 
 priv fn chat_history(chat: Chat, t: Palette, width: f32, height: f32, mut v: ui.View<Msg>) {
     let id = chat.id
+    // Field probes target the composer. History has a wheel handler, so
+    // preserve normal input probes while skipping scratch text layout.
+    if v.is_probe && v.request is .Some(_) { return }
     let rows = history_rows(chat, width)
     let available = std.num.max(1.0, height - 24.0)
     let last = rows.len()
@@ -212,7 +215,7 @@ priv fn review(chat: Chat, width: f32, t: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn approval(chat: Chat, width: f32, t: Palette, mut v: ui.View<Msg>) {
+priv fn approval(a: App, chat: Chat, width: f32, t: Palette, mut v: ui.View<Msg>) {
     let current = chat.approvals[0]
     let id = chat.id
     let panel = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.edge), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(12.0, 8.0) })
@@ -221,9 +224,11 @@ priv fn approval(chat: Chat, width: f32, t: Palette, mut v: ui.View<Msg>) {
             label(mut v, "title", current.title, t.fg, 13.0, true)
         }
         v.row("buttons", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0 }) { mut v =>
-            label(mut v, "status", "Approval required", t.warn, 12.0, true)
-            button(mut v, "deny", "Deny", 64.0, t, .Approval { id, request: current.requestId.clone(), allow: false })
-            button(mut v, "allow", "Allow once", 90.0, t, .Approval { id, request: current.requestId.clone(), allow: true }, true)
+            if a.chat_access(chat) == "" {
+                label(mut v, "status", "Approval required", t.warn, 12.0, true)
+                button(mut v, "deny", "Deny", 64.0, t, .Approval { id, request: current.requestId.clone(), allow: false })
+                button(mut v, "allow", "Allow once", 90.0, t, .Approval { id, request: current.requestId.clone(), allow: true }, true)
+            } else { label(mut v, "status", "Approval requires write access", t.warn, 12.0, true) }
         }
     }
 }
@@ -327,7 +332,7 @@ priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, fill: ui.Color,
 
 priv fn submit_control(a: App, chat: Chat, t: Palette, mut v: ui.View<Msg>) {
     let stop = chat.status == "running"
-    let live = a.connected && (stop || !chat.draft.value.trim().is_empty())
+    let live = a.chat_access(chat) == "" && (stop || !chat.draft.value.trim().is_empty())
     // Preblend OpenCode's disabled 40% colors in sRGB. GPU alpha composition
     // would otherwise brighten the disabled face over the dark surface.
     let bg = ui.Color.from_rgb(if a.dark { if live { 0xdbdbdb } else { 0x6d6d6d } }
@@ -366,15 +371,15 @@ priv fn composer(a: App, chat: Chat, width: f32, lines: Vec<ChatRow>, limit: u64
         v.row("actions", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 2.0, align: .Center }) { mut v =>
             icon_button(mut v, "add", "plus", "New session", t, .Do(.Show(.New)))
             v.spacer("before-mode", .Fixed { pt: 10.0 }, .Hug)
-            let subtitle = if !a.connected { "Offline" } else if busy { "Working…" } else if chat.status == "failed" { "Run failed" } else { "Build" }
+            let access = a.chat_access(chat)
+            let subtitle = if access != "" { access } else if busy { "Working…" } else if chat.status == "failed" { "Run failed" } else { "Build" }
             label(mut v, "mode", subtitle, if chat.status == "failed" { t.warn } else { t.muted }, 13.0)
             if width > 380.0 {
                 v.spacer("between", .Fixed { pt: 18.0 }, .Hug)
-                label(mut v, "host", short(a.host, 18), t.faint, 13.0)
+                label(mut v, "host", short(a.host, if width < 500.0 { 10 } else { 18 }), t.faint, 13.0)
                 label(mut v, "slash", " / ", t.faint, 13.0)
-                label(mut v, "agent", "BloodCode", t.muted, 13.0)
-            }
-            v.spacer("space", .Fill, .Hug)
+                row_label(mut v, "agent", if chat.model == "" { "BloodCode" } else { chat.model }, t.muted)
+            } else { v.spacer("space", .Fill, .Hug) }
             if !chat.messages.is_empty() || chat.diff_open {
                 icon_button(mut v, "changes", if chat.diff_open { "chat" } else { "file" }, if chat.diff_open { "Back to chat" } else { "View changes" }, t, .Diff(id))
             }
@@ -406,7 +411,7 @@ fn chat_pane(a: App, b: Placement, chat: Chat, t: Palette, mut v: ui.View<Msg>) 
             chat_history(chat, t, width - 24.0, height, mut v)
             if chat.scroll != 0 { button(mut v, "latest", "Jump to latest", 126.0, t, .ChatScroll { id: chat.id, offset: 0 }) }
         }
-        if pending { approval(chat, width, t, mut v); pad(mut v, "space", 8.0) }
+        if pending { approval(a, chat, width, t, mut v); pad(mut v, "space", 8.0) }
         v.stack("composer", ui.Box.fixed(width, dock)) { mut v =>
             // Blood's native keyboard ring extends 3.5pt outside its anchor.
             // Inset the anchor so its outer contour hugs the card, and tint
@@ -424,7 +429,7 @@ fn chat_pane(a: App, b: Placement, chat: Chat, t: Palette, mut v: ui.View<Msg>) 
             pad(mut v, "location-gap", 4.0)
             v.row("location", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0 }) { mut v =>
                 icon_button(mut v, "workspace", "folder", "Project options", t, .Do(.Show(.Project)))
-                label(mut v, "project", if b.w > 560.0 { a.project } else { leaf(a.project) }, t.muted, 13.0, true)
+                label(mut v, "project", if b.w > 560.0 { a.checkout() } else { leaf(a.checkout()) }, t.muted, 13.0, true)
             }
         }
         pad(mut v, "bottom", 12.0)

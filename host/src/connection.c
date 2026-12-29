@@ -83,8 +83,17 @@ void bos_host_stop(void) {
     free(buffer);
     buffer = NULL;
     // The client is ours. The detached host and the PTYs belong to the user.
-    if (waitpid(child, NULL, WNOHANG) == 0) {
+    pid_t exited;
+    do { exited = waitpid(child, NULL, WNOHANG); } while (exited < 0 && errno == EINTR);
+    if (!exited) {
         kill(child, SIGTERM);
+        // A wedged relay must not freeze the UI indefinitely on Reconnect.
+        // Give Node a brief chance to release any SSH tunnel gracefully.
+        for (int i = 0; i < 10; ++i) {
+            if (waitpid(child, NULL, WNOHANG) == child) return;
+            usleep(5000);
+        }
+        kill(child, SIGKILL);
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
     }
 }

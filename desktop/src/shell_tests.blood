@@ -46,23 +46,34 @@ test "async file read follows the requesting window without taking focus" {
 test "terminal opens once on connection, reattaches to the current grid and never restarts after exit" {
     let a = fixture()
     a.connected = false
+    a.host_fd = 7
     a.start(.Terminal)
     a.start(.Chat)
     assert a.out.is_empty()
-    a.receive("{\"event\":\"ready\"}")
+    a.connection_error = ""
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/work", readOnly: false }))
+    assert a.out.len() == 1 && a.out[0].contains("sessions.list")
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))
     assert a.out.len() == 2 && a.out[1].contains("terminal.open")
     let _ = desktop.terminal.resize(mut a.terms[0].pane, 1234.0, 620.0, true)
     let (cols, rows) = desktop.terminal.grid(a.terms[0].pane)
     a.disconnect("test")
-    a.receive("{\"event\":\"ready\"}")
+    a.connection_error = ""
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/work", readOnly: false }))
+    assert a.out.len() == 1 && a.out[0].contains("sessions.list")
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, terminals: [Resource { session: "view-1" }] }))
     assert a.out.len() == 2
     let r: Request = std.json.decode(a.out[1])?
     assert r.op == "terminal.attach" && r.cols == cols && r.rows == rows
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true }))
     a.issue(1, Request { op: "terminal.close", session: "view-1" })
     a.receive("{\"id\":5,\"op\":\"terminal.close\",\"ok\":true}")
     assert a.terms[0].ended
     a.disconnect("test")
-    a.receive("{\"event\":\"ready\"}")
+    a.connection_error = ""
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/work", readOnly: false }))
+    assert a.out.len() == 1 && a.out[0].contains("sessions.list")
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))
     a.term_action(1, .Send { data: "x" })
     assert a.out.len() == 1 && a.out[0].contains("sessions.list")
 }
@@ -77,7 +88,11 @@ test "failed and interrupted sends keep the draft, successful sends preserve edi
     a.send_chat(1)
     a.disconnect("test")
     assert a.chats[0].draft.value == "keep me" && !a.is_busy(1)
-    a.receive("{\"event\":\"ready\"}")
+    a.connection_error = ""
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/work", readOnly: false }))
+    assert a.out.len() == 1 && a.out[0].contains("sessions.list")
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: [Resource { session: "view-1" }] }))
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", status: "idle" }))
     for r in a.out { assert !r.contains("chat.send") }
     a.send_chat(1)
     let id = a.seq
@@ -96,6 +111,8 @@ test "chat close detaches idle sessions and waits until a running chat finishes"
     a.close(1, false)
     assert a.out.len() == 1
     a.receive("{\"event\":\"chat.state\",\"session\":\"view-1\",\"status\":\"idle\"}")
+    assert a.out.len() == 1 && a.chats[0].started
+    a.receive("{\"id\":1,\"op\":\"chat.send\",\"ok\":true}")
     assert a.out.len() == 2 && a.out[1].contains("chat.detach")
     let cmds = ui.Cmds.new<Msg>()
     a.act(.Restore(1), mut cmds)

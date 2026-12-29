@@ -1,0 +1,65 @@
+/// Recovery persists only unsaved text. A clean file remains a read-only
+/// placeholder until the host supplies the actual contents.
+namespace desktop.editor
+
+pub fn recovery_caret(b: Buffer) -> ui.FieldSelection {
+    if b.recovering && !b.dirty { return b.recovery_selection }
+    ui.FieldSelection { anchor: b.anchor, caret: b.caret }
+}
+
+fn restore_caret(mut b: Buffer, s: ui.FieldSelection) {
+    b.anchor = ui.doc.boundary(b.value, smaller(b.value.len(), s.anchor), .Before)
+    b.caret = ui.doc.boundary(b.value, smaller(b.value.len(), s.caret), .Before)
+    reveal(mut b)
+}
+
+pub fn recover(path: str, revision: str, dirty: bool, draft: str, selection: ui.FieldSelection) -> Buffer {
+    let b = open(path, draft, revision)
+    b.base = ""
+    b.dirty = dirty
+    b.truncated = !dirty
+    b.recovering = true
+    b.recovery_selection = selection
+    if dirty { restore_caret(mut b, selection) }
+    b
+}
+
+/// Compare the original revision before allowing a save. Text equal to the
+/// host's copy includes the case where a save succeeded just before a crash.
+pub fn refresh_recovery(mut b: Buffer, text: str, revision: str, truncated: bool) -> bool {
+    if !b.recovering { return false }
+    if !b.dirty {
+        let selection = b.recovery_selection
+        let live = open(b.path, text, revision)
+        live.truncated = truncated
+        restore_caret(mut live, selection)
+        b = move live
+    } else if !truncated {
+        b.recovering = false
+        refresh(mut b, text, revision, false)
+    }
+    true
+}
+
+test "recovery of an empty deletion or interrupted save waits for the verified base" {
+    let b = recover("a", "one", true, "", ui.FieldSelection {})
+    assert b.dirty && !can_save(b)
+    assert refresh_recovery(mut b, "old", "one", false)
+    assert b.dirty && can_save(b) && text(b) == ""
+    let sent = recover("b", "one", true, "saved", ui.FieldSelection {})
+    assert refresh_recovery(mut sent, "saved", "two", false)
+    assert !sent.dirty && sent.revision == "two" && !can_save(sent)
+}
+
+test "recovery keeps both versions after external change and never adopts an incomplete disk read" {
+    let b = recover("a", "one", true, "draft", ui.FieldSelection { anchor: 5, caret: 5 })
+    paste(mut b, "!")
+    assert refresh_recovery(mut b, "large", "", true)
+    assert !can_save(b) && b.recovering && text(b) == "draft!"
+    assert refresh_recovery(mut b, "outside", "two", false)
+    assert !can_save(b) && b.dirty && text(b) == "draft!" && b.revision == "one"
+    assert b.disk is .Some(snapshot) && snapshot.value == "outside"
+    b.compare = true
+    keep_draft(mut b)
+    assert can_save(b) && b.revision == "two" && text(b) == "draft!"
+}

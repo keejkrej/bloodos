@@ -1,0 +1,23 @@
+#!/bin/sh
+# Blood 0.0.20 refuses a frozen fetch before a first cache receipt exists.
+# Only allow a non-frozen command in a disposable copy of the manifests.
+set -eu
+compiler=$1
+case "$compiler" in /*) ;; */*) compiler="$PWD/$compiler";; esac
+if "$compiler" pkg fetch --frozen >/dev/null 2>&1; then
+    exit 0
+fi
+stage=$(mktemp -d "${TMPDIR:-/tmp}/bloodos-lock.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+cp --parents -- workspace.blood package.lock */package.blood "$stage"
+(
+    cd "$stage"
+    set -- pkg fetch
+    if [ "${BLOODOS_OFFLINE:-0}" = 1 ]; then set -- "$@" --offline; fi
+    "$compiler" "$@"
+)
+cmp -s package.lock "$stage/package.lock" || {
+    echo "Blood changed a copied package.lock. Refusing to compile with unpinned dependencies." >&2
+    exit 1
+}
+"$compiler" pkg fetch --frozen

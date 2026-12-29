@@ -1,0 +1,31 @@
+#!/bin/sh
+# Cache a single pinned build input. Verify cache hits before using them.
+set -eu
+url=$1
+expected=$2
+dest=$3
+verify() {
+    actual=$(sha256sum <"$1")
+    if [ "${actual%% *}" != "$expected" ]; then
+        echo "Checksum mismatch for $dest. Check the source and remove the damaged cache entry before retrying." >&2
+        exit 1
+    fi
+}
+if [ -L "$dest" ]; then
+    echo "Refusing a symlink at $dest." >&2
+    exit 1
+elif [ -f "$dest" ]; then
+    verify "$dest"
+    exit 0
+fi
+if [ "${BLOODOS_OFFLINE:-0}" = 1 ]; then
+    echo "Missing cached input $dest. Build once without BLOODOS_OFFLINE=1." >&2
+    exit 1
+fi
+tmp=$(mktemp "$dest.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+echo "Downloading ${url##*/}" >&2
+curl -q --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 300 \
+    --retry 3 --fail --silent --show-error --location "$url" -o "$tmp"
+verify "$tmp"
+mv -fT "$tmp" "$dest"
