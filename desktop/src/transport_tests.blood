@@ -57,7 +57,7 @@ test "read only reconnect retains local edits but cannot start commands or reuse
     a.issue(2, Request { op: "chat.approve", requestId: "old", allow: true })
     a.issue(3, Request { op: "terminal.close", session: "view-3" })
     assert desktop.editor.begin_save(mut a.files[0].buffer)
-    a.write(1, true)
+    a.write(1, .Close)
     assert !a.can_write(1) && a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "hello world"
     assert a.out.is_empty() && a.chats[0].draft.value == "keep me" && a.terms.len() == 1
     a.read_path("another")
@@ -97,11 +97,11 @@ test "an uncertain save reconciles the submitted version and preserves a later e
     refreshed(mut a, "world", "r1")
     desktop.editor.paste(mut a.files[0].buffer, "hello ")
     assert desktop.editor.begin_save(mut a.files[0].buffer)
-    a.write(1, true)
+    a.write(1, .Quit)
     desktop.editor.paste(mut a.files[0].buffer, "new ")
     a.recovery.quitting = true
     a.disconnect("lost")
-    assert !a.recovery.quitting && !a.files[0].close_on_save && a.files[0].buffer.dirty
+    assert !a.recovery.quitting && a.files[0].after_save == .Stay && a.files[0].buffer.dirty
     a.connection_error = ""
     a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: false }))
     a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))

@@ -251,6 +251,68 @@ def restore(log, path):
         crash(app)
 
 
+def failed_quit(log, blank):
+    project = ui.PROJECT.parent / "failed-quit"
+    project.mkdir()
+    sp.run(["git", "init", "-q"], cwd=project, check=True)
+    file = project / "example.txt"
+    file.write_text("Original")
+
+    def primary(w):
+        # Both Save and Retry have a blue primary button in this position.
+        red, _, blue = ui.screen(w).getpixel((800, 221))
+        return blue > red + 64
+
+    with launch(log, project) as (app, w):
+        edit(file.name, "Discard on quit")
+        path = checkpoint("only a dirty editor", lambda tabs:
+                          len(tabs) == 1 and tabs[0]["dirty"] and draft(tabs, "Discard on quit"))
+        # Block staging only after the store has opened and committed the edit.
+        blocker = path.with_suffix(".tmp")
+        blocker.mkdir()
+        previous = path.read_bytes()
+        ui.key("ctrl+shift+q")
+        ui.wait("save prompt", lambda: primary(w))
+        ui.x("mousemove", "--window", w, 746, 221, "click", 1)  # Discard
+        time.sleep(.3)
+        assert app.poll() is None, "Quit silently left a discarded edit in recovery"
+        assert path.read_bytes() == previous
+        ui.evidence(w, "10-failed-checkpoint")
+        ui.key("Escape")
+        ui.wait("cancel failed quit", lambda: not primary(w))
+        ui.key("ctrl+shift+q")
+        ui.wait("retry prompt", lambda: primary(w))
+        blocker.rmdir()
+        ui.x("mousemove", "--window", w, 825, 221, "click", 1)  # Retry
+        assert app.wait(timeout=5) == 0
+    assert file.read_text() == "Original" and snapshot(path) == []
+
+    with launch(log, project) as (app, w):
+        assert ui.evidence(w, "10-after-retry").crop(APP_ROWS) == blank, "Discarded editor reopened"
+        ui.command("light theme")
+        new_draft("Clear before quitting")
+        ui.wait("chat checkpoint", lambda: draft(snapshot(path), "Clear before quitting"))
+        blocker.mkdir()
+        previous = path.read_bytes()
+        ui.key("ctrl+a")
+        ui.key("BackSpace")
+        ui.key("ctrl+shift+q")
+        ui.wait("failed quit after clearing the chat", lambda: primary(w))
+        ui.evidence(w, "10-cleared-draft")
+        # A resize normally schedules a checkpoint after 500 ms. Even if the
+        # store recovers, only Retry should replace the file under this dialog.
+        blocker.rmdir()
+        ui.x("windowsize", w, 420, 320)
+        ui.wait("narrow window", lambda: ui.bounds(w)[2:] == (420, 320))
+        time.sleep(.8)
+        assert path.read_bytes() == previous
+        ui.evidence(w, "10-narrow-quit")
+        ui.key("Tab")  # Cancel has focus by default. Tab selects Quit anyway.
+        ui.key("Return")
+        assert app.wait(timeout=5) == 0
+    assert path.read_bytes() == previous, "Quit anyway replaced the last good checkpoint"
+
+
 def other_checkout(log, path, blank):
     project = ui.PROJECT.parent / "other" / ui.PROJECT.name
     project.mkdir(parents=True)
@@ -298,5 +360,6 @@ if __name__ == "__main__":
         populate_and_kill(log, port, path)
         check_private_launch(log, path, blank)
         restore(log, path)
+        failed_quit(log, blank)
         other_checkout(log, path, blank)
-    print("PASS clean restart, crash, isolation, read-only, reconnect, conflicting edits, live shell and no replay")
+    print("PASS clean restart, crash, isolation, read-only, reconnect, conflicts, failed quit, live shell and no replay")

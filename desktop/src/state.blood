@@ -43,10 +43,13 @@ struct Web {
     error: str = ""
 }
 
+@derive(Copy, Eq)
+enum AfterSave { Stay, Close, Quit }
+
 struct File {
     id: u64
     buffer: desktop.editor.Buffer
-    close_on_save: bool = false
+    after_save: AfterSave = .Stay
     refreshing: bool = false
     unavailable: bool = false
 }
@@ -119,7 +122,8 @@ enum Msg {
     Dismiss
     DismissRecovery
     FinishQuit
-    DiscardDrafts
+    RetryQuit
+    QuitAnyway
     Step(i32)
     Cycle(i32)
     Resize { x: f32, y: f32 }

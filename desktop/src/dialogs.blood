@@ -25,7 +25,7 @@ priv fn confirm(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
     let save = a.modal == .Dirty && a.can_write(a.target) && a.file(a.target) is .Some(i) && desktop.editor.can_save(a.files[i].buffer)
     let title = match a.modal {
         .Dirty => if save { "Save changes to ${a.title(a.target)}?" } else { "Unsaved changes to ${a.title(a.target)}" }
-        .Unstored => "Quit without saving chat drafts?"
+        .Unstored => if a.recovery.writable { "Could not save local recovery data" } else { "Quit without saving chat drafts?" }
         .Control => "Agent request"
         _ => "Paste into ${a.title(a.target)}?"
     }
@@ -40,7 +40,9 @@ priv fn confirm(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
             let note = if save { "Discarding will lose your unsaved edits." } else { "Save unavailable. Cancel to keep editing." }
             label(mut v, "note", note, t.muted, 13.0, true)
         } else if a.modal == .Unstored {
-            label(mut v, "note", "Recovery unavailable. Unsent drafts will be lost.", t.muted, 13.0, true)
+            let note = if a.recovery.writable { "Older drafts may return. Recent changes may be lost." }
+                else { "Recovery unavailable. Unsent drafts will be lost." }
+            label(mut v, "note", note, t.muted, 13.0, true)
         } else if a.modal == .Paste {
             label(mut v, "destination", "${a.host} · ${a.checkout()}", t.fg, 13.0, true)
             label(mut v, "note", "The pasted text may execute commands.", t.warn, 13.0, true)
@@ -58,8 +60,11 @@ priv fn confirm(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
             if a.modal == .Dirty {
                 button(mut v, "discard", "Discard", 76.0, t, .ApproveClose(false))
                 if save { button(mut v, "save", "Save", 70.0, t, .ApproveClose(true), true) }
+            } else if a.modal == .Unstored && a.recovery.writable {
+                button(mut v, "quit", "Quit anyway", 112.0, t, .QuitAnyway)
+                button(mut v, "retry", "Retry", 70.0, t, .RetryQuit, true)
             } else if a.modal == .Unstored {
-                button(mut v, "discard", "Discard and quit", 136.0, t, .DiscardDrafts)
+                button(mut v, "discard", "Discard and quit", 136.0, t, .QuitAnyway)
             } else if a.modal == .Control {
                 if open && fits {
                     let narrow = w < 480.0

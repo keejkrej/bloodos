@@ -349,6 +349,8 @@ fn App.checkpoint_now(mut a: App) {
 }
 
 fn App.flush_recovery(mut a: App, force: bool) -> bool needs { desktop.device.Store } {
+    // Resizing or receiving a host event must not retry behind the dialog.
+    if a.modal == .Unstored { return false }
     if !a.recovery.writable || a.recovery.due == 0 || !force && a.now_ms < a.recovery.due { return false }
     a.recovery.due = 0
     a.recovery.limit = 0

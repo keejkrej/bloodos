@@ -50,7 +50,13 @@ fn App.close(mut a: App, id: u64, discard: bool) {
         return
     }
     if !desktop.sessions.close(mut a.sessions, id, discard) {
-        if a.file(id) is .Some(_) { a.target = id; a.show(.Dirty) }
+        if a.file(id) is .Some(_) {
+            // This prompt belongs to a tab close, even if a different
+            // editor is still saving in response to a previous quit.
+            a.recovery.quitting = false
+            a.target = id
+            a.show(.Dirty)
+        }
         return
     }
     control_close(mut a, id)
@@ -235,15 +241,23 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             a.want_focus = true
         }
         .FinishQuit => {
-            if !a.recovery.finishing { return }
+            if !a.recovery.finishing || a.recovery.due != 0 { return }
             a.recovery.finishing = false
-            if !a.recovery.quitting || a.modal != .None { return }
+            if !a.recovery.quitting || a.modal != .None { a.recovery.quitting = false; return }
+            if !a.ready_to_quit() { return }
             if a.recovery.failed { a.show(.Unstored) }
             else { cmds.quit() }
         }
-        .DiscardDrafts => {
+        .RetryQuit => {
+            if a.modal != .Unstored || !a.recovery.quitting || !a.recovery.writable { return }
+            a.act(.Quit, mut cmds)
+        }
+        .QuitAnyway => {
             if a.modal != .Unstored || !a.recovery.quitting { return }
+            a.modal = .None
+            if !a.ready_to_quit() { return }
             a.recovery.due = 0
+            a.recovery.limit = 0
             a.recovery.failed = false
             cmds.quit()
         }
@@ -309,7 +323,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 a.close(id, true)
                 if a.recovery.quitting { a.quit(mut cmds) }
             } else if a.can_write(id) && a.file(id) is .Some(i) && desktop.editor.begin_save(mut a.files[i].buffer) {
-                a.write(id, true)
+                a.write(id, if a.recovery.quitting { .Quit } else { .Close })
             } else {
                 a.recovery.quitting = false
                 a.warning = "Save unavailable. Your draft is still open."
@@ -389,7 +403,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             desktop.sessions.set_dirty(mut a.sessions, id, dirty)
             match action {
                 .None => {}
-                .Save => a.write(id, false)
+                .Save => a.write(id, .Stay)
                 .Reload => { let path = a.files[i].buffer.path.clone(); a.issue(id, Request { op: "file.read", path }) }
                 .Copy { data } => a.effects.push(.Copy(data))
                 .Paste => a.effects.push(.Paste { id, terminal: false })

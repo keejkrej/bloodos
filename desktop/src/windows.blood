@@ -167,12 +167,18 @@ fn App.parked(mut a: App, id: u64, source: u64) {
     a.parking.retain(|p| p.page != id || p.window != source)
 }
 
-fn App.quit(mut a: App, mut cmds: ui.Cmds<Msg>) {
-    if a.pending.find_index(|p| p.op == "file.write") is .Some(_) {
-        a.warning = "Wait for the file save to finish before quitting."
-        return
-    }
+/// Recheck after deferred effects (such as a paste) and before accepting
+/// a failed checkpoint. Neither path can waive an editor's save prompt.
+fn App.ready_to_quit(mut a: App) -> bool {
     a.recovery.advance = false
+    if a.pending.find_index(|p| p.op == "file.write") is .Some(_) {
+        // A second file can still be saving when the quit save finishes.
+        // Its reply must not leave a quit armed for a later tab close.
+        a.recovery.quitting = false
+        a.recovery.finishing = false
+        a.warning = "Wait for the file save to finish before quitting."
+        return false
+    }
     a.recovery.quitting = true
     for i in 0..a.sessions.rows.len() {
         if a.sessions.rows[i].open && a.sessions.rows[i].dirty {
@@ -182,21 +188,25 @@ fn App.quit(mut a: App, mut cmds: ui.Cmds<Msg>) {
             desktop.sessions.select(mut a.sessions, id)
             a.target = id
             a.show(.Dirty)
-            return
+            return false
         }
     }
-    a.checkpoint_now()
-    // Unsent chat drafts have no host copy. An unavailable store or a
-    // failing final flush must not silently lose them. --fresh opts out.
-    if !a.recovery.fresh && a.chats.find_index(|c| c.draft.value != "") is .Some(_) {
-        if a.recovery.writable { a.recovery.finishing = true }
-        else { a.show(.Unstored) }
-        return
-    }
-    cmds.quit()
+    true
+}
+
+fn App.quit(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    if !a.ready_to_quit() { return }
+    // Even an empty workspace may replace a checkpoint containing drafts.
+    if a.recovery.writable {
+        a.checkpoint_now()
+        a.recovery.finishing = true
+    } else if !a.recovery.fresh && a.chats.find_index(|c| c.draft.value != "") is .Some(_) {
+        a.show(.Unstored)
+    } else { cmds.quit() }
 }
 
 fn App.close_window(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    if a.modal == .Unstored { return }
     let source = a.window
     let target = a.main_window()
     if source == target {
@@ -206,7 +216,11 @@ fn App.close_window(mut a: App, mut cmds: ui.Cmds<Msg>) {
     // Only an empty workspace disappears when closing its last window.
     if source == target {
         for p in a.windows { if p.workspace != a.workspace { target = p.id; break } }
-        if source == target { a.quit(mut cmds); return }
+        if source == target {
+            if a.modal != .None { update(mut a, .Dismiss, mut cmds) }
+            a.quit(mut cmds)
+            return
+        }
         let workspace = a.workspace
         let next = a.profile(target).workspace
         a.switch_workspace(next)
@@ -295,7 +309,7 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
         if !(r.msg is .FocusInput(_) || r.msg is .ChatScroll { .. } || r.msg is .Terminal { .. }
             || r.msg is .FocusRow(_) || r.msg is .StepRow { .. }
             || r.msg is .Drag { event: ui.DragEvent { kind: .Move, .. }, .. }
-            || r.msg is .FinishQuit || r.msg is .DiscardDrafts) { a.checkpoint() }
+            || r.msg is .FinishQuit || r.msg is .RetryQuit || r.msg is .QuitAnyway) { a.checkpoint() }
     }
     update(mut a, move r.msg, mut sub)
     sub.drain { move e => cmds.push(e.map(|move m| Routed { id, msg: move m })) }

@@ -172,6 +172,7 @@ fn App.disconnect(mut a: App, why: str) {
     a.connected = false
     a.loading_resources = false
     a.recovery.quitting = false
+    if a.modal == .Unstored { a.modal = .None; a.want_focus = true }
     a.host_fd = -1
     if a.modal == .Paste { a.modal = .None; a.paste = "" }
     for chat in mut a.chats {
@@ -193,7 +194,7 @@ fn App.disconnect(mut a: App, why: str) {
         desktop.editor.revoke(mut file.buffer)
         desktop.editor.interrupted(mut file.buffer)
         file.refreshing = false
-        file.close_on_save = false
+        file.after_save = .Stay
         desktop.sessions.set_dirty(mut a.sessions, file.id, file.buffer.dirty)
     }
     a.checkpoint()
@@ -211,16 +212,16 @@ fn App.read_path(mut a: App, path: str) {
     a.issue(0, Request { op: "file.read", path: path.clone() })
 }
 
-fn App.write(mut a: App, id: u64, closing: bool) {
+fn App.write(mut a: App, id: u64, after: AfterSave) {
     let i = a.file(id) ?? return
     if !a.can_write(id) {
         desktop.editor.save_failed(mut a.files[i].buffer)
-        a.files[i].close_on_save = false
+        a.files[i].after_save = .Stay
         a.recovery.quitting = false
         a.warning = "${a.file_access(a.files[i])}. Your draft has not been saved."
         return
     }
-    a.files[i].close_on_save = closing
+    a.files[i].after_save = after
     let r = Request { op: "file.write", path: a.files[i].buffer.path.clone(), revision: a.files[i].buffer.revision.clone(), text: desktop.editor.text(a.files[i].buffer) }
     a.issue(id, move r)
 }
@@ -414,7 +415,7 @@ priv fn App.reply(mut a: App, r: Reply) {
         }
         if p.op == "file.write" && a.file(id) is .Some(i) {
             a.recovery.quitting = false
-            a.files[i].close_on_save = false
+            a.files[i].after_save = .Stay
             if r.code == "changed_on_disk" || r.code == "timeout" {
                 desktop.editor.interrupted(mut a.files[i].buffer)
                 let path = a.files[i].buffer.path.clone()
@@ -470,12 +471,13 @@ priv fn App.reply(mut a: App, r: Reply) {
             desktop.editor.saved(mut a.files[i].buffer, r.revision)
             let dirty = a.files[i].buffer.dirty
             desktop.sessions.set_dirty(mut a.sessions, id, dirty)
-            let closing = a.files[i].close_on_save
-            a.files[i].close_on_save = false
-            if closing && a.recovery.quitting {
+            // Canceling a quit while the save was in flight must not turn
+            // the completed save into a request to close this tab.
+            let after = std.mem.replace(mut a.files[i].after_save, .Stay)
+            if after == .Quit && a.recovery.quitting {
                 if dirty { a.recovery.quitting = false }
                 else { a.recovery.advance = true }
-            } else if !dirty && closing {
+            } else if !dirty && after == .Close {
                 let active = a.window
                 let focus = a.want_focus
                 let destination = a.window_of(id)

@@ -163,6 +163,7 @@ test "recovery coalesces rapid input and never postpones a checkpoint beyond two
 
 test "quit continues across workspaces after save, keeps clean tabs, and never resurrects discarded drafts" {
     let a = recovery_fixture()
+    a.recovery.writable = true
     let one = draft_file(mut a, "a.txt", "save this")
     a.switch_workspace(0)
     let two = draft_file(mut a, "b.txt", "discard this")
@@ -179,7 +180,20 @@ test "quit continues across workspaces after save, keeps clean tabs, and never r
     assert !a.recovery.quitting && a.files.len() == 2 && cmds.is_empty()
     a.quit(mut cmds)
     update(mut a, .ApproveClose(false), mut cmds)
-    assert cmds.pop() is .Some(.Quit)
+    assert a.recovery.finishing && a.recovery.due != 0 && cmds.is_empty()
+    // The local checkpoint can fail after the host already saved a.txt.
+    provide { desktop.device.Store } { assert a.flush_recovery(true) && a.recovery.failed }
+    update(mut a, .FinishQuit, mut cmds)
+    assert a.modal == .Unstored && cmds.is_empty()
+    update(mut a, .RetryQuit, mut cmds)
+    assert a.modal == .None && a.recovery.finishing && a.recovery.due != 0
+    assert a.out.len() == 1 && a.pending.is_empty() && cmds.is_empty()
+    update(mut a, .FinishQuit, mut cmds)
+    assert a.recovery.finishing && cmds.is_empty()
+    a.recovery.due = 0
+    a.recovery.failed = false
+    update(mut a, .FinishQuit, mut cmds)
+    assert cmds.pop() is .Some(.Quit) && a.out.len() == 1
     let .Some(s) = a.snapshot() else { assert false; return }
     let raw = std.json.encode(s)
     assert !raw.contains("discard this") && !raw.contains("save this") && raw.contains("a.txt")
@@ -198,6 +212,69 @@ test "editing during a quit save cancels quit and preserves the newer draft" {
     assert !a.recovery.advance && !a.recovery.quitting && cmds.is_empty()
     assert a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "save this later"
     assert a.sessions.rows[0].dirty && a.sessions.rows[0].open
+}
+
+test "a blocked quit during a save closes the editor only for an explicit tab close" {
+    for tab_close in [true, false] {
+        let a = recovery_fixture()
+        a.recovery.writable = true
+        let id = draft_file(mut a, "a.txt", "save this")
+        let cmds = ui.Cmds.new<Msg>()
+        if tab_close { update(mut a, .Do(.Close(id)), mut cmds) } else { a.close_window(mut cmds) }
+        update(mut a, .ApproveClose(true), mut cmds)
+        a.close_window(mut cmds)
+        assert !a.recovery.quitting && a.pending.len() == 1
+        a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "a.txt", revision: "saved", ok: true }))
+        assert !a.recovery.advance && cmds.is_empty()
+        if tab_close { assert a.files.is_empty() }
+        else { assert a.files.len() == 1 && !a.files[0].buffer.dirty && a.sessions.rows[0].open }
+    }
+}
+
+test "closing a second dirty tab interrupts the pending quit and honors the tab decision" {
+    for scenario in [(true, true), (true, false), (false, true)] {
+        let (save, quit_save_first) = scenario
+        let a = recovery_fixture()
+        a.recovery.writable = true
+        let _ = draft_file(mut a, "a.txt", "save this")
+        let two = draft_file(mut a, "b.txt", "close this")
+        let cmds = ui.Cmds.new<Msg>()
+        a.quit(mut cmds)
+        update(mut a, .ApproveClose(true), mut cmds)
+        let first = a.seq
+        update(mut a, .Do(.Close(two)), mut cmds)
+        assert a.modal == .Dirty && a.target == two && !a.recovery.quitting
+        update(mut a, .ApproveClose(save), mut cmds)
+        let saved = std.json.encode(Reply { id: first, op: "file.write", path: "a.txt", revision: "saved", ok: true })
+        if quit_save_first { a.receive(saved) }
+        if save { a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "b.txt", revision: "saved", ok: true })) }
+        if !quit_save_first { a.receive(saved) }
+        assert !a.recovery.advance && !a.recovery.quitting && !a.recovery.finishing && cmds.is_empty()
+        assert a.files.len() == 1 && a.files[0].buffer.path == "a.txt" && !a.files[0].buffer.dirty
+    }
+}
+
+test "a concurrent save blocks quit without turning a later tab close into a quit" {
+    let a = recovery_fixture()
+    a.recovery.writable = true
+    let _ = draft_file(mut a, "a.txt", "first")
+    let two = draft_file(mut a, "b.txt", "second")
+    let cmds = ui.Cmds.new<Msg>()
+    a.quit(mut cmds)
+    update(mut a, .ApproveClose(true), mut cmds)
+    let first = a.seq
+    update(mut a, .Editor { id: two, msg: .Save }, mut cmds)
+    assert a.pending.len() == 2
+    a.receive(std.json.encode(Reply { id: first, op: "file.write", path: "a.txt", revision: "saved", ok: true }))
+    assert a.recovery.advance
+    update(mut a, .Do(.Quit), mut cmds)
+    assert !a.recovery.quitting && !a.recovery.advance && cmds.is_empty()
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "b.txt", revision: "saved", ok: true }))
+    assert !a.recovery.advance && !a.recovery.quitting && a.files.len() == 2
+    let three = draft_file(mut a, "c.txt", "close just this tab")
+    update(mut a, .Do(.Close(three)), mut cmds)
+    update(mut a, .ApproveClose(false), mut cmds)
+    assert a.files.len() == 2 && !a.recovery.finishing && cmds.is_empty()
 }
 
 test "recovery keeps an undo back to the original text while a save is in flight" {
@@ -231,6 +308,44 @@ test "recovery keeps an undo back to the original text while a save is in flight
     assert a.sessions.rows[0].open && a.sessions.rows[0].dirty && a.files[0].buffer.revision == "new"
 }
 
+test "closing the last window waits for a checkpoint after discarding the only editor" {
+    let a = recovery_fixture()
+    a.recovery.writable = true
+    let _ = draft_file(mut a, "a.txt", "discard this")
+    let cmds = ui.Cmds.new<Routed>()
+    route(mut a, Routed { id: 1, msg: .CloseWindow }, mut cmds)
+    assert a.modal == .Dirty && cmds.is_empty()
+    route(mut a, Routed { id: 1, msg: .ApproveClose(false) }, mut cmds)
+    assert a.files.is_empty() && a.recovery.finishing && a.recovery.due != 0 && cmds.is_empty()
+    provide { desktop.device.Store } { assert a.flush_recovery(true) && a.recovery.failed }
+    route(mut a, Routed { id: 1, msg: .FinishQuit }, mut cmds)
+    route(mut a, Routed { id: 1, msg: .CloseWindow }, mut cmds)
+    assert a.modal == .Unstored && cmds.is_empty()
+    route(mut a, Routed { id: 1, msg: .Dismiss }, mut cmds)
+    route(mut a, Routed { id: 1, msg: .RetryQuit }, mut cmds)
+    route(mut a, Routed { id: 1, msg: .FinishQuit }, mut cmds)
+    route(mut a, Routed { id: 1, msg: .QuitAnyway }, mut cmds)
+    assert !a.recovery.finishing && !a.recovery.quitting && a.modal == .None && cmds.is_empty()
+}
+
+test "a late editor change still needs a decision before exit" {
+    let a = recovery_fixture()
+    a.recovery.writable = true
+    let cmds = ui.Cmds.new<Msg>()
+    a.quit(mut cmds)
+    let first = draft_file(mut a, "a.txt", "late edit")
+    provide { desktop.device.Store } { assert a.flush_recovery(true) }
+    update(mut a, .FinishQuit, mut cmds)
+    assert a.modal == .Dirty && a.target == first && cmds.is_empty()
+    update(mut a, .ApproveClose(false), mut cmds)
+    provide { desktop.device.Store } { assert a.flush_recovery(true) }
+    update(mut a, .FinishQuit, mut cmds)
+    assert a.modal == .Unstored && cmds.is_empty()
+    let second = draft_file(mut a, "b.txt", "another edit")
+    update(mut a, .QuitAnyway, mut cmds)
+    assert a.modal == .Dirty && a.target == second && cmds.is_empty()
+}
+
 test "quit protects unsent chat drafts without a verified host or after a failed final checkpoint" {
     let a = recovery_fixture()
     a.connected = false
@@ -239,17 +354,21 @@ test "quit protects unsent chat drafts without a verified host or after a failed
     let cmds = ui.Cmds.new<Msg>()
     a.quit(mut cmds)
     assert cmds.is_empty() && a.modal == .Unstored
+    update(mut a, .RetryQuit, mut cmds)
+    assert !a.recovery.finishing && a.modal == .Unstored && cmds.is_empty()
     update(mut a, .Dismiss, mut cmds)
-    update(mut a, .DiscardDrafts, mut cmds)
+    update(mut a, .QuitAnyway, mut cmds)
     assert cmds.is_empty() && a.chats[0].draft.value == "offline draft"
     a.recovery.writable = true
     a.quit(mut cmds)
     assert a.recovery.finishing && a.recovery.due != 0 && cmds.is_empty()
-    a.recovery.failed = true
+    provide { desktop.device.Store } { assert a.flush_recovery(true) }
     update(mut a, .FinishQuit, mut cmds)
     assert cmds.is_empty() && a.modal == .Unstored
-    update(mut a, .DiscardDrafts, mut cmds)
-    assert cmds.pop() is .Some(.Quit)
+    a.checkpoint_now()
+    provide { desktop.device.Store } { assert !a.flush_recovery(true) }
+    update(mut a, .QuitAnyway, mut cmds)
+    assert cmds.pop() is .Some(.Quit) && a.recovery.due == 0 && !a.recovery.failed
 }
 
 test "recovery of a closed first draft accepts the first conversation after reopen" {
