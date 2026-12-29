@@ -1,0 +1,52 @@
+#!/bin/sh
+# Build the pinned server without modifying a developer's BloodCode checkout.
+set -eu
+mode=${1:---dev}
+if [ "$#" -gt 1 ] || { [ "$mode" != --dev ] && [ "$mode" != --release ]; }; then
+    echo "Usage: host/build [--dev | --release]" >&2
+    exit 2
+fi
+if [ "$mode" = --release ]; then export BLOODOS_BUNDLE=1; fi
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+checkout=${BLOODCODE_SRC:-"$here/../../bloodcode"}
+pin=33d56af1064ed472284f7f4a0ea2c297e6d8714f
+dest=${BLOODOS_OUT:-"$here/../out"}
+mkdir -p "$dest/host"
+dest=$(cd "$dest" && pwd)
+if ! git -C "$checkout" cat-file -e "$pin^{commit}" 2>/dev/null; then
+    echo "Missing BloodCode revision $pin. Set BLOODCODE_SRC to the fork checkout." >&2
+    exit 1
+fi
+node -e 'if (!globalThis.WebSocket || parseInt(process.version.slice(1)) < 22) throw Error("BloodOS requires Node 22.4+ with WebSocket")'
+cp "$here"/*.mjs "$dest/host/"
+profile="$mode bundle=${BLOODOS_BUNDLE:-0}"
+if [ -x "$dest/bloodcode" ] && [ -f "$dest/host/revision" ] &&
+   [ -f "$dest/host/profile" ] && [ "$(cat "$dest/host/profile")" = "$profile" ] &&
+   [ "$(cat "$dest/host/revision")" = "$pin" ] && [ "$dest/bloodcode" -nt "$0" ] && [ "$dest/bloodcode" -nt "$here/codex.patch" ]; then
+    exit 0
+fi
+stage=$(mktemp -d "${TMPDIR:-/tmp}/bloodos-code.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+compiler=${BLOOD_BIN:-blood}
+case "$compiler" in /*) ;; */*) compiler="$PWD/$compiler";; esac
+git -C "$checkout" archive "$pin" server wire sqlite >"$stage/src.tar"
+cd "$stage"
+tar -xf src.tar
+git apply --no-index "$here/codex.patch"
+grep -q BLOODOS_DEVICE_KEY server/src/provider/session.blood
+cat >workspace.blood <<'WORKSPACE'
+Workspace {
+    members: ["wire", "sqlite", "server"]
+    toolchain: "0.0.20"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+WORKSPACE
+"$compiler" pkg lock
+"$compiler" build server "$mode" -o "$stage/bloodcode"
+mv -f "$stage/bloodcode" "$dest/bloodcode"
+echo "$pin" >"$dest/host/revision"
+printf '%s\n' "$profile" >"$dest/host/profile"

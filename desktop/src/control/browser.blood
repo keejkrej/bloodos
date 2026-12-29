@@ -1,0 +1,220 @@
+namespace desktop
+
+/// Restrict agent URLs to a canonical authority. The WebView independently
+/// checks the committed origin before issuing a private grant generation.
+fn approved_origin(url: str) -> str {
+    if url.len() > 2048 || !(url.starts_with("https://") || url.starts_with("http://")) { return "" }
+    let end = url.len()
+    let start = if url.starts_with("https://") { 8u64 } else { 7u64 }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c >= 127 || c == 92 { return "" }
+        if i >= start && end == url.len() && (c == '/' || c == '?' || c == '#') { end = i }
+    }
+    if end == start || end > 256 { return "" }
+    let authority = url[start..end].clone()
+    let parts = authority.split(":")
+    let host = parts[0]
+    if host == "" || parts.len() > 2 { return "" }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { return "" }
+    }
+    if start == 7 && host != "localhost" && host != "127.0.0.1" { return "" }
+    if parts.len() == 2 {
+        let port = std.num.parse_u64(parts[1]) ?? return ""
+        if port == 0 || port > 65535 || "$port" != parts[1] { return "" }
+        if (start == 7 && port == 80) || (start == 8 && port == 443) { return "${url[0..start]}$host" }
+    }
+    url[0..end].clone()
+}
+
+@derive(std.Json)
+struct WebCommand { request: str, generation: str, op: str, ref: str, text: str, direction: str }
+
+@derive(std.Json)
+struct WebResponse { request: str }
+
+fn control_effects(mut a: App) needs { browser.Native } {
+    prune_find(mut a.control.rights, a.files)
+    let retired = std.mem.replace(mut a.control.retire, [])
+    for id in retired { browser.revoke(id) }
+    for id in std.mem.replace(mut a.control.pause, []) { browser.pause(id) }
+    for i in 0..a.control.rights.len() {
+        let g = a.control.rights[i]
+        if g.resuming && g.generation == "" && g.paused && current_space(a, g.id) {
+            if browser.grant(g.id, g.origin, g.level) { a.control.rights[i].generation = "pending" }
+            else { a.control.rights[i].resuming = false }
+        }
+    }
+    control_apply(mut a)
+    let step = a.control.pending.step
+    if step == .Idle { return }
+    if !control_chat(a, a.control.pending.req) { control_drop(mut a, "stale"); return }
+    if step == .Prompt {
+        if a.modal != .Control { control_drop(mut a, "dismissed") }
+        return
+    }
+    let id = a.control.pending.args.target
+    let p = a.page(id) ?? { control_drop(mut a, "closed"); return }
+    match step {
+        .Open => {
+            if !browser.open_for_agent(id, a.control.pending.args.url) {
+                a.pages[p].error = "WebView is unavailable"
+                a.pages[p].loading = false
+                control_drop(mut a, "unavailable")
+                return
+            }
+            a.pages[p].live = true
+            a.web_fd = browser.fd()
+            a.control.pending.step = .Loading
+        }
+        .Grant => {
+            if !browser.grant(id, a.control.pending.origin, a.control.pending.level) { control_drop(mut a, "unavailable"); return }
+            a.control.pending.step = .Granting
+        }
+        .Send => {
+            let g = permitted(a, a.control.pending) ?? { control_drop(mut a, "revoked"); return }
+            let t = a.control.pending
+            let op = t.req.tool[8..t.req.tool.len()].clone()
+            let cmd = WebCommand { request: t.nonce.clone(), generation: a.control.rights[g].generation.clone(),
+                op, ref: t.args.ref.clone(), text: t.args.text.clone(), direction: t.args.direction.clone() }
+            if !browser.action(id, std.json.encode(cmd)) { control_drop(mut a, "unavailable"); return }
+            a.control.pending.step = .Reply
+        }
+        _ => {}
+    }
+}
+
+fn process_browser(mut a: App, event: browser.Event) -> bool {
+    let id = event.id
+    if event.kind == "error" && id == 0 {
+        loop {
+            let i = a.control.rights.find_index(|r| r.origin != "") ?? break
+            let page = a.control.rights[i].id
+            control_close(mut a, page)
+        }
+        if a.control.pending.req.tool.starts_with("browser.") { control_drop(mut a, "unavailable") }
+        return false
+    }
+    if id == 0 { return false }
+    if event.kind == "paused" {
+        if a.control.rights.find_index(|r| r.id == id && !r.paused) is .Some(_) { control_pause(mut a, id) }
+        return true
+    }
+    if event.kind == "granted" && a.control.rights.find_index(|g| g.id == id && g.resuming && g.generation == "pending") is .Some(i) {
+        if !a.connected || !current_space(a, id) || event.data == "" { control_close(mut a, id); return true }
+        a.control.rights[i].generation = event.data.clone()
+        a.control.rights[i].paused = false
+        a.control.rights[i].resuming = false
+        return true
+    }
+    if event.kind == "revoked" || event.kind == "error" {
+        control_close(mut a, id)
+        return event.kind != "error"
+    }
+    if event.kind == "loaded" && a.control.rights.find_index(|r| r.id == id && r.origin != event.data) is .Some(_) {
+        control_close(mut a, id)
+    }
+    if id != a.control.pending.args.target || !a.control.pending.req.tool.starts_with("browser.") {
+        return event.kind == "reply" || event.kind == "granted"
+    }
+    if a.page(id) is .None || !control_chat(a, a.control.pending.req) {
+        control_drop(mut a, "stale")
+        return false
+    }
+    if event.kind == "loaded" && a.control.pending.step == .Loading {
+        if event.data != a.control.pending.origin { control_drop(mut a, "origin_changed"); return false }
+        if a.control.pending.level == "open" {
+            let t = std.mem.replace(mut a.control.pending, Ticket {})
+            finish_control(mut a, move t, open_reply(id, "open"))
+            return false
+        }
+        a.control.pending.step = .Grant
+        return false
+    }
+    if event.kind == "granted" && a.control.pending.step == .Granting && event.data != "" {
+        let t = std.mem.replace(mut a.control.pending, Ticket {})
+        let right = Right { id, scope: control_scope(a, t), origin: t.origin.clone(), generation: event.data.clone(), level: t.level.clone() }
+        a.control.rights.push(move right)
+        let data = open_reply(id, t.level)
+        finish_control(mut a, move t, data)
+        return true
+    }
+    if event.kind == "reply" && a.control.pending.step == .Reply {
+        let response: WebResponse = std.json.decode(event.data) catch { std.json.Bad { .. } => { control_drop(mut a, "invalid_reply"); return true } }
+        if response.request != a.control.pending.nonce { return true }
+        if permitted(a, a.control.pending) is .None { control_drop(mut a, "stale"); return true }
+        let t = std.mem.replace(mut a.control.pending, Ticket {})
+        finish_control(mut a, move t, event.data)
+        return true
+    }
+    false
+}
+
+/// Remote loopback is meaningful only after an explicit SSH bind succeeds.
+/// Limit forwarded URLs to canonical HTTP loopback and preserve the path.
+fn map_origin(a: App, mut t: Ticket) -> bool {
+    if t.origin.starts_with("https://") {
+        let host = t.origin[8..t.origin.len()].clone().split(":")[0].clone()
+        let labels = host.split(".")
+        let top = labels[labels.len() - 1]
+        if labels.len() < 2 || top == "localhost" || top == "local" || top == "" { return false }
+        for i in 0..top.len() {
+            if top.byte(i) < 'a' || top.byte(i) > 'z' { return false }
+        }
+        return true
+    }
+    let port = a.control.remote
+    if port == 0 || a.control.local == 0 { return false }
+    let suffix = if port == 80 { "" } else { ":$port" }
+    if t.origin != "http://localhost$suffix" && t.origin != "http://127.0.0.1$suffix" { return false }
+    t.source = t.origin.clone()
+    t.origin = "http://127.0.0.1:${a.control.local}"
+    let rest = t.args.url[7..t.args.url.len()].clone()
+    let path = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' { path = i; break }
+    }
+    t.args.url = "${t.origin}${rest[path..rest.len()]}"
+    true
+}
+
+fn reset_forward(mut a: App) {
+    a.control.local = 0
+    a.control.remote = 0
+    if a.control.pending.source != "" { control_drop(mut a, "forward_lost") }
+    loop {
+        let i = a.control.rights.find_index(|r| r.origin.starts_with("http://")) ?? break
+        let id = a.control.rights[i].id
+        control_close(mut a, id)
+    }
+}
+
+fn control_pause(mut a: App, id: u64) {
+    if a.control.pending.args.target == id { control_drop(mut a, "paused") }
+    let i = a.control.rights.find_index(|g| g.id == id) ?? return
+    if a.control.rights[i].origin == "" { return }
+    a.control.rights[i].generation = ""
+    a.control.rights[i].paused = true
+    a.control.rights[i].resuming = false
+    a.control.pause.push(id)
+}
+
+fn control_toggle(mut a: App, id: u64) {
+    let i = a.control.rights.find_index(|g| g.id == id) ?? return
+    if !a.control.rights[i].paused { control_pause(mut a, id); return }
+    if !a.connected || !current_space(a, id) { return }
+    a.control.rights[i].resuming = true
+}
+
+@derive(std.Json)
+struct OpenState { target: u64, access: str, loaded: bool = true }
+
+@derive(std.Json)
+struct OpenReply { ok: bool = true, result: OpenState }
+
+fn open_reply(id: u64, level: str) -> str {
+    std.json.encode(OpenReply { result: OpenState { target: id, access: level.clone() } })
+}

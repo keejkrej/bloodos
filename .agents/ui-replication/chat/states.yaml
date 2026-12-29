@@ -1,0 +1,3 @@
+draft: [empty, editing, hard-break, soft-wrap, undo, submit]
+reply: [user, tool, markdown, code, copy, review]
+actions: [send, stop, approve, deny, jump-to-latest]

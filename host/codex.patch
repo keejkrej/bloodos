@@ -1,0 +1,22 @@
+--- a/server/src/provider/session.blood
++++ b/server/src/provider/session.blood
+@@ -166,5 +166,19 @@
+         for a in i.launch_args { args.push(a.clone()) }
+     }
+     let env = instance_env(i, host.around, host.home)
++    // Only the initiating device can offer a capability for this conversation.
++    // Keep its single-use secret off the command line and out of the PTY.
++    if i.driver == "codex" {
++        let key = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(t.thread_id)))
++        let path = std.path.join(host.home, "userdata/secrets/device-$key.json")
++        if (try std.sys.Fs.read_text(path)).ok() is .Some(data) {
++            if t3.provider.js.parse(data) is .Some(v) {
++                args.push("-c")
++                args.push(t3.provider.js.text(v, "config"))
++                env.push("BLOODOS_DEVICE_KEY=${t3.provider.js.text(v, "secret")}")
++                env.push("BLOODOS_DEVICE_RUN=${t.run_id}")
++            }
++        }
++    }
+     .Ok((i.driver, Launch { program, args, env, cwd: t.cwd.clone() }))
+ }

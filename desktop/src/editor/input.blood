@@ -1,0 +1,221 @@
+namespace desktop.editor
+
+pub enum Action { None, Save, Reload, Copy { data: str }, Paste }
+
+pub enum Msg {
+    Input { event: ui.InputEvent, root: ui.Id, cell: f32 }
+    ShowFind { root: ui.Id }
+    HideFind { root: ui.Id }
+    Query { change: ui.FieldChange }
+    QueryFocus(bool)
+    FindStep { root: ui.Id, back: bool }
+    Save
+    Reload
+    Discard
+    Cancel
+    Compare
+    TakeOver
+    Resume
+    Revoke
+}
+
+pub fn focus_id(root: ui.Id) -> ui.Id { root.child("editor").child("viewer").child("code") }
+
+pub fn wants_focus(msg: Msg) -> bool {
+    if msg is .QueryFocus(_) { return false }
+    if msg is .Input { event, .. } {
+        return event.kind is .Down { .. } || event.kind is .Key { .. } || event.kind is .Text { .. }
+    }
+    true
+}
+
+fn route(b: Buffer, move e: ui.InputEvent, root: ui.Id, cell: f32) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button: .Left, .. } | .Wheel { .. } | .Focus | .Blur | .Text { .. } => {}
+        .Move | .Up { .. } | .Cancel if b.dragging => {}
+        .Key { key: .Char { ch }, .. } if e.mods.cmd || e.mods.ctrl => {
+            match ch {
+                'a' | 'c' | 'x' | 'v' | 's' | 'z' | 'y' | 'f' => {}
+                _ => return .Pass
+            }
+        }
+        .Key { key: .Hotkey { .. }, .. } | .Key { key: .F { .. }, .. } => return .Pass
+        .Key { key: .Escape, .. } if !b.finding => return .Pass
+        .Key { .. } => {}
+        _ => return .Pass
+    }
+    .Send(.Input { event: move e, root, cell })
+}
+
+pub fn on(mut b: Buffer, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Action {
+    match msg {
+        .Input { event, root, cell } => return input(mut b, event, root, cell, mut cmds)
+        .QueryFocus(focused) => {
+            b.query_focused = focused
+            if focused { pause(mut b) }
+            return .None
+        }
+        .Resume => {
+            if b.access.paused {
+                b.access.token += 1
+                b.access.paused = false
+                b.match_line = 0
+                b.query.set("")
+            }
+            return .None
+        }
+        .Revoke => revoke(mut b)
+        _ => pause(mut b)
+    }
+    match msg {
+        .ShowFind { root } => show_find(mut b, root, mut cmds)
+        .HideFind { root } => {
+            b.finding = false
+            b.query_focused = false
+            cmds.focus(focus_id(root))
+        }
+        .Query { change } => {
+            let _ = b.query.apply_change(change)
+            find(mut b, 0)
+        }
+        .FindStep { root, back } => {
+            if back { previous_match(mut b) } else { next_match(mut b) }
+            show_find(mut b, root, mut cmds)
+        }
+        .Save => if begin_save(mut b) { return .Save }
+        .Reload if b.pending is .None => {
+            if b.dirty { b.confirm = true } else { return .Reload }
+        }
+        .Discard if b.confirm && b.pending is .None => {
+            // Drop this draft only. The shell still protects edits typed while
+            // waiting for the host to send the latest revision.
+            let clean = open(b.path, b.base, b.revision)
+            b = move clean
+            return .Reload
+        }
+        .Cancel => b.confirm = false
+        .Compare if b.disk is .Some(_) => {
+            b.compare = !b.compare
+            b.first = 0
+            b.left = 0
+            if !b.compare { reveal(mut b) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+fn show_find(mut b: Buffer, root: ui.Id, mut cmds: ui.Cmds<Msg>) {
+    b.finding = true
+    b.query_focused = true
+    cmds.focus(root.child("editor").child("viewer").child("float").child("find").child("value").child("query"))
+}
+
+fn cells(n: f32) -> u64 { if n <= 0.0 { 0u64 } else { n.to_u64() } }
+
+fn scroll_by(at: u64, px: f32, unit: f32, cap: u64) -> u64 {
+    if px == 0.0 { return at }
+    if px < 0.0 { return at.saturating_sub(larger(1, cells(-px / unit))) }
+    smaller(cap, at + larger(1, cells(px / unit)))
+}
+
+fn input(mut b: Buffer, e: ui.InputEvent, root: ui.Id, cell: f32, mut cmds: ui.Cmds<Msg>) -> Action {
+    b.rows = larger(1, cells(e.rect.h / LINE))
+    b.cols = larger(1, cells((e.rect.w - gutter(b.lines.len(), cell) - 6.0) / cell))
+    match e.kind {
+        .Blur | .Focus => {
+            b.focused = e.kind is .Focus
+            if !b.focused { b.dragging = false }
+            return .None
+        }
+        .Cancel | .Up { .. } => { b.dragging = false; return .None }
+        _ => pause(mut b)
+    }
+    if e.kind is .Wheel { dx, dy, .. } {
+        let count = if b.compare && b.disk is .Some(d) { d.lines.len() } else { b.lines.len() }
+        b.first = scroll_by(b.first, dy, LINE, count.saturating_sub(b.rows))
+        b.left = scroll_by(b.left, dx, cell, if b.compare { 4096u64 } else { b.value.len() })
+        return .None
+    }
+    if b.compare { return .None }
+    match e.kind {
+        .Down { .. } | .Move => {
+            let row = b.first + cells(e.y / LINE)
+            let col = b.left + cells((e.x - gutter(b.lines.len(), cell)) / cell + 0.5)
+            let at = hit(b, row, col)
+            b.dragging = true
+            place(mut b, at, e.mods.shift || e.kind is .Move)
+            if e.kind is .Down { clicks, .. } && clicks >= 2 && row < b.lines.len() {
+                b.anchor = b.lines[row]
+                b.caret = row_end(b.value, b.lines, row)
+            }
+        }
+        .Text { text } => insert(mut b, text)
+        .Key { key: .Char { ch }, .. } if (e.mods.cmd || e.mods.ctrl) && ch == 'f' => show_find(mut b, root, mut cmds)
+        .Key { key, .. } => return key_press(mut b, key, e.mods)
+        _ => {}
+    }
+    .None
+}
+
+fn key_press(mut b: Buffer, key: ui.KeyIn, mods: ui.Mods) -> Action {
+    let cmd = mods.cmd || mods.ctrl
+    let lo = smaller(b.anchor, b.caret)
+    let hi = larger(b.anchor, b.caret)
+    let row = line_at(b, b.caret)
+    let at = b.caret
+    let start = b.lines[row]
+    match key {
+        .Char { ch } if cmd => match ch {
+            'a' => { b.anchor = 0; b.caret = b.value.len(); reveal(mut b) }
+            's' => if begin_save(mut b) { return .Save }
+            'c' | 'x' if hi > lo => {
+                let data = b.value[lo..hi].clone()
+                if ch == 'x' { insert(mut b, "") }
+                return .Copy { data: move data }
+            }
+            'v' if !b.truncated => return .Paste
+            'z' => change(mut b, if mods.shift { .Redo } else { .Undo })
+            'y' => change(mut b, .Redo)
+            _ => {}
+        }
+        .Char { ch } if ch >= 33 && ch != 127 => {
+            let s = ""
+            let code = if mods.shift && ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+            let .Some(scalar) = std.text.Char.check(code) else { return .None }
+            s.push_char(scalar)
+            insert(mut b, s)
+        }
+        .Enter => insert(mut b, if b.value.contains("\r\n") { "\r\n" } else { "\n" })
+        .Tab => insert(mut b, "\t")
+        .Space => insert(mut b, " ")
+        .Escape => { b.finding = false; b.query_focused = false }
+        .Backspace | .Delete if !b.truncated => {
+            if lo == hi {
+                b.anchor = if key is .Backspace { std.text.prev_grapheme(b.value, at) }
+                    else { std.text.next_grapheme(b.value, at) }
+            }
+            if b.anchor != at { insert(mut b, "") }
+        }
+        .Home => place(mut b, if cmd { 0u64 } else { start }, mods.shift)
+        .End => {
+            let end = if cmd { b.value.len() } else { row_end(b.value, b.lines, row) }
+            place(mut b, end, mods.shift)
+        }
+        .Left | .Right => {
+            let to = if !mods.shift && hi != lo { if key is .Left { lo } else { hi } }
+                else if key is .Left { std.text.prev_grapheme(b.value, at) }
+                else { std.text.next_grapheme(b.value, at) }
+            place(mut b, to, mods.shift)
+        }
+        .Up | .Down | .PageUp | .PageDown => {
+            let step = if key is .Up || key is .Down { 1u64 } else { b.rows }
+            let target = if key is .Up || key is .PageUp { row.saturating_sub(step) }
+                else { smaller(b.lines.len() - 1, row + step) }
+            let to = hit(b, target, column(b.value, start, at))
+            place(mut b, to, mods.shift)
+        }
+        _ => {}
+    }
+    .None
+}

@@ -1,0 +1,84 @@
+namespace browser
+
+pub extern service Native {
+    fn send(msg: [u8], launch: i32) -> i32 = "bos_web_send"
+    fn place(id: u64, x: f32, y: f32, w: f32, h: f32) -> i32 = "bos_web_place"
+    fn place_in(id: u64, title: [u8], x: f32, y: f32, w: f32, h: f32) -> i32 = "bos_web_place_in"
+    fn receive(mut out: [u8]) -> u64 = "bos_web_poll"
+    fn forget(id: u64) = "bos_web_forget"
+    fn fd() -> i32 = "bos_web_fd"
+    fn shutdown() = "bos_web_shutdown"
+}
+
+@derive(std.Json)
+pub struct Event {
+    pub id: u64
+    pub kind: str
+    pub data: str
+}
+
+priv fn command(id: u64, op: str, data: str) -> bool needs { Native } {
+    let msg = std.json.encode(Event { id, kind: op.clone(), data: data.clone() })
+    Native.send(msg, if op == "open" || op == "open_for_agent" { 1i32 } else { 0i32 }) == 1
+}
+
+/// Opens a new human-controlled tab, initially hidden. Agent access requires a separate grant.
+pub fn open(id: u64, url: str) -> bool needs { Native } {
+    Native.forget(id)
+    command(id, "open", url)
+}
+
+/// Create a new tab for an approved origin. Block cross-origin redirects.
+pub fn open_for_agent(id: u64, url: str) -> bool needs { Native } { command(id, "open_for_agent", url) }
+
+/// Place a tab in device pixels. Pass zero width or height to hide it without unloading.
+pub fn place(id: u64, x: f32, y: f32, w: f32, h: f32) -> bool needs { Native } {
+    Native.place(id, x, y, w, h) == 1
+}
+
+/// Move the same live child to an existing BloodOS window. Only unique shell-owned titles.
+pub fn place_in(id: u64, title: str, x: f32, y: f32, w: f32, h: f32) -> bool needs { Native } {
+    Native.place_in(id, title, x, y, w, h) == 1
+}
+
+/// Before a shell window is destroyed, park the child and await a matching parked event.
+pub fn park(id: u64, source: u64) -> bool needs { Native } {
+    Native.forget(id)
+    command(id, "park", "$source")
+}
+
+pub fn blur(id: u64) needs { Native } { let _ = command(id, "blur", "") }
+pub fn close(id: u64) needs { Native } {
+    let _ = command(id, "close", "")
+    Native.forget(id)
+}
+pub fn focus(id: u64) needs { Native } { let _ = command(id, "focus", "") }
+pub fn reload(id: u64) needs { Native } { let _ = command(id, "reload", "") }
+pub fn fd() -> i32 needs { Native } { Native.fd() }
+pub fn shutdown() needs { Native } { Native.shutdown() }
+
+/// Only poll on fd readiness or while draining events. Empty means the queue is drained.
+pub fn poll() -> str needs { Native } {
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    let n = Native.receive(mut buf)
+    str.from_utf8_lossy(buf[0..n])
+}
+
+pub fn next_event() -> Option<Event> needs { Native } {
+    let raw = poll()
+    if raw.is_empty() { return .None }
+    let event: Event = std.json.decode(raw) catch { std.json.Bad { .. } => { return .None } }
+    .Some(move event)
+}
+
+@derive(std.Json)
+priv struct Grant { origin: str, level: str }
+
+/// Trusted shell action. Validate the selected device, workspace and agent run before granting.
+pub fn grant(id: u64, origin: str, level: str) -> bool needs { Native } {
+    command(id, "grant", std.json.encode(Grant { origin: origin.clone(), level: level.clone() }))
+}
+
+pub fn pause(id: u64) needs { Native } { let _ = command(id, "pause", "") }
+pub fn revoke(id: u64) needs { Native } { let _ = command(id, "revoke", "") }
+pub fn action(id: u64, request: str) -> bool needs { Native } { command(id, "action", request) }

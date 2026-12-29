@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Drive a private Linux desktop. Run scripts/build before this smoke test.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+case "${1:-}" in
+    "") entry=tests/desktop.py ;;
+    --agent) entry=host/test/agent.py ;;
+    --stress) entry=tests/stress.py ;;
+    *) echo "Usage: scripts/test-desktop [--agent | --stress]" >&2; exit 2 ;;
+esac
+for tool in xvfb-run dbus-run-session openbox xdotool xwininfo xclip node git python3; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+done
+/usr/bin/python3 -I -c 'from PIL import Image; assert Image.core.HAVE_XCB, "Pillow must support XCB"'
+drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+[[ -r "${drivers[0]}" ]] || { echo "Install the Mesa lavapipe Vulkan driver" >&2; exit 1; }
+[[ -x out/bloodos && -x out/bloodcode && -f out/host/revision ]] || { echo "Run scripts/build first" >&2; exit 1; }
+lab=$(mktemp -d /tmp/bloodos-test.XXXXXXXX)
+trap 'rm -rf -- "$lab"' EXIT
+proof=$(mktemp -d /tmp/bloodos-evidence.XXXXXXXX)
+echo "Evidence saved to $proof"
+mkdir -p "$lab"/{home,run,bin,project,state}
+chmod 700 "$lab/run"
+# Keep the real login and machine name out of terminal screenshots.
+echo 'PS1="importer $ "' > "$lab/home/.bashrc"
+ln -s "$(command -v node)" "$lab/bin/node"
+git -C "${BLOODCODE_SRC:-../bloodcode}" show "$(cat out/host/revision):tools/platforms/stand-in.mjs" > "$lab/bin/stand-in.mjs"
+if [[ "${1:-}" == --agent ]]; then
+    # Exercise MCP with the same pinned offline turn.
+    cp host/test/agent.mjs "$lab/bin/"
+    sed -i -e '1i import { exercise } from "./agent.mjs"' \
+        -e '/^  tell("turn\/started"/i\  await exercise()' "$lab/bin/stand-in.mjs"
+    grep -q 'await exercise()' "$lab/bin/stand-in.mjs"
+fi
+for name in codex claude; do
+    cat > "$lab/bin/$name" <<'PROVIDER'
+#!/bin/sh
+node "$(dirname "$0")/stand-in.mjs" "$(basename "$0")" "$@" | tee -a "$HOME/stand-in.log"
+PROVIDER
+    chmod +x "$lab/bin/$name"
+done
+env -i HOME="$lab/home" PATH="$lab/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$lab/run" \
+    BLOODOS_HOME="$lab/state" SHELL=/bin/bash USER=fixture LOGNAME=fixture BLOODOS_MODEL=stand-in LANG=C.UTF-8 GDK_BACKEND=x11 \
+    VK_DRIVER_FILES="${drivers[0]}" LIBGL_ALWAYS_SOFTWARE=1 \
+    xvfb-run -a -s '-screen 0 1700x1060x24 -nolisten tcp -noreset' \
+    dbus-run-session -- python3 -I -B -u "$entry" "$lab/project" "$proof" \
+        2>"$proof/diagnostics" | tee "$proof/results" || { tail -n 16 "$proof/diagnostics" >&2; exit 1; }

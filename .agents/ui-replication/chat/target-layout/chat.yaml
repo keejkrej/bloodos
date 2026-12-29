@@ -1,0 +1,13 @@
+schema: ui-layout/1
+surface: chat
+units: logical points
+source: https://github.com/anomalyco/opencode/tree/32db84ebf43ebc1ff76cfed6befc461e0f50f9cd/packages/desktop
+nodes:
+  - {id: transcript, maxWidth: 696, side: 24, align: center}
+  - {id: prompt, parent: transcript, maxWidth: "min(82%,570.5)", align: end, size: 14, line: 21}
+  - {id: reply, parent: transcript, size: 14, line: 22.4, roleHeading: false, copy: true}
+  - {id: code, parent: transcript, size: 13, line: 20, face: IBM Plex Mono}
+  - {id: dock, maxWidth: 720, side: 12, bottom: 12, radius: 10, align: center}
+  - {id: draft, parent: dock, inset: 16, size: 14, line: 21, maxHeight: 180}
+  - {id: toolbar, parent: dock, height: 44, paddingX: 8, gap: 2}
+  - {id: submit, parent: toolbar, width: 28, height: 28, radius: 6, icon: 16}

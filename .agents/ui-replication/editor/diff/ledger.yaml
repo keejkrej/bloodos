@@ -1,0 +1,11 @@
+schema: ui-diff-ledger/1
+run: {frame: frame.yaml, started: 2026-12-29}
+tolerances: {structure: exact, content: exact, geometry_fixed_px: 1, geometry_flow_px: 2, typography_px: 2, color: exact-resolved}
+defects:
+  - {id: E1, surface: source, gate: 0, status: unknown, category: screenshot, expected: matched Rune source view, actual: diff image only}
+  - {id: E2, surface: source, gate: 2, status: open, category: hierarchy, node: rows, expected: list, actual: canvas}
+  - {id: E3, surface: source, gate: 4, status: open, category: content, node: actions, expected: Copy and menu, actual: Find and Reload plus Save for edits}
+  - {id: E4, surface: source, gate: 5, status: unknown, category: style, expected: Inter 530 and IBM Plex Mono 440, actual: bundled defaults}
+  - {id: E5, surface: find, gate: 2, status: fixed, category: hierarchy, expected: viewer overlay, actual: viewer overlay}
+  - {id: E6, surface: find, gate: 4, status: open, category: content, node: count, expected: ordinal and total, actual: line number}
+  - {id: E7, surface: find, gate: 3, status: fixed, category: geometry, node: overlay, expected: 8 pt gaps between groups and 6 inside query, actual: 8 pt gaps between groups and 6 inside query}

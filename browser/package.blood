@@ -1,0 +1,13 @@
+/// Linux system WebView. GTK and WebKit live in a lazy helper, off the shell's event loop.
+Package {
+    name: "browser"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["bos_web_*"]
+        linux: Link {
+            c_sources: ["src/bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["xcb"]
+        }
+    }
+}

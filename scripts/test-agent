@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Use the same isolated desktop and offline provider as scripts/test-desktop.
+exec "$(dirname -- "$0")/test-desktop" --agent

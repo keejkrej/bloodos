@@ -1,0 +1,3 @@
+source: crates/opencode-ui/src/style.rs and widgets.rs, crates/session-view/src/composer/view.rs and view/build.rs
+dark: {background: '#161616', composer: '#242424', user: '#2e2e2e', submit: '#dbdbdb', disabled: '#6d6d6d'}
+light: {background: '#ffffff', composer: '#ffffff', user: '#f2f2f2', submit: '#242424', disabled: '#a7a7a7'}

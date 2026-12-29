@@ -1,0 +1,102 @@
+namespace desktop
+
+fn dialog(a: App, t: Palette, mut v: ui.View<Msg>) {
+    let veil = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim) })
+    v.stack("dialog", ui.Box.fill().with_style(veil)) { mut v =>
+        let clear = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.button_box("dismiss", "Cancel", .Fill, .Fill, clear, .Dismiss)
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        let w = std.num.min(560.0, a.width - 30.0)
+        let top = std.num.min(128.0, a.height * 0.16)
+        let box = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: a.hairline, border: .Some(t.edge), radius: 12.0, clip_children: true, shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.35 })
+        v.col("at", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, right: 0.0, top, bottom: 0.0 } }) }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed { pt: w }, style: box }) { mut v =>
+                v.describe_dialog()
+                if a.modal == .Dirty || a.modal == .Paste || a.modal == .Control { confirm(a, w, t, mut v) }
+                else { picker(a, top, t, mut v) }
+            }
+        }
+    }
+}
+
+priv fn confirm(a: App, w: f32, t: Palette, mut v: ui.View<Msg>) {
+    let title = match a.modal {
+        .Dirty => "Save changes to ${a.title(a.target)}?"
+        .Control => "Agent request"
+        _ => "Paste into ${a.title(a.target)}?"
+    }
+    v.col("details", ui.Box { gap: 12.0, style: v.style(ui.Style { pad: ui.Insets.all(20.0) }) }) { mut v =>
+        label(mut v, "title", title, t.fg, 16.0, true)
+        if a.modal == .Dirty {
+            label(mut v, "note", "Discarding will lose your unsaved edits.", t.muted, 13.0, true)
+        } else if a.modal == .Paste {
+            label(mut v, "destination", "${a.host} · ${a.project}", t.fg, 13.0, true)
+            label(mut v, "note", "The pasted text may execute commands.", t.warn, 13.0, true)
+            label(mut v, "sample", short(a.paste, 60), t.muted, 13.0, true, 17u8)
+        } else {
+            let details = control_details(a)
+            for i in 0..details.len() { label(mut v, "detail-$i", details[i], if i == 3 { t.warn } else { t.fg }, 13.0, true) }
+        }
+        let open = a.modal == .Control && control_opening(a)
+        if open && w < 480.0 { button(mut v, "plain", "Open only", 96.0, t, .ControlLevel("open")) }
+        v.row("buttons", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, justify: .End }) { mut v =>
+            button(mut v, "cancel", if a.modal == .Control { "Deny" } else { "Cancel" }, 70.0, t, .Dismiss)
+            if a.modal == .Dirty {
+                button(mut v, "discard", "Discard", 76.0, t, .ApproveClose(false))
+                button(mut v, "save", "Save", 70.0, t, .ApproveClose(true), true)
+            } else if a.modal == .Control {
+                if open {
+                    if w >= 480.0 { button(mut v, "plain", "Open only", 92.0, t, .ControlLevel("open")) }
+                    button(mut v, "read", "Open and read", 112.0, t, .ControlLevel("read"))
+                    button(mut v, "act", "Open and control", 132.0, t, .ControlLevel("control"), true)
+                } else { button(mut v, "allow", "Allow Find", 94.0, t, .InvokeControl { allow: true }, true) }
+            } else { button(mut v, "paste", "Paste", 70.0, t, .ConfirmPaste, true) }
+        }
+    }
+}
+
+priv fn picker(a: App, top: f32, t: Palette, mut v: ui.View<Msg>) {
+    let prompt = match a.modal {
+        .New => "New session"
+        .File => "Find a file or enter a relative path"
+        .Row => "Actions for ${a.title(a.target)}"
+        .Project => a.project.clone()
+        .History => "Search recent sessions"
+        .SavePng => "Save screenshot on this device"
+        _ => "Search commands and sessions"
+    }
+    v.key(.Enter, ui.Mods {}, .Submit)
+    v.key(.Down, ui.Mods {}, .Step(1))
+    v.key(.Up, ui.Mods {}, .Step(-1))
+    let st = v.style(ui.Style { font: ui.Font.sized(15.0, 16u8), color: .Some(if a.query.value == "" { t.muted } else { t.fg }), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(10.0, 6.0) })
+    v.stack("search", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 7.0) }) }) { mut v =>
+        let owner = v.scope_id().child("query")
+        focus_shape(mut v, owner, t, 6.0)
+        v.text_field("query", prompt, a.query, ui.FieldSpec { w: .Fill, h: .Fill, style: st }, { move ch => Msg.Query(ch) })
+    }
+    rule(mut v, "line", t.edge)
+    v.col("results", ui.Box { gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.all(8.0) }) }) { mut v =>
+        if a.modal == .SavePng {
+            item(mut v, "save", "camera", "Save screenshot on this device", "Enter", t, true, .Submit)
+        } else {
+            let items = a.choices()
+            let n = if a.modal == .File { a.paths.len() } else { items.len() }
+            let rows = std.num.min(12u64, ((a.height - top - 108.0) / 34.0).to_u64())
+            let start = if a.cursor >= rows { a.cursor + 1 - rows } else { 0u64 }
+            let end = std.num.min(start + rows, n)
+            for i in start..end {
+                if a.modal == .File { item(mut v, "opt-$i", "file", a.paths[i], "", t, i == a.cursor, .Choose(i)) }
+                else { item(mut v, "opt-$i", items[i].icon, items[i].title, items[i].hint, t, i == a.cursor, .Choose(i)) }
+            }
+            if n == 0 {
+                let text = if a.modal == .History && a.query.value == "" { "No detached sessions" } else if a.modal == .File && a.query.value != "" { "Press Enter to open this path" } else { "No matches" }
+                v.col("empty", ui.Box { align: .Center, justify: .Center, h: .Fixed { pt: 54.0 } }) { mut v => label(mut v, "text", text, t.muted, 13.0) }
+            } else if n > rows {
+                v.row("more", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) }) }) { mut v =>
+                    label(mut v, "count", "${a.cursor + 1} of $n", t.muted, 12.0, true)
+                    label(mut v, "keys", "Up / Down to navigate", t.muted, 12.0)
+                }
+            }
+        }
+    }
+}

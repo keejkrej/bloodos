@@ -1,0 +1,11 @@
+schema: ui-layout-spec/1
+meta: {surface: source, state: default, viewport: {w: 720, h: 420}, dpr: 1, source: actual, method: hybrid, confidence: mixed, evidence: [desktop/src/editor/draw.blood, /tmp/bloodos-edit.DzFmYWzp/init.png, /tmp/bloodos-edit.DzFmYWzp/select.png]}
+nodes:
+  - {key: source, parent: null, order: 0, role: main, flow: {dir: column, gap: 0}, size: {w: fill, h: fill}}
+  - {key: header, parent: source, order: 0, role: group, flow: {dir: row, gap: 12, align: center}, size: {w: fill, h: 44}, box: {padding: [0, 12, 0, 20]}}
+  - {key: path, parent: header, order: 0, role: text, text: {value: src/demo.blood, wrap: nowrap}, size: {w: fill, h: hug}}
+  - {key: actions, parent: header, order: 1, role: group, flow: {dir: row, gap: 8}, size: {w: hug, h: 28}}
+  - {key: rows, parent: source, order: 1, role: canvas, flow: {dir: column, gap: 0}, size: {w: fill, h: fill}, overflow: auto}
+  - {key: line, parent: rows, order: 0, role: item, flow: {dir: row}, size: {w: fill, h: 24}}
+  - {key: number, parent: line, order: 0, role: text, size: {w: 46.8, h: 24}, box: {padding: [0, 7.8, 0, 15.6]}}
+  - {key: content, parent: line, order: 1, role: text, size: {w: fill, h: 24}, box: {padding: [0, 7.8, 0, 7.8]}}

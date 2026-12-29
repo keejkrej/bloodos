@@ -1,0 +1,8 @@
+schema: ui-coverage/1
+surfaces:
+  - {id: shell, kind: route, entry: launch, viewports: [1280x820, 600x500], states: [default, light, dark, empty, connected, offline], status: open, evidence: [apps/desktop/src/shell/view/mod.rs]}
+  - {id: shell.navigation, kind: panel, entry: vertical sidebar, viewports: [1280x820, 600x500], states: [grouped, flat, collapsed, hover, focus, busy, dirty, detached, overflow, narrow], status: open, evidence: [apps/desktop/src/shell/view/sidebar.rs]}
+  - {id: shell.header, kind: panel, entry: open session, viewports: [1280x820, 600x500], states: [empty, active, inactive, split, fullscreen], status: open, evidence: [apps/desktop/src/shell/view/header.rs]}
+  - {id: shell.actions, kind: modal, entry: command palette or session menu, viewports: [1280x820, 600x500], states: [new, commands, file, row, history, project, save, query, empty, overflow], status: open, evidence: [desktop/src/dialogs.blood]}
+  - {id: shell.confirm, kind: modal, entry: pending user decisions, viewports: [1280x820, 600x500], states: [dirty, paste, browser, find], status: open, evidence: [desktop/src/dialogs.blood]}
+  - {id: shell.status, kind: toast, entry: failed operation, viewports: [1280x820, 600x500], states: [warning, saved], status: open, evidence: [desktop/src/shell.blood]}

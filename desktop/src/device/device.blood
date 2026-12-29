@@ -1,0 +1,50 @@
+/// Device-only services. Never forward a clipboard or capture request to a workspace host.
+namespace desktop.device
+
+pub extern service Native {
+    fn ready(fd: i32) -> i32 = "bos_device_ready"
+    fn fullscreen(title: [u8]) -> i32 = "bos_device_fullscreen"
+    fn capture(title: [u8], path: [u8]) -> i32 = "bos_device_capture"
+}
+
+pub fn copy(handle: u64, text: str) -> bool needs { ui.WindowHost } {
+    ui.engine.host_clipboard_write(handle, text)
+}
+
+pub fn read(handle: u64) -> Option<str> needs { ui.WindowHost } {
+    ui.engine.host_clipboard_read(handle)
+}
+
+/// Linux's Blood 0.0.20 PNG writer supports offscreen targets only.
+/// Capture only the named BloodOS window, including its embedded WebView.
+pub fn capture(handle: u64, title: str, file: str) -> bool needs { Native } {
+    if handle == 0 || title.is_empty() || file.is_empty() || file.contains("\0") { return false }
+    Native.capture(std.bytes.of_str(title).view_of(), std.bytes.of_str(file).view_of()) == 1
+}
+
+test "device services fail closed without a window" {
+    provide { ui.WindowHost, Native } {
+        assert !copy(0, "test")
+        assert read(0) is .None
+        assert !capture(0, "test", "example.png")
+        assert !capture(1, "test", "")
+        assert !capture(1, "test", "bad\0path.png")
+    }
+}
+
+/// Blood 0.0.20 Linux has no FD watcher. Sample readiness on input or after
+/// the runner's bounded idle wait. A hangup also needs to drain the adapter.
+pub fn ready(fd: i32) -> bool needs { Native } {
+    fd >= 0 && Native.ready(fd) == 1
+}
+
+test "negative fd is never ready" {
+    provide { Native } { assert !ready(-1) }
+}
+
+/// X11 handles F11 before the Blood keymap. Reconcile only on resize.
+/// 1 means fullscreen, 0 windowed and -1 unavailable.
+pub fn fullscreen(title: str) -> i32 needs { Native } {
+    if title.is_empty() { return -1 }
+    Native.fullscreen(std.bytes.of_str(title).view_of())
+}

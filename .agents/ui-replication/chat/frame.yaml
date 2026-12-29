@@ -1,0 +1,14 @@
+schema: ui-frame/1
+viewport: {w: 1200, h: 780}
+dpr: 2
+zoom: 1
+scrollbars: overlay
+theme: dark
+locale: en-US
+direction: ltr
+fonts: {status: ready, families: [Inter, IBM Plex Mono], source: bundled}
+motion: disabled
+data: seeded
+browser: Blood native Linux offscreen renderer
+reference: OpenCode desktop 32db84ebf43ebc1ff76cfed6befc461e0f50f9cd
+interactive: {viewport: {w: 960, h: 620}, dpr: 1, themes: [light, dark], native: Xvfb}

@@ -1,0 +1,246 @@
+/// OpenCode desktop palette and controls adapted to Blood UI from
+/// packages/desktop/{apps/desktop/assets/theme.json,crates/opencode-ui/src/palette.rs}
+/// at 32db84ebf43ebc1ff76cfed6befc461e0f50f9cd. See desktop/licenses/OpenCode.txt.
+namespace desktop
+
+@derive(Copy)
+struct Palette {
+    dark: bool
+    bg: ui.Color
+    deep: ui.Color
+    hover: ui.Color
+    pressed: ui.Color
+    active: ui.Color
+    ring: ui.Color
+    scrim: ui.Color
+    surface: ui.Color
+    selected: ui.Color
+    fg: ui.Color
+    faint: ui.Color
+    muted: ui.Color
+    edge: ui.Color
+    blue: ui.Color
+    accent: ui.Color
+    ok: ui.Color
+    warn: ui.Color
+}
+
+fn theme(dark: bool) -> Palette {
+    let light = ui.Color.from_rgb(0xfafafa, 1.0)
+    let ink = ui.Color.from_rgb(0x161616, 1.0)
+    Palette {
+        dark,
+        deep: if dark { ui.Color.from_rgb(0x080808, 1.0) } else { light }
+        // Rune blends its overlays in sRGB. Blood blends in linear light,
+        // so resolve against the intended background before submitting.
+        hover: ui.Color.from_rgb(if dark { 0x171717 } else { 0xf0f0f0 }, 1.0)
+        pressed: ui.Color.from_rgb(if dark { 0x212121 } else { 0xe6e6e6 }, 1.0)
+        active: ui.Color.from_rgb(if dark { 0x212121 } else { 0xf0f0f0 }, 1.0)
+        ring: ui.Color.from_rgb(if dark { 0x303030 } else { 0xdcdcdc }, 1.0)
+        scrim: ui.Color.from_rgb(0x000000, if dark { 0.60 } else { 0.40 })
+        bg: if dark { ink } else { ui.Color.from_rgb(0xffffff, 1.0) }
+        surface: if dark { ui.Color.from_rgb(0x242424, 1.0) } else { light }
+        selected: ui.Color.from_rgb(if dark { 0x2e2e2e } else { 0xf2f2f2 }, 1.0)
+        fg: if dark { light } else { ink }
+        faint: ui.Color.from_rgb(0x808080, 1.0)
+        muted: ui.Color.from_rgb(if dark { 0xaeaeae } else { 0x5c5c5c }, 1.0)
+        edge: ui.Color.from_rgb(if dark { 0x2d2d2d } else { 0xe5e5e5 }, 1.0)
+        blue: ui.Color.from_rgb(0x3b5cf6, 1.0)
+        accent: ui.Color.from_rgb(if dark { 0xa2bcff } else { 0x3b5cf6 }, 1.0)
+        ok: ui.Color.from_rgb(if dark { 0x6bd586 } else { 0x198b43 }, 1.0)
+        warn: ui.Color.from_rgb(if dark { 0xf2cf76 } else { 0xcb9f34 }, 1.0)
+    }
+}
+
+fn label(mut v: ui.View<Msg>, key: str, s: str, color: ui.Color, pt: f32, fill: bool = false, face: u8 = 16u8) {
+    v.text_box(key, s, if fill { .Fill } else { .Hug }, .Hug, v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) }))
+}
+
+fn pad(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key, .Fixed { pt: 1.0 }, .Fixed { pt: h }) }
+
+fn rule(mut v: ui.View<Msg>, key: str, c: ui.Color) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c) }) })
+}
+
+priv fn stroke(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, xx: f32, yy: f32) {
+    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(xx, yy), st)
+}
+
+priv fn outline(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, xx: f32, yy: f32) {
+    stroke(mut c, st, x, y, xx, y)
+    stroke(mut c, st, xx, y, xx, yy)
+    stroke(mut c, st, xx, yy, x, yy)
+    stroke(mut c, st, x, yy, x, y)
+}
+
+/// Small fixed-grid line icons keep the same weight on X11 and macOS.
+fn glyph(mut v: ui.View<Msg>, key: str, name: str, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.35, ink: color }
+        let center = ui.canvas.Pt.new(8.0, 8.0)
+        match name {
+            "edit" => {
+                stroke(mut c, st, 2.0, 3.0, 8.0, 3.0)
+                stroke(mut c, st, 2.0, 3.0, 2.0, 14.0)
+                stroke(mut c, st, 2.0, 14.0, 13.0, 14.0)
+                stroke(mut c, st, 13.0, 14.0, 13.0, 8.0)
+                stroke(mut c, st, 6.0, 10.0, 7.0, 7.0)
+                stroke(mut c, st, 7.0, 7.0, 12.5, 1.5)
+                stroke(mut c, st, 12.5, 1.5, 14.5, 3.5)
+                stroke(mut c, st, 14.5, 3.5, 9.0, 9.0)
+                stroke(mut c, st, 9.0, 9.0, 6.0, 10.0)
+            }
+            "menu" => { for y in [4.5f32, 8.0f32, 11.5f32] { stroke(mut c, st, 2.0, y, 14.0, y) } }
+            "list" => {
+                for y in [4.5f32, 8.0f32, 11.5f32] { stroke(mut c, st, 1.5, y, 4.0, y); stroke(mut c, st, 6.0, y, 14.0, y) }
+            }
+            "chat" => {
+                stroke(mut c, st, 2.0, 2.5, 14.0, 2.5)
+                stroke(mut c, st, 14.0, 2.5, 14.0, 11.0)
+                stroke(mut c, st, 14.0, 11.0, 6.0, 11.0)
+                stroke(mut c, st, 6.0, 11.0, 2.0, 14.0)
+                stroke(mut c, st, 2.0, 14.0, 2.0, 2.5)
+            }
+            "file" => {
+                outline(mut c, st, 3.5, 1.5, 12.5, 14.5)
+                stroke(mut c, st, 6.0, 6.5, 10.0, 6.5)
+                stroke(mut c, st, 6.0, 9.5, 9.0, 9.5)
+            }
+            "terminal" => {
+                stroke(mut c, st, 2.5, 3.0, 7.0, 7.5)
+                stroke(mut c, st, 7.0, 7.5, 2.5, 12.0)
+                stroke(mut c, st, 8.0, 12.0, 14.0, 12.0)
+            }
+            "globe" => {
+                c.arc(center, 6.2, 0.0, 6.2832, st)
+                stroke(mut c, st, 2.0, 8.0, 14.0, 8.0)
+                for x in [3.0f32, 13.0f32] {
+                    c.quad_bezier(ui.canvas.Pt.new(8.0, 1.8), ui.canvas.Pt.new(x, 8.0), ui.canvas.Pt.new(8.0, 14.2), st)
+                }
+            }
+            "folder" => {
+                stroke(mut c, st, 1.5, 3.0, 6.0, 3.0)
+                stroke(mut c, st, 6.0, 3.0, 8.0, 5.0)
+                stroke(mut c, st, 8.0, 5.0, 14.5, 5.0)
+                stroke(mut c, st, 14.5, 5.0, 14.5, 13.0)
+                stroke(mut c, st, 14.5, 13.0, 1.5, 13.0)
+                stroke(mut c, st, 1.5, 13.0, 1.5, 3.0)
+            }
+            "plus" => { stroke(mut c, st, 8.0, 2.0, 8.0, 14.0); stroke(mut c, st, 2.0, 8.0, 14.0, 8.0) }
+            "x" => { stroke(mut c, st, 3.5, 3.5, 12.5, 12.5); stroke(mut c, st, 3.5, 12.5, 12.5, 3.5) }
+            "right" => { stroke(mut c, st, 6.0, 4.0, 10.0, 8.0); stroke(mut c, st, 10.0, 8.0, 6.0, 12.0) }
+            "down" => { stroke(mut c, st, 4.0, 6.0, 8.0, 10.0); stroke(mut c, st, 8.0, 10.0, 12.0, 6.0) }
+            "send" => {
+                stroke(mut c, st, 8.0, 2.0, 8.0, 14.0)
+                stroke(mut c, st, 8.0, 2.0, 2.0, 8.0)
+                stroke(mut c, st, 8.0, 2.0, 14.0, 8.0)
+            }
+            "sidebar" => { outline(mut c, st, 1.5, 2.5, 14.5, 13.5); stroke(mut c, st, 6.0, 3.0, 6.0, 13.0) }
+            "stack" => { outline(mut c, st, 1.5, 2.5, 14.5, 13.5); stroke(mut c, st, 2.0, 8.0, 14.0, 8.0) }
+            "group" => {
+                for x in [2.0f32, 9.0f32] { for y in [2.0f32, 9.0f32] { outline(mut c, st, x, y, x + 5.0, y + 5.0) } }
+            }
+            "full" => {
+                for x in [2.0f32, 14.0f32] {
+                    for y in [2.0f32, 14.0f32] {
+                        stroke(mut c, st, x, y, x * 0.4 + 4.8, y)
+                        stroke(mut c, st, x, y, x, y * 0.4 + 4.8)
+                    }
+                }
+            }
+            "reload" => {
+                c.arc(center, 5.8, -1.1, 4.1, st)
+                stroke(mut c, st, 10.0, 1.0, 10.0, 5.0)
+                stroke(mut c, st, 10.0, 5.0, 14.0, 5.0)
+            }
+            "history" => {
+                c.arc(center, 5.8, -2.7, 3.5, st)
+                stroke(mut c, st, 8.0, 4.5, 8.0, 8.0)
+                stroke(mut c, st, 8.0, 8.0, 11.0, 9.5)
+            }
+            "sun" => {
+                c.arc(center, 3.0, 0.0, 6.2832, st)
+                for x in [3.0f32, 8.0f32, 13.0f32] { for y in [3.0f32, 8.0f32, 13.0f32] {
+                    if x != 8.0 || y != 8.0 { stroke(mut c, st, x, y, x * 0.76 + 1.92, y * 0.76 + 1.92) }
+                } }
+            }
+            "search" => { c.arc(ui.canvas.Pt.new(6.7, 6.7), 4.8, 0.0, 6.2832, st); stroke(mut c, st, 10.1, 10.1, 14.0, 14.0) }
+            "camera" => { outline(mut c, st, 1.5, 4.5, 14.5, 13.5); c.arc(ui.canvas.Pt.new(8.0, 9.0), 2.5, 0.0, 6.2832, st); stroke(mut c, st, 5.0, 2.0, 11.0, 2.0) }
+            "stop" => outline(mut c, st, 3.0, 3.0, 13.0, 13.0)
+            "online" | "dot" => c.arc(center, 1.8, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 3.4, ink: color })
+            _ => { for x in [3.0f32, 8.0f32, 13.0f32] { stroke(mut c, ui.canvas.StrokeStyle { width: 2.2, ink: color }, x, 7.0, x, 9.0) } }
+        }
+    }
+}
+
+/// Blood 0.0.20 draws its built-in focus border at 1.5 pt with a 3.5 pt
+/// outset and 80% text ink. A separate inset shape keeps this keyboard-only
+/// contour against the field edge without fading the label, fill or caret.
+fn focus_shape(mut v: ui.View<Msg>, owner: ui.Id, t: Palette, radius: f32) {
+    v.col("focus", ui.Box.fill().with_pad_all(2.5)) { mut v =>
+        let style = v.style(ui.Style {
+            focus_for: owner, radius: radius - 2.5
+            opacity: if t.dark { 0.17 } else { 0.65 }
+        })
+        v.rect("shape", ui.Box.fill().with_style(style))
+        v.decorative()
+    }
+}
+
+fn icon_button(mut v: ui.View<Msg>, key: str, icon: str, name: str, t: Palette, move msg: Msg) {
+    v.stack(key, ui.Box.fixed(28.0, 28.0)) { mut v =>
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), radius: 6.0, hover_bg: .Some(t.hover), pressed_bg: .Some(t.pressed), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.button_box("hit", name, .Fill, .Fill, hit, move msg)
+        let ctrl = v.scope_id().child("hit")
+        focus_shape(mut v, ctrl, t, 6.0)
+        v.col("ink", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            glyph(mut v, "icon", icon, t.faint)
+        }
+    }
+}
+
+fn button(mut v: ui.View<Msg>, key: str, name: str, w: f32, t: Palette, move msg: Msg, primary: bool = false) {
+    v.stack(key, ui.Box.fixed(w, 30.0)) { mut v =>
+        let style = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), radius: 6.0
+            bg: .Some(if primary { t.blue } else { t.selected }), hover_bg: .Some(if primary { ui.Color.from_rgb(0x496afe, 1.0) } else { t.edge })
+            pad: ui.Insets.zero()
+        })
+        v.button_box("hit", name, .Fill, .Fill, style, move msg)
+        let ctrl = v.scope_id().child("hit")
+        focus_shape(mut v, ctrl, t, 6.0)
+        v.col("ink", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            label(mut v, "text", name, if primary { ui.Color.from_rgb(0xffffff, 1.0) } else { t.fg }, 13.0)
+        }
+    }
+}
+
+fn item(mut v: ui.View<Msg>, key: str, icon: str, name: str, hint: str, t: Palette, active: bool, move msg: Msg, h: f32 = 32.0, row_id: u64 = 0, quiet: bool = false) {
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+        let owner = v.scope_id().child("hit")
+        let over = v.is_hovered(owner)
+        let ink = if over || active { t.fg } else if quiet { t.faint } else if row_id != 0 { t.muted } else { t.fg }
+        let chosen = if row_id != 0 { t.active } else { t.selected }
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), radius: 6.0, bg: .Some(if active { chosen } else { ui.Color.clear() }), hover_bg: .Some(if active { chosen } else { t.hover }), pressed_bg: .Some(t.pressed), pad: ui.Insets.zero() })
+        v.button_box("hit", name, .Fill, .Fill, hit, move msg)
+        if row_id != 0 {
+            v.on_key(.F { n: 10u8 }, ui.Mods { shift: true }, .Menu(row_id))
+            v.on_key(.Down, ui.Mods {}, .Cycle(1))
+            v.on_key(.Up, ui.Mods {}, .Cycle(-1))
+            v.on_drag { ev =>
+                if ev.kind == .End && (ev.dx > 6.0 || ev.dx < -6.0 || ev.dy > 6.0 || ev.dy < -6.0) {
+                    .Some(Msg.Drag { id: row_id, x: ev.x, y: ev.y })
+                } else if ev.kind == .End { .Some(Msg.Do(.Visit(row_id))) } else { .None }
+            }
+        }
+        focus_shape(mut v, owner, t, 6.0)
+        v.row("ink", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
+            v.decorative()
+            if icon != "" { glyph(mut v, "icon", icon, if icon == "online" { t.ok } else if icon == "dot" { t.warn } else if quiet { ink } else { t.muted }) }
+            label(mut v, "text", name, ink, 13.0, true)
+            if hint != "" && (!quiet || over) { label(mut v, "hint", hint, t.muted, 12.0) }
+        }
+    }
+}

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Installed next to the executable by scripts/package-linux.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -n "${DISPLAY:-}" ]; then unset WAYLAND_DISPLAY; fi
+exec "$root/bloodos" "$@"

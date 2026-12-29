@@ -1,0 +1,14 @@
+schema: ui-tokens/1
+colors:
+  ground: {dark: '#080808', light: '#fafafa'}
+  panel: {dark: '#161616', light: '#ffffff'}
+  border: {dark: '#303030', light: '#dcdcdc'}
+  muted: {dark: '#aeaeae', light: '#5c5c5c'}
+  active: {dark: '#212121', light: '#f0f0f0'}
+  hover: {dark: '#171717', light: '#f0f0f0'}
+type:
+  body: {family: Inter, weight: 440, size: 13}
+  title: {family: Inter, weight: 530}
+  mono: {family: IBM Plex Mono}
+space: {outer: 8, pane_gap: 8, action_gap: 3, section_gap: 20}
+radius: {panel: 10, action: 6}

@@ -1,0 +1,16 @@
+schema: ui-layout-spec/1
+meta:
+  surface: shell
+  state: default
+  viewport: {w: 1280, h: 820}
+  dpr: 2
+  source: target
+  method: native
+  confidence: mixed
+  evidence: [apps/desktop/src/shell/view/mod.rs, apps/desktop/src/shell/view/sidebar.rs, apps/desktop/src/shell/view/sidebar/section_head.rs, crates/opencode-ui/src/style.rs, apps/desktop/assets/theme.json]
+nodes:
+  - {key: root, parent: null, role: main, order: 0, bounds: {x: 0, y: 0, w: 1280, h: 820}, fill: '#080808'}
+  - {key: sidebar, parent: root, role: navigation, order: 0, bounds: {x: 0, y: 0, w: 240, h: 820}, fill: '#080808'}
+  - {key: actions, parent: sidebar, role: button, order: 0, bounds: {x: 11, y: 50, w: 226, h: 28}, radius: 6, pad_x: 8, gap: 8}
+  - {key: panel, parent: root, role: region, order: 1, bounds: {x: 248, y: 8, w: 1024, h: 804}, radius: 10, fill: '#161616'}
+  - {key: header, parent: panel, role: heading, order: 0, bounds: {x: 248, y: 8, w: 1024, h: 48}}

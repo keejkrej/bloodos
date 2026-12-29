@@ -1,0 +1,13 @@
+schema: ui-states/1
+states:
+  action:
+    default: {fill: ground}
+    hover: {fill: hover}
+    selected: {fill: active}
+  panel:
+    default: {inset: 8}
+    tiled: {gap: 8}
+  address:
+    focus: {dark: '#686868', light: '#b5b5b5', outline_pt: 1}
+  fullscreen:
+    default: {sidebar: hidden}

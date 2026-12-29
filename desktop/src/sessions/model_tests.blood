@@ -1,0 +1,138 @@
+namespace desktop.sessions
+
+priv fn count(m: Model, kind: Kind) -> u64 {
+    let n: u64 = 0
+    for r in m.rows { if r.open && r.kind == kind { n += 1 } }
+    n
+}
+
+test "ten chats in two windows are ten independent sessions through regroup and reattach" {
+    let m = Model {}
+    for i in 0..10u64 {
+        let id = add(mut m, .Chat, "Chat $i", false)
+        assert id == i + 1
+        if i >= 5 { move_to_window(mut m, id, 2) }
+    }
+    assert count(m, .Chat) == 10
+    for i in 0..10u64 {
+        assert m.rows[i].window == (if i < 5 { 1u64 } else { 2u64 })
+        assert m.rows[i].title == "Chat $i"
+    }
+    tile(mut m, 1, false)
+    assert !is_split(m)
+    move_to_window(mut m, 1, 2)
+    tile(mut m, 1, false)
+    assert is_split(m) && m.primary == 10 && m.secondary == 1
+    toggle_group(mut m, .Chat)
+    assert collapsed_group(m, .Chat) && count(m, .Chat) == 10
+    m.grouped = false
+    assert is_split(m) && m.active == 1
+    assert close(mut m, 1, false)
+    assert !is_split(m) && m.active == 10 && count(m, .Chat) == 9
+    select(mut m, 1)
+    assert m.active == 10
+    reopen(mut m, 1)
+    assert m.active == 1 && count(m, .Chat) == 10
+    assert m.next_id == 11 && m.rows.len() == 10
+}
+
+test "background browser never takes focus or changes collapsed headings" {
+    let m = Model {}
+    let edit = add(mut m, .Editor, "core.blood", false)
+    let term = add(mut m, .Terminal, "shell", false)
+    tile(mut m, edit, true)
+    resize(mut m, 0.6)
+    toggle_group(mut m, .Browser)
+    toggle_fullscreen(mut m)
+    let tab = add(mut m, .Browser, "localhost", true)
+    assert m.active == edit && m.primary == term && m.secondary == edit && m.ratio == 0.6
+    assert m.fullscreen && !is_split(m) && collapsed_group(m, .Browser)
+    assert count(m, .Browser) == 1
+    toggle_fullscreen(mut m)
+    select(mut m, tab)
+    assert !is_split(m) && m.active == tab
+    assert close(mut m, tab, false)
+    assert m.active == edit && is_split(m) && m.ratio == 0.6 && m.stacked
+    reopen(mut m, tab)
+    assert count(m, .Browser) == 0
+    let next = add(mut m, .Browser, "localhost", false)
+    assert next > tab && m.active == next && !collapsed_group(m, .Browser)
+}
+
+test "tile only on explicit request and retain parked pair when visiting another tab" {
+    let m = Model {}
+    let chat = add(mut m, .Chat, "chat", false)
+    let shell = add(mut m, .Terminal, "shell", false)
+    let page = add(mut m, .Browser, "localhost", false)
+    assert !is_split(m)
+    tile(mut m, shell, false)
+    assert is_split(m) && m.primary == page && m.secondary == shell
+    resize(mut m, 0.4)
+    select(mut m, chat)
+    assert m.active == chat && !is_split(m)
+    select(mut m, page)
+    assert is_split(m) && m.ratio == 0.4
+    toggle_focus(mut m)
+    assert !is_split(m)
+    toggle_fullscreen(mut m)
+    toggle_fullscreen(mut m)
+    assert m.focused && !is_split(m)
+    toggle_focus(mut m)
+    assert is_split(m) && m.primary == page && m.secondary == shell
+    select(mut m, shell)
+    untile(mut m)
+    assert m.active == shell && m.secondary == 0
+    select(mut m, page)
+    assert !is_split(m) && m.active == page
+}
+
+test "split ratios are constrained and preserve focused placement" {
+    let m = Model {}
+    let id = add(mut m, .Editor, "main", false)
+    let _ = add(mut m, .Terminal, "term", false)
+    tile(mut m, id, false)
+    select(mut m, m.primary)
+    tile(mut m, id, true)
+    resize(mut m, -5.0)
+    assert m.ratio == 0.1
+    resize(mut m, 2.0)
+    assert m.ratio == 0.9
+    assert is_split(m) && m.stacked && m.active == id
+}
+
+test "dirty close is atomic and never destroys an unrelated session" {
+    let m = Model {}
+    let term = add(mut m, .Terminal, "shell", false)
+    let file = add(mut m, .Editor, "foo", false)
+    tile(mut m, term, false)
+    set_dirty(mut m, file, true)
+    assert !close(mut m, file, false)
+    assert m.rows.len() == 2 && m.active == term && is_split(m)
+    assert close(mut m, file, true)
+    assert !is_split(m) && m.active == term && row_index(m, file) is .None
+    assert !close(mut m, file, true)
+    assert close(mut m, term, false)
+    assert m.active == 0 && m.primary == 0 && count(m, .Terminal) == 0
+    reopen(mut m, term)
+    assert m.active == term && count(m, .Terminal) == 1
+}
+
+test "stable ids survive reorder, rename, and stale actions" {
+    let m = Model {}
+    let a = add(mut m, .Chat, "a", false)
+    let b = add(mut m, .Editor, "b", false)
+    let c = add(mut m, .Browser, "c", false)
+    tile(mut m, a, false)
+    move_before(mut m, c, a)
+    assert m.rows[0].id == c && m.rows[1].id == a && m.rows[2].id == b
+    move_before(mut m, c, b)
+    assert m.rows[0].id == a && m.rows[1].id == c && m.rows[2].id == b
+    move_before(mut m, a, 0)
+    rename(mut m, a, "new")
+    assert m.rows[2].title == "new" && m.active == a && m.primary == c
+    select(mut m, 100)
+    tile(mut m, a, true)
+    tile(mut m, 100, true)
+    move_before(mut m, 100, b)
+    assert is_split(m) && !m.stacked && m.active == a
+}

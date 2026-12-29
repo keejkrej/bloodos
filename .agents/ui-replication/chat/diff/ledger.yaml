@@ -1,0 +1,7 @@
+entries:
+  - {field: composer.singleLineHeight, target: 89, actual: 89, unit: pt, status: matched}
+  - {field: composer.side, target: 12, actual: 12, unit: pt, status: matched}
+  - {field: composer.bottom, target: 12, actual: 12, unit: pt, status: matched}
+  - {field: draft.maxHeight, target: 180, actual: 168, unit: pt, status: open}
+  - {field: focus.contour, target: unknown, dark: '#5d5d5d', light: '#b7b7b7', status: open}
+  - {field: toolbar.content, target: model and attachment controls, actual: workspace and changes actions, status: open}

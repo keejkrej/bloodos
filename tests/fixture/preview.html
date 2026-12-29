@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Import contacts</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; background: #edf2f7; font: 15px sans-serif; color: #233344 }
+main { margin: 56px auto; width: min(680px, 90%) }
+h1 { margin: 16px 0 8px; letter-spacing: -1px }
+small { color: #546778; font-size: 13px }
+table { width: 100%; background: white; margin: 28px 0; border-radius: 12px; border-spacing: 0 }
+td, th { text-align: left; padding: 18px 24px; border-bottom: 1px solid #e8ebee }
+th { font-weight: normal; color: #526579; font-size: 13px }
+td:last-child { color: #20694f }
+button { padding: 12px 20px; background: #2457bd; color: white; border: 0; border-radius: 8px; font-weight: 600 }
+</style>
+<main>
+  <small>Contacts &nbsp; / &nbsp; Import</small>
+  <h1>Review your contacts</h1>
+  <small>contacts.csv &nbsp; · &nbsp; 3 rows &nbsp; · &nbsp; No errors</small>
+  <table>
+    <tr><th>Name<th>Email<th>Status
+    <tr><td>June Park<td>june@example.com<td>Ready
+    <tr><td>Elena Fox<td>elena@example.com<td>Ready
+    <tr><td>Abel Torres<td>abel@example.com<td>Ready
+  </table>
+  <button onclick="document.body.style.background='#ddeee6'; this.textContent='Imported'">Import 3 contacts</button>
+</main>

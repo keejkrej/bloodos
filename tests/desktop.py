@@ -1,0 +1,348 @@
+"""Integration smoke for scripts/test-desktop. All keyboard input goes to its private X server."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess as sp
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+from PIL import Image, ImageGrab
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PROJECT, PROOF = map(Path, sys.argv[1:])
+STATE = Path(os.environ["BLOODOS_HOME"])
+SOURCE = PROJECT / "greeting.txt"
+MODULE = PROJECT / "preview.mjs"
+FIXTURE = Path(__file__).with_name("fixture")
+WIDTH, HEIGHT = 1200, 780
+
+
+def wait(label, condition, timeout=9):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = condition()
+        if result:
+            return result
+        time.sleep(0.10)
+    raise AssertionError(f"Timed out waiting for {label}")
+
+
+def x(*args, search=False):
+    p = sp.run(["xdotool", *map(str, args)], capture_output=True, timeout=4)
+    if p.returncode and not (search and p.returncode == 1):
+        raise AssertionError(f"xdotool {args}: {p.stderr.decode()}")
+    return p.stdout.decode().strip()
+
+
+def key(chord):
+    x("key", "--clearmodifiers", chord)
+
+
+def type_text(text):
+    x("type", "--clearmodifiers", "--delay", "18", "--", text)
+
+
+def check_clipboard(expected):
+    key("ctrl+a")
+    key("ctrl+c")
+    time.sleep(.2)
+    assert sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3) == expected
+
+
+def command(name):
+    key("ctrl+shift+p")
+    time.sleep(0.16)
+    type_text(name)
+    key("Return")
+    time.sleep(0.25)
+
+
+def windows():
+    # xdotool matches case-insensitively. Exclude the nested bloodos-web.py window.
+    return x("search", "--onlyvisible", "--name", "^BloodOS($| )", search=True).splitlines()
+
+
+def bounds(w):
+    info = sp.check_output(["xwininfo", "-id", w], text=True, timeout=3)
+    return tuple(int(re.search(k + r":\s+(-?\d+)", info)[1])
+                 for k in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height"))
+
+
+def screen(w):
+    left, top, width, height = bounds(w)
+    return ImageGrab.grab((left, top, left + width, top + height), xdisplay=os.environ["DISPLAY"])
+
+
+def evidence(w, name):
+    img = screen(w)
+    img.save(PROOF / f"{name}.png")
+    print("Captured", name)
+    return img
+
+
+def focus(w):
+    x("windowactivate", "--sync", w)
+    time.sleep(0.12)
+
+
+def screenshot_on_error():
+    ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).save(PROOF / "failure.png")
+
+
+def drag(w, sx, sy, dx, dy):
+    # Deliver a real X11 pointer grab and release outside the client window.
+    x("mousemove", "--window", w, sx, sy, "mousedown", "1")
+    for step in range(1, 13):
+        x("mousemove", "--window", w, sx + (dx - sx) * step // 12, sy + (dy - sy) * step // 12)
+        time.sleep(0.03)
+    x("mouseup", "1")
+    time.sleep(0.3)
+
+
+def children(pid):
+    for proc in Path(f"/proc/{pid}/task").glob("*/children"):
+        try:
+            yield from map(int, proc.read_text().split())
+        except FileNotFoundError:
+            pass
+
+
+def family(pid):
+    yield pid
+    for child in children(pid):
+        yield from family(child)
+
+
+def usage(pid):
+    groups = {"desktop": [pid], "host": [], "web": []}
+    for child in children(pid):
+        try:
+            cmd = Path(f"/proc/{child}/cmdline").read_bytes()
+        except FileNotFoundError:
+            continue
+        name = "host" if b"host/client.mjs" in cmd else "web"
+        groups[name].extend(family(child))
+    table = {}
+    for group, pids in groups.items():
+        stats = {}
+        for p in pids:
+            try:
+                f = Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[1].split()
+                kb = int(re.search(r"^Pss:\s+(\d+)", Path(f"/proc/{p}/smaps_rollup").read_text(), re.M)[1])
+                stats[p] = (int(f[11]) + int(f[12]), kb)
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                print("Excluded unavailable PID", p)
+        if stats:
+            table[group] = stats
+    return table
+
+
+def sample(pid, label, seconds=2):
+    baseline, start = usage(pid), time.monotonic()
+    time.sleep(seconds)
+    data = usage(pid)
+    elapsed = time.monotonic() - start
+    print(f"{label} after {elapsed:.1f} s")
+    for group, rows in data.items():
+        original = baseline.get(group, {})
+        ticks = sum(t - original[p][0] for p, (t, _) in rows.items() if p in original)
+        cpu = ticks * 100 / os.sysconf('SC_CLK_TCK') / elapsed
+        memory = sum(size for _, size in rows.values()) / 1024
+        print(f"  {group} ({len(rows)} PIDs): {memory:.1f} MiB PSS, {cpu:.2f}% of one core")
+
+
+class Preview(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write((FIXTURE / "preview.html").read_bytes())
+
+
+def scenario(pid, start, port):
+    first = wait("BloodOS window", lambda: next(iter(windows()), None))
+    focus(first)
+    wait("first rendered frame", lambda: screen(first).getextrema()[0][1] > 170)
+    print(f"Fresh launch to first displayed frame (single run): {time.monotonic() - start:.3f}s")
+    wait("connected local host", lambda: any(STATE.glob("workspaces/*/userdata/secrets/bloodos-operator.json")))
+    time.sleep(.5)
+    evidence(first, "01-home")
+    sample(pid, "Main screen")
+    key("ctrl+n")
+    time.sleep(0.2)
+    type_text("Inspect the parser")
+    key("shift+Return")
+    type_text("Check its row limit")
+    check_clipboard(b"Inspect the parser\nCheck its row limit")
+    type_text("Check the CSV import")
+    key("Return")
+    fixture = Path.home() / "stand-in.log"
+    wait("offline stand-in response", lambda: fixture.exists() and
+         "The stand-in ran its command (one two)." in fixture.read_text(), timeout=20)
+    time.sleep(0.5)
+    evidence(first, "02-chat")
+    # On Xvfb, xdotool resolves the symbol F11 as Alt+F11. Use its X keycode.
+    key(95)
+    wait("full screen", lambda: bounds(first)[2:] == (1700, 1060))
+    evidence(first, "02-chat-fullscreen")
+    key(95)
+    wait("restored size", lambda: bounds(first)[2:] == (WIDTH, HEIGHT))
+    key("ctrl+shift+t")
+    time.sleep(0.9)
+    type_text("node check.mjs && touch verified")
+    key("Return")
+    wait("PTY command in the selected checkout", (PROJECT / "verified").exists)
+    time.sleep(.25)
+    evidence(first, "03-pty")
+    command("open file")
+    time.sleep(0.2)
+    type_text(MODULE.name)
+    time.sleep(0.4)
+    key("Return")
+    time.sleep(0.5)
+    key("ctrl+Home")
+    key("shift+End")
+    type_text("const PREVIEW_LIMIT = 50")
+    time.sleep(0.25)
+    sidebar = (0, 150, 236, 560)
+    before = evidence(first, "04-editor").crop(sidebar)
+    command("ungroup")
+    assert evidence(first, "05-ungrouped").crop(sidebar) != before, "Sidebar did not ungroup"
+    command("group by app")
+    grouped = evidence(first, "06-grouped")
+    assert grouped.crop(sidebar) == before, "Grouping did not restore the rows"
+    command("tile right")
+    split = evidence(first, "06-split")
+    seam = (720, 500)
+    assert grouped.getpixel(seam) != split.getpixel(seam), "Missing split divider"
+    command("remove split")
+    original = (FIXTURE / MODULE.name).read_text()
+    assert MODULE.read_text() == original, "Dirty draft leaked to disk"
+    sample(pid, "Before browser")
+    # Tear-off a session, switch workspace, then save that same draft.
+    drag(first, 80, 313, WIDTH + 85, 270)
+    second = wait("second native window", lambda: next((w for w in windows() if w != first), None))
+    focus(second)
+    assert set(windows()) == {first, second}
+    evidence(second, "07-torn")
+    ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).save(PROOF / "07-windows.png")
+    command("new workspace")
+    other = wait("a second workspace", lambda: next((w for w in windows() if w not in [first, second]), None))
+    focus(other)
+    wait("inactive workspace hidden", lambda: windows() == [other])
+    evidence(other, "08-workspace")
+    command("switch to workspace 1")
+    wait("original pair of windows", lambda: set(windows()) == {first, second})
+    focus(second)
+    evidence(second, "09-restored")
+    key("ctrl+s")
+    wait("saved draft after tear-off", lambda: MODULE.read_text() == original.replace("25", "50"))
+    x("mousemove", "--window", second, 405, 151, "click", 1)
+    check_clipboard(MODULE.read_bytes())
+    key("ctrl+t")
+    time.sleep(0.3)
+    type_text(f"http://127.0.0.1:{port}/")
+    start = time.monotonic()
+    key("Return")
+    wait("local WebView", lambda: screen(second).getpixel((850, 600)) == (237, 242, 247))
+    print(f"Preview enter-to-paint: {time.monotonic() - start:.3f}s")
+    evidence(second, "10-browser")
+    sample(pid, "With browser")
+    command("save screenshot")
+    key("ctrl+a")
+    capture = PROJECT / "capture.png"
+    type_text(str(capture))
+    key("Return")
+    wait("window capture", lambda: capture.exists() and capture.stat().st_size > 100)
+    time.sleep(0.2)
+    with Image.open(capture) as png:
+        assert png.size == (WIDTH, HEIGHT) and png.getpixel((850, 600))[:3] == (237, 242, 247)
+    shutil.copyfile(capture, PROOF / "11-window-capture.png")
+    # This click changes DOM state. A reload during transfer would lose it.
+    x("mousemove", "--window", second, 446, 553, "click", 1)
+    imported = (221, 238, 230)
+    wait("preview button", lambda: screen(second).getpixel((850, 600)) == imported)
+    drag(second, 80, 375, WIDTH + 85, 270)
+    third = wait("detached WebView", lambda: next((w for w in windows() if w not in [first, second]), None))
+    focus(third)
+    wait("preserved browser state", lambda: screen(third).getpixel((850, 600)) == imported)
+    evidence(third, "12-browser-detached")
+    # Keep one strip of the browser visible while focusing the other window.
+    x("windowmove", third, 0, 0)
+    x("windowmove", first, 495, 0)
+    focus(first)
+    assert screen(third).getpixel((340, 620)) == imported
+    key("ctrl+shift+p")
+    time.sleep(.4)
+    assert screen(third).getpixel((340, 620)) == imported, "Another window's palette hid the browser"
+    key("Escape")
+    focus(third)
+    x("key", "alt+F4")
+    wait("browser window closed", lambda: set(windows()) == {first, second})
+    focus(first)
+    wait("rejoined browser state", lambda: screen(first).getpixel((850, 600)) == imported)
+    evidence(first, "13-browser-returned")
+    key("ctrl+w")
+    wait("closed browser tab", lambda: screen(first).getpixel((850, 600)) != imported)
+    time.sleep(.5)
+    sample(pid, "Closed browser")
+
+
+def stop_service():
+    # The host intentionally outlives the client. Only stop a process belonging
+    # to this test's private workspace and verified binary.
+    for path in STATE.glob("workspaces/*/userdata/server-runtime.json"):
+        pid = json.loads(path.read_text())["pid"]
+        try:
+            binary = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            if binary == str((ROOT / "out/bloodcode").resolve()):
+                args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                if os.fsencode(path.parent.parent) in args:
+                    os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, FileNotFoundError):
+            pass
+
+
+def main(scenario=scenario, preview=Preview):
+    if PROJECT.parent != Path.home().parent or not PROJECT.parent.name.startswith("bloodos-test."):
+        raise SystemExit("Run scripts/test-desktop in an isolated desktop.")
+    SOURCE.write_text("Hello\n")
+    for module in FIXTURE.glob("*.mjs"):
+        shutil.copyfile(module, PROJECT / module.name)
+    commit = ["-c", "user.name=Smoke", "-c", "user.email=smoke@example.invalid", "commit", "-qm", "Fixture"]
+    for args in (["init", "-q"], ["add", "."], commit):
+        sp.run(["git", *args], cwd=PROJECT, check=True)
+    with HTTPServer(("127.0.0.1", 0), preview) as web, (PROOF / "log").open("w") as log:
+        Thread(target=web.serve_forever, daemon=True).start()
+        wm = sp.Popen(["openbox", "--sm-disable"], stdout=log, stderr=log)
+        app = None
+        try:
+            time.sleep(0.4)
+            start = time.monotonic()
+            app = sp.Popen([ROOT / "scripts/run", "--workspace", PROJECT], cwd=PROJECT, stdout=log, stderr=log)
+            scenario(app.pid, start, web.server_port)
+        except Exception:
+            screenshot_on_error()
+            raise
+        finally:
+            if app:
+                app.terminate()
+                try:
+                    app.wait(timeout=5)
+                except sp.TimeoutExpired:
+                    app.kill()
+                    app.wait()
+            stop_service()
+            wm.terminate()
+            wm.wait(timeout=5)
+    print("PASS desktop smoke")
+
+
+if __name__ == "__main__":
+    main()

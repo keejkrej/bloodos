@@ -1,0 +1,11 @@
+schema: ui-frame/1
+viewport: {w: 720, h: 420}
+dpr: 1
+zoom: 1
+scrollbars: overlay
+theme: dark
+locale: en-US
+direction: ltr
+fonts: {status: unknown, families: [Inter, IBM Plex Mono], source: bundled}
+motion: disabled
+data: src/demo.blood

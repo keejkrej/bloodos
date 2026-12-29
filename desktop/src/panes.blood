@@ -1,0 +1,69 @@
+namespace desktop
+
+fn pane(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
+    let id = b.id
+    let inset: f32 = if p.fullscreen { 0.0 } else { HEADER }
+    let style = v.style(ui.Style {
+        clip_children: true, bg: .Some(t.bg), radius: if p.fullscreen { 0.0 } else { 10.0 }
+        border: .Some(t.ring), border_w: if p.fullscreen { 0.0 } else { a.hairline }
+        shadow_blur: 4.0, shadow_dy: 2.0, shadow_alpha: if a.dark { 0.3 } else { 0.04 }
+    })
+    v.col("pane-$id", ui.Box.fixed(b.w, b.h + inset).with_style(style)) { mut v =>
+        if !p.fullscreen { header(a, p, b, t, mut v) }
+        if id == 0 { welcome(a, p, b, t, mut v) }
+        else if a.file(id) is .Some(i) {
+            v.scope("file", |move m: desktop.editor.Msg| -> Msg { .Editor { id, msg: move m } }) { mut v =>
+                desktop.editor.draw_in(a.files[i].buffer, mut v, a.dark, b.w, b.h)
+            }
+        } else if a.term(id) is .Some(i) {
+            if a.terms[i].ended {
+                v.row("ended", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+                    label(mut v, "text", "Process exited", t.muted, 13.0, true)
+                    button(mut v, "new", "New terminal", 110.0, t, .Do(.Start(.Terminal)))
+                }
+            }
+            v.scope("pty", |move m: desktop.terminal.Msg| -> Msg { .Terminal { id, msg: move m } }) { mut v =>
+                desktop.terminal.draw(a.terms[i].pane, mut v, a.dark)
+            }
+        } else if a.chat(id) is .Some(i) {
+            chat_pane(a, b, a.chats[i], t, mut v)
+        } else if a.page(id) is .Some(i) {
+            browser_pane(a, b, a.pages[i], t, mut v)
+        }
+    }
+}
+
+priv fn browser_pane(a: App, b: Placement, page: Web, t: Palette, mut v: ui.View<Msg>) {
+    let id = b.id
+    v.row("nav", ui.Box { w: .Fill, h: .Fixed { pt: NAV_H }, gap: 6.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0), bg: .Some(t.surface) }) }) { mut v =>
+        if page.live { icon_button(mut v, "reload", "reload", "Reload", t, .WebReload(id)) }
+        else { glyph(mut v, "web", "globe", t.muted) }
+        let st = v.style(ui.Style { font: ui.Font.sized(13.0, 16u8), color: .Some(if page.location.value == "" { t.muted } else { t.fg }), bg: .Some(t.bg), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0) })
+        v.stack("address-box", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 } }) { mut v =>
+            let owner = v.scope_id().child("address")
+            focus_shape(mut v, owner, t, 7.0)
+            v.text_field("address", "Enter a URL", page.location, ui.FieldSpec { w: .Fill, h: .Fill, style: st }, { move ch => Msg.WebInput { id, change: ch } })
+            v.on_key(.Enter, ui.Mods {}, .WebGo(id))
+        }
+        icon_button(mut v, "open", "right", "Navigate", t, .WebGo(id))
+        let status = control_label(a, id)
+        if status != "" {
+            label(mut v, "control", status, t.warn, 12.0)
+            button(mut v, "pause", if status == "Paused" { "Resume" } else { "Pause" }, 66.0, t, .ToggleControl(id))
+            button(mut v, "stop", "Revoke", 64.0, t, .Revoke(id))
+        }
+    }
+    v.col("page", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        if page.error != "" {
+            label(mut v, "oops", "Unable to load this page", t.fg, 16.0)
+            label(mut v, "why", page.error, t.muted, 13.0)
+            button(mut v, "retry", "Try again", 92.0, t, .WebGo(id))
+        } else if page.loading {
+            label(mut v, "loading", "Loading…", t.muted, 13.0)
+        } else if !page.live {
+            glyph(mut v, "icon", "globe", t.muted)
+            label(mut v, "title", "New tab", t.fg, 18.0)
+            label(mut v, "hint", "Enter an address above to open a page.", t.muted, 13.0)
+        }
+    }
+}

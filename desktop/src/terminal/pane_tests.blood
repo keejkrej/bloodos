@@ -1,0 +1,74 @@
+namespace desktop.terminal
+
+priv fn screen(t: Pane) -> str {
+    let text = ""
+    for row in t.body.snap.rows {
+        for run in row.runs { text.push(run.text) }
+        text.push("\n")
+    }
+    text
+}
+
+priv fn event(move kind: ui.InputKind, mods: ui.Mods = ui.Mods {}) -> Msg {
+    .Input(ui.InputEvent { kind, x: 16.0, y: 12.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 }, mods, time_ns: 1_000_000 })
+}
+
+priv fn send(mut t: Pane, move e: Msg) -> Action {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut t, move e, mut cmds)
+}
+
+test "resize uses padded grid cells and a theme change alone never resizes the PTY" {
+    let t = open()
+    assert resize(mut t, 600.0, 296.0, true) is .Resize { cols: 72, rows: 14 }
+    assert resize(mut t, 600.0, 296.0, false) is .None
+    assert t.body.theme_kind() is .Light
+    assert resize(mut t, 24.0, 12.0, true) is .None
+    assert resize(mut t, 664.0, 496.0, true) is .Resize { cols: 80, rows: 24 }
+}
+
+test "only new output produces VT query replies and no output can access the clipboard" {
+    let t = open()
+    feed(mut t, "old\x1b[6n", false)
+    assert take_reply(mut t) == "\x1b[1;4R"
+    assert take_reply(mut t) == ""
+    feed(mut t, "new\x1b[6n", true)
+    assert screen(t).contains("new") && !screen(t).contains("old")
+    assert take_reply(mut t) == ""
+    feed(mut t, "\x1b]52;c;aGVsbG8=\x07\x1b[3", false)
+    feed(mut t, "1mred\x1b[0m", false)
+    assert screen(t).contains("red") && take_reply(mut t) == ""
+}
+
+test "terminal translates keyboard input and leaves global shortcuts for the shell" {
+    let t = open()
+    assert wants_focus(event(.Focus)) && !wants_focus(.Tick(100))
+    let _ = send(mut t, event(.Focus))
+    assert send(mut t, event(.Text { text: "echo ✓" })) is .Send { data: "echo ✓" }
+    assert send(mut t, event(.Key { key: .Enter, repeat: false })) is .Send { data: "\r" }
+    assert send(mut t, event(.Key { key: .Up, repeat: false })) is .Send { data: "\x1b[A" }
+    let ctrl = if ui.terminal.HostPlatform.current() is .MacOs { ui.Mods { ctrl: true } } else { ui.Mods { cmd: true } }
+    assert send(mut t, event(.Key { key: .Char { ch: 'c' }, repeat: false }, ctrl)) is .Send { data: "\x03" }
+    let primary = ui.Mods { cmd: true, shift: true }
+    assert key_input(t, .Char { ch: 'p' }, primary, false) is .None
+    assert key_input(t, .F { n: 11 }, ui.Mods {}, false) is .None
+    assert send(mut t, event(.Key { key: .Char { ch: 'v' }, repeat: false }, primary)) is .Paste
+    assert paste(mut t, "hello\n") is .Send { data: "hello" }
+    feed(mut t, "\x1b[?2004h", false)
+    assert paste(mut t, "a\nb") is .Send { data: "\x1b[200~a\nb\x1b[201~" }
+}
+
+test "scrollback, selection and copy belong to exactly one terminal" {
+    let t = open()
+    let other = open()
+    let _ = send(mut t, event(.Focus))
+    for i in 0..50 { feed(mut t, "row $i\r\n", false) }
+    assert screen(t).contains("row 49") && !screen(other).contains("row 49")
+    let _ = send(mut t, event(.Wheel { dx: 0.0, dy: -400.0, precise: false }))
+    assert screen(t).contains("row 20\n") && !screen(t).contains("row 49")
+    let _ = send(mut t, event(.Down { button: .Left, clicks: 2 }))
+    let _ = send(mut t, event(.Up { button: .Left }))
+    let copy = ui.Mods { cmd: true, shift: !(ui.terminal.HostPlatform.current() is .MacOs) }
+    assert send(mut t, event(.Key { key: .Char { ch: 'c' }, repeat: false }, copy)) is .Copy { data: "row" }
+    assert other.body.selection is .None
+}

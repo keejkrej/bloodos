@@ -1,0 +1,6 @@
+schema: ui-tokens/1
+source: [packages/ui/src/theme/themes/oc-2.json, packages/desktop/apps/desktop/assets/theme.json, opencode-ui/src/palette.rs]
+color: {ground: '#151515', text: '#fafafa', faint: '#808080', keyword: '#f799c6', string: '#96e3a6', type: '#9e99f7', number: '#93e9f6', variable: '#ededed', plain: '#a0a0a0', punctuation: '#707070', comment: '#aeaeae'}
+typography:
+  code: {family: IBM Plex Mono, size: 13, lineHeight: 24, weight: 440}
+  name: {family: Inter, size: 13, lineHeight: 16, weight: 530}

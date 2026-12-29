@@ -1,0 +1,340 @@
+namespace desktop
+
+fn App.visit(mut a: App, id: u64) {
+    if a.window_of(id) != a.window { return }
+    desktop.sessions.select(mut a.sessions, id)
+    a.want_focus = true
+}
+
+fn App.attach(mut a: App, id: u64) {
+    if !a.connected { return }
+    if a.term(id) is .Some(i) {
+        let key = a.terms[i].key.clone()
+        if a.terms[i].ended { return }
+        let fresh = !a.terms[i].started
+        a.terms[i].started = true
+        let (cols, rows) = desktop.terminal.grid(a.terms[i].pane)
+        a.issue(id, Request { op: if fresh { "terminal.open" } else { "terminal.attach" }, session: key, cols, rows })
+    } else if a.chat(id) is .Some(i) {
+        if !a.chats[i].started { return }
+        a.chats[i].detached = false
+        let key = a.chats[i].key.clone()
+        a.issue(id, Request { op: "chat.attach", session: key })
+    } else if a.file(id) is .Some(i) {
+        let path = a.files[i].buffer.path.clone()
+        a.issue(id, Request { op: "file.read", path })
+    }
+}
+
+fn App.detach_idle(mut a: App, id: u64) {
+    let i = a.chat(id) ?? return
+    let row = desktop.sessions.row_index(a.sessions, id) ?? return
+    if a.sessions.rows[row].open || !a.chats[i].started || a.chats[i].detached || a.is_busy(id) { return }
+    control_stop(mut a, id)
+    a.chats[i].detached = true
+    if a.connected {
+        let session = a.chats[i].key.clone()
+        a.issue(id, Request { op: "chat.detach", session })
+    }
+}
+
+fn App.close(mut a: App, id: u64, discard: bool) {
+    if !desktop.sessions.close(mut a.sessions, id, discard) {
+        if a.file(id) is .Some(_) { a.target = id; a.show(.Dirty) }
+        return
+    }
+    control_close(mut a, id)
+    a.detach_idle(id)
+    if a.term(id) is .Some(i) && a.terms[i].started && !a.terms[i].ended && a.connected {
+        let key = a.terms[i].key.clone()
+        a.issue(id, Request { op: "terminal.detach", session: key })
+    }
+    if a.file(id) is .Some(i) {
+        desktop.editor.revoke(mut a.files[i].buffer)
+        let _ = a.files.remove(i) ?? return
+    }
+    if a.page(id) is .Some(i) {
+        if a.pages[i].live { a.effects.push(.WebClose(id)) }
+        let _ = a.pages.remove(i) ?? return
+    }
+    a.want_focus = true
+}
+
+fn App.navigate(mut a: App, id: u64) {
+    let i = a.page(id) ?? return
+    let url = a.pages[i].location.value.trim().clone()
+    if url == "" { return }
+    if !url.contains("://") { url = "https://$url" }
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        a.pages[i].error = "Use an HTTP or HTTPS address."
+        return
+    }
+    control_close(mut a, id)
+    a.pages[i].location.set(url)
+    a.pages[i].loading = true
+    a.pages[i].error = ""
+    a.effects.push(.WebOpen { id, url })
+}
+
+fn App.new_page(mut a: App, url: str) {
+    let id = desktop.sessions.add(mut a.sessions, .Browser, "New tab", false)
+    let tab = Web { id }
+    tab.location.set(url)
+    a.pages.push(move tab)
+    if url != "" { a.navigate(id) } else { a.want_focus = true }
+}
+
+fn App.start(mut a: App, kind: desktop.sessions.Kind) {
+    if kind == .Editor { a.show(.File); return }
+    if kind == .Browser { a.new_page(""); return }
+    let id = desktop.sessions.add(mut a.sessions, kind, app_label(kind), false)
+    let key = "${a.prefix}-$id"
+    if kind == .Chat {
+        a.chats.push(Chat { id, key })
+    } else {
+        desktop.sessions.rename(mut a.sessions, id, "Terminal $id")
+        a.terms.push(Term { id, key, pane: desktop.terminal.open() })
+        a.attach(id)
+    }
+    a.want_focus = true
+}
+
+fn App.show(mut a: App, modal: Panel) {
+    a.modal = modal
+    a.cursor = 0
+    a.query.set("")
+    if modal == .File { a.paths = []; a.issue(0, Request { op: "file.search" }) }
+    if modal == .SavePng { a.query.set("bloodos-${a.prefix}.png") }
+    a.want_focus = true
+}
+
+fn App.act(mut a: App, job: Job, mut cmds: ui.Cmds<Msg>) {
+    a.modal = .None
+    a.want_focus = true
+    match job {
+        .Start(kind) => a.start(kind)
+        .Visit(id) => a.visit(id)
+        .Restore(id) => { if a.window_of(id) != a.window { return }; desktop.sessions.reopen(mut a.sessions, id); a.visit(id); a.attach(id) }
+        .MoveWindow(win) => a.move_window(a.target, win)
+        .Workspace(win) => a.switch_workspace(win)
+        .Close(id) => a.close(id, false)
+        .End(id) => {
+            let i = a.term(id) ?? return
+            let key = a.terms[i].key.clone()
+            a.issue(id, Request { op: "terminal.close", session: key })
+        }
+        .Quit => a.quit(mut cmds)
+        .Group => a.sessions.grouped = !a.sessions.grouped
+        .Tile { id, stacked } => desktop.sessions.tile(mut a.sessions, id, stacked)
+        .Untile => desktop.sessions.untile(mut a.sessions)
+        .Focus => desktop.sessions.toggle_focus(mut a.sessions)
+        .Full => { desktop.sessions.toggle_fullscreen(mut a.sessions); cmds.fullscreen() }
+        .Sidebar => {
+            if a.sessions.fullscreen {
+                desktop.sessions.toggle_fullscreen(mut a.sessions)
+                cmds.fullscreen()
+                a.sidebar = true
+            } else { a.sidebar = !a.sidebar }
+        }
+        .Theme => a.dark = !a.dark
+        .Show(panel) => a.show(panel)
+        .Reconnect => a.effects.push(.Reconnect)
+        .Cancel => a.paste = ""
+    }
+}
+
+fn App.submit(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    if a.modal == .File {
+        let path = if a.cursor < a.paths.len() { a.paths[a.cursor].clone() } else { a.query.value.clone() }
+        if path != "" { a.modal = .None; a.read_path(path) }
+    } else if a.modal == .SavePng {
+        if a.query.value == "" { return }
+        a.modal = .None
+        a.effects.push(.Capture(Snapshot { window: a.window, path: a.query.value.clone() }))
+    } else {
+        let items = a.choices()
+        if a.cursor < items.len() { a.act(items[a.cursor].job, mut cmds) }
+    }
+}
+
+fn App.send_chat(mut a: App, id: u64) {
+    let i = a.chat(id) ?? return
+    if a.is_busy(id) || !a.connected || a.chats[i].draft.value.trim().is_empty() { return }
+    let text = a.chats[i].draft.value.clone()
+    if a.chats[i].messages.is_empty() { desktop.sessions.rename(mut a.sessions, id, short(ui.field_single_line(text), 60)) }
+    let key = a.chats[i].key.clone()
+    a.chats[i].started = true
+    a.chats[i].scroll = 0
+    a.chats[i].status = "running"
+    a.issue(id, Request { op: "chat.send", text, session: key })
+    a.want_focus = true
+}
+
+fn App.cycle(mut a: App, step: i32) {
+    let open: Vec<u64> = []
+    for r in a.sessions.rows { if r.open && r.window == a.window { open.push(r.id) } }
+    let n = open.len()
+    let i = open.find_index(|id| id == a.sessions.active) ?? return
+    a.visit(open[if step < 0 { (i + n - 1) % n } else { (i + 1) % n }])
+}
+
+/// A pane's focus follows its own view scope, including the tile slot.
+fn input_id(a: App, id: u64) -> ui.Id {
+    let root = ui.key("window").child("root")
+    if a.modal != .None { return root.child("dialog").child("at").child("panel").child("search").child("query") }
+    let p = layout(a)
+    let body = root.child("desktop").child("body")
+    let tiles = if p.second.id == 0 { body } else { body.child("tiles") }
+    let pane = tiles.child("pane-$id")
+    if a.term(id) is .Some(_) { return pane.child("pty").child("terminal") }
+    if a.file(id) is .Some(_) { return desktop.editor.focus_id(pane.child("file")) }
+    if a.page(id) is .Some(_) { return pane.child("nav").child("address-box").child("address") }
+    pane.child("column").child("composer").child("dock").child("draft")
+}
+
+fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Size { w, h } => { a.width = w; a.height = h }
+        .CloseWindow => a.close_window(mut cmds)
+        .News => a.news = true
+        .WebNews => a.web_news = true
+        .Clear => a.warning = ""
+        .Do(job) => a.act(job, mut cmds)
+        .Group(kind) => desktop.sessions.toggle_group(mut a.sessions, kind)
+        .Menu(id) => { a.target = id; a.show(.Row) }
+        .Choose(i) => { a.cursor = i; a.submit(mut cmds) }
+        .Query(ch) => {
+            let _ = a.query.apply_change(ch)
+            a.cursor = 0
+            if a.modal == .File {
+                let query = a.query.value.clone()
+                a.paths = []
+                a.issue(0, Request { op: "file.search", query })
+            }
+        }
+        .Dismiss => {
+            let control = a.modal == .Control
+            a.act(.Cancel, mut cmds)
+            if control { control_answer(mut a, false) }
+        }
+        .ControlLevel(level) => { a.modal = .None; a.want_focus = true; control_level(mut a, level) }
+        .ToggleControl(id) => control_toggle(mut a, id)
+        .CopyChat { id, index } => {
+            let i = a.chat(id) ?? return
+            if index < a.chats[i].messages.len() { a.effects.push(.Copy(a.chats[i].messages[index].text.clone())) }
+        }
+        .ChatScroll { id, offset } => { if a.chat(id) is .Some(i) { a.chats[i].scroll = offset } }
+        .InvokeControl { allow } => {
+            a.modal = .None
+            a.want_focus = true
+            control_answer(mut a, allow)
+        }
+        .Submit => a.submit(mut cmds)
+        .Step(delta) => {
+            let n = if a.modal == .File { a.paths.len() } else { a.choices().len() }
+            if n > 0 { a.cursor = if delta < 0 { (a.cursor + n - 1) % n } else { (a.cursor + 1) % n } }
+        }
+        .Cycle(step) => a.cycle(step)
+        .SideWidth(w) => a.side_w = std.num.clamp(w, 136.0, std.num.min(640.0, a.width - 400.0))
+        .Resize { x, y } => {
+            let p = layout(a)
+            let ratio = if a.sessions.stacked { (y - p.first.y) / (p.first.h + p.second.h) } else { (x - p.first.x) / (p.first.w + p.second.w) }
+            desktop.sessions.resize(mut a.sessions, ratio.to_f64())
+        }
+        .Drag { id, x, y } => {
+            let p = layout(a)
+            if a.drag_out(id, x, y) { return }
+            if x > p.side && y > p.top {
+                let stacked = y > a.height * 0.75
+                desktop.sessions.tile(mut a.sessions, id, stacked)
+            }
+        }
+        .ApproveClose(save) => {
+            let id = a.target
+            a.modal = .None
+            if !save { a.close(id, true) }
+            else if a.file(id) is .Some(i) && desktop.editor.begin_save(mut a.files[i].buffer) { a.write(id, true) }
+        }
+        .ConfirmPaste => {
+            let data = a.paste.clone()
+            let id = a.target
+            a.modal = .None
+            a.paste = ""
+            a.paste_term(id, data)
+        }
+        .Send(id) => a.send_chat(id)
+        .Stop(id) => {
+            control_stop(mut a, id)
+            let i = a.chat(id) ?? return
+            let key = a.chats[i].key.clone()
+            a.issue(id, Request { op: "chat.stop", session: key })
+        }
+        .Diff(id) => {
+            let i = a.chat(id) ?? return
+            if a.chats[i].diff_open { a.chats[i].diff_open = false }
+            else { let key = a.chats[i].key.clone(); a.issue(id, Request { op: "chat.diff", session: key }) }
+        }
+        .EditPath(path) => a.read_path(path)
+        .Approval { id, request, allow } => {
+            let i = a.chat(id) ?? return
+            let key = a.chats[i].key.clone()
+            a.issue(id, Request { op: "chat.approve", session: key, requestId: request, allow })
+        }
+        .ChatInput { id, change } => {
+            let i = a.chat(id) ?? return
+            apply_draft(mut a.chats[i].draft, change)
+            desktop.sessions.select(mut a.sessions, id)
+        }
+        .WebInput { id, change } => {
+            control_close(mut a, id)
+            let i = a.page(id) ?? return
+            let _ = a.pages[i].location.apply_change(change)
+            desktop.sessions.select(mut a.sessions, id)
+        }
+        .WebFocus(id) => {
+            if a.page(id) is .None || a.modal != .None { return }
+            a.web_focused = id
+            desktop.sessions.select(mut a.sessions, id)
+            cmds.focus(ui.Id.none())
+        }
+        .WebGo(id) => a.navigate(id)
+        .WebReload(id) => { control_close(mut a, id); a.effects.push(.WebReload(id)) }
+        .Revoke(id) => control_close(mut a, id)
+        .Fullscreen(id) => { a.visit(id); a.act(.Full, mut cmds) }
+        .Editor { id, msg } => {
+            let i = a.file(id) ?? return
+            if desktop.editor.wants_focus(msg) { desktop.sessions.select(mut a.sessions, id) }
+            let sub = ui.Cmds.new<desktop.editor.Msg>()
+            let action = desktop.editor.on(mut a.files[i].buffer, move msg, mut sub)
+            let wrapped: Vec<ui.Effect<Msg>> = []
+            while sub.pop() is .Some(e) {
+                wrapped.push(e.map(|move m: desktop.editor.Msg| -> Msg { .Editor { id, msg: move m } }))
+            }
+            wrapped.reverse()
+            for e in move wrapped { cmds.push(move e) }
+            let dirty = a.files[i].buffer.dirty
+            desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+            match action {
+                .None => {}
+                .Save => a.write(id, false)
+                .Reload => { let path = a.files[i].buffer.path.clone(); a.issue(id, Request { op: "file.read", path }) }
+                .Copy { data } => a.effects.push(.Copy(data))
+                .Paste => a.effects.push(.Paste { id, terminal: false })
+            }
+        }
+        .Terminal { id, msg } => {
+            let i = a.term(id) ?? return
+            if desktop.terminal.wants_focus(msg) { desktop.sessions.select(mut a.sessions, id) }
+            let sub = ui.Cmds.new<desktop.terminal.Msg>()
+            let action = desktop.terminal.on(mut a.terms[i].pane, move msg, mut sub)
+            let wrapped: Vec<ui.Effect<Msg>> = []
+            while sub.pop() is .Some(e) {
+                wrapped.push(e.map(|move m: desktop.terminal.Msg| -> Msg { .Terminal { id, msg: move m } }))
+            }
+            wrapped.reverse()
+            for e in move wrapped { cmds.push(move e) }
+            a.term_action(id, move action)
+        }
+        .FocusInput(id) => cmds.focus(input_id(a, id))
+    }
+}

@@ -1,0 +1,16 @@
+Package {
+    name: "desktop"
+    src: "src"
+    entry: "desktop.main"
+    ffi: Ffi { symbols: ["bos_device_*"], linux: Link { c_sources: ["src/device/capture.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"], libs: ["xcb", "png"] } }
+    deps: [
+        Dep { name: "boshost", allow_ffi: true }
+        Dep { name: "browser", allow_ffi: true }
+        Dep { name: "ui.doc", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.terminal", source: .Blood, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "vt", source: .Blood, caps: [.Env] }
+    ]
+}

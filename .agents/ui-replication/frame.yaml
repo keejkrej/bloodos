@@ -1,0 +1,13 @@
+schema: ui-frame/1
+viewport: {w: 1280, h: 820}
+dpr: 2
+zoom: 1
+scrollbars: overlay
+theme: dark
+locale: en-US
+direction: ltr
+fonts: {status: unknown, families: [Inter, IBM Plex Mono], source: bundled}
+motion: disabled
+data: empty
+browser: Native Linux X11, headless raster at 2x
+source: https://github.com/anomalyco/opencode/tree/32db84ebf43ebc1ff76cfed6befc461e0f50f9cd/packages/desktop

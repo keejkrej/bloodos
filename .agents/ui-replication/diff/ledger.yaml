@@ -1,0 +1,11 @@
+schema: ui-diff-ledger/1
+run: {frame: frame.yaml, started: 2026-12-29}
+tolerances: {geometry_fixed_px: 1, geometry_flow_px: 2, color: exact-resolved}
+defects:
+  - {id: S1, surface: shell, gate: 0, status: unknown, category: screenshot, expected: vertical OpenCode session, actual: official hero uses horizontal tabs}
+  - {id: S2, surface: shell, gate: 3, status: fixed, category: geometry, expected: 8 pt inset and 48 pt heading, actual: 8 pt inset and 48 pt heading}
+  - {id: S3, surface: shell.navigation, gate: 3, status: fixed, category: geometry, expected: 28 pt action at 11x50, actual: 28 pt action at 11x50}
+  - {id: S4, surface: shell, gate: 5, status: fixed, category: style, expected: deep ground and lighter panel, actual: opaque colors resolved before linear blending}
+  - {id: S5, surface: shell, gate: 5, status: fixed, category: style, expected: hairline, actual: 1 physical pixel at 1x and 2x}
+  - {id: S6, surface: shell, gate: 5, status: open, category: icons, expected: Rune icons, actual: Blood canvas strokes}
+  - {id: S7, surface: shell.actions, gate: 4, status: open, category: content, expected: OpenCode actions, actual: BloodOS session actions}

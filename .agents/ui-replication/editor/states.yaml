@@ -1,0 +1,5 @@
+schema: ui-states/1
+states:
+  source: {status: observed, evidence: [viewer/toolbar.rs, look.rs], default: {actionFill: transparent}, selection: {fill: 'rgba(162,188,255,0.25)'}}
+  editing: {status: unknown, coverage: editing}
+  find: {status: observed, evidence: [opencode-ui/src/find_bar.rs], focus: {border: {width: 1, color: '#a2bcff'}}}

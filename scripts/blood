@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Keep compiler, WebGPU headers and runtime private to this project.
+set -euo pipefail
+cache="${BLOODOS_TOOLCHAIN:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodos}"
+gpu="$cache/wgpu-29.0.1.1"
+export BLOOD_CC="$gpu/bin/clang"
+export LD_LIBRARY_PATH="$gpu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+compiler="$cache/v0.0.20/blood"
+if [[ ! -x "$compiler" || ! -x "$BLOOD_CC" ]]; then
+    echo "Missing Linux toolchain. Run scripts/setup-linux first." >&2
+    exit 1
+fi
+exec "$compiler" "$@"

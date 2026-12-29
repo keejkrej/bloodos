@@ -1,0 +1,59 @@
+namespace desktop
+
+/// Editor input can revoke access before the next host message arrives.
+fn prune_find(mut rights: Vec<Right>, files: Vec<File>) {
+    rights.retain(|g| g.origin != "" || files.find_index(|f| f.id == g.id && desktop.editor.has_grant(f.buffer, g.scope)) is .Some(_))
+}
+
+@derive(std.Json)
+struct TargetResult { target: u64 }
+
+@derive(std.Json)
+struct TargetReply { ok: bool = true, result: TargetResult }
+
+fn target_reply(id: u64) -> str {
+    std.json.encode(TargetReply { result: TargetResult { target: id } })
+}
+
+fn grant_find(mut a: App, t: Ticket) {
+    let id = t.args.target
+    let i = a.file(id) ?? { fail_control(mut a, t.req, "closed"); return }
+    if a.files[i].buffer.path != t.args.path || a.files[i].buffer.revision != t.revision {
+        fail_control(mut a, t.req, "stale")
+        return
+    }
+    control_close(mut a, id)
+    let scope = control_scope(a, t)
+    if !desktop.editor.grant(mut a.files[i].buffer, move scope) {
+        fail_control(mut a, t.req, "unavailable")
+        return
+    }
+    let right = Right { id, scope: control_scope(a, t) }
+    a.control.rights.push(move right)
+    control_reply(mut a, t.req, target_reply(id))
+}
+
+@derive(std.Json)
+struct FindState { opened: bool, line: u64, ref: str }
+
+@derive(std.Json)
+struct FindReply { ok: bool = true, result: FindState }
+
+fn run_find(mut a: App, t: Ticket) {
+    let i = a.file(t.args.target) ?? { fail_control(mut a, t.req, "access_denied"); return }
+    let g = permitted(a, t) ?? { fail_control(mut a, t.req, "access_denied"); return }
+    let scope = a.control.rights[g].scope
+    let obs = desktop.editor.observe(a.files[i].buffer, scope) ?? { fail_control(mut a, t.req, "stale"); return }
+    let reference = "${scope.view}-${obs.token}"
+    if t.req.tool == "computer.act" {
+        if t.args.ref != reference || !desktop.editor.act(mut a.files[i].buffer, scope, obs.token,
+                "find.${t.args.action}", t.args.text) {
+            fail_control(mut a, t.req, "stale_or_unsupported")
+            return
+        }
+        control_reply(mut a, t.req, target_reply(t.args.target))
+        return
+    }
+    let result = FindState { opened: obs.opened, line: obs.line, ref: reference }
+    control_reply(mut a, t.req, std.json.encode(FindReply { result }))
+}

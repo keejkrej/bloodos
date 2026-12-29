@@ -1,0 +1,500 @@
+/// One conversation. Selection, tiling and navigation are owned by the shell.
+namespace desktop
+
+priv const CHAT_LINE: f32 = 22.4
+
+@derive(Copy, Eq)
+priv enum Part { Reply, Prompt, Tool, Code, Heading, Gap, Copy }
+
+@derive(Copy)
+priv struct ChatRow {
+    message: u64
+    start: u64 = 0
+    end: u64 = 0
+    kind: Part = .Reply
+    height: f32 = CHAT_LINE
+}
+
+/// Keep inserted line breaks and avoid cutting through a multi-byte grapheme.
+/// Each entry is just a byte range. Only visible entries become text nodes.
+priv fn append_lines(mut rows: Vec<ChatRow>, message: u64, text: str, width: f32, code: bool) {
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let last: u64 = start
+        let used: f32 = 0.0
+        while at < text.len() {
+            let b = text.byte(at)
+            if b == 10 { break }
+            let next = if b < 128 { at + 1 } else { std.text.next_grapheme(text, at) }
+            let advance: f32 = if b == 9 { 32.0 } else if b >= 224 { 16.0 } else if code { 8.0 }
+                else if b == 32 || b == 'i' || b == 'l' || b == '.' || b == ',' { 4.0 }
+                else if b == 'm' || b == 'w' || (b >= 'A' && b <= 'Z') { 11.0 } else { 8.4 }
+            if used + advance > width && at > start {
+                if !code && last > start { at = last }
+                break
+            }
+            used += advance
+            at = next
+            if b == 32 { last = at }
+        }
+        rows.push(ChatRow { message, start, end: at })
+        if at < text.len() && text.byte(at) == 10 { at += 1 }
+    }
+}
+
+priv fn history_rows(chat: Chat, width: f32) -> Vec<ChatRow> {
+    let rows: Vec<ChatRow> = []
+    for i in 0..chat.messages.len() {
+        let m = chat.messages[i]
+        let user = m.role == "user"
+        let tool = m.role == "tool"
+        if i > 0 {
+            let prev = chat.messages[i - 1].role
+            let gap: f32 = if user || prev == "user" { 32.0 } else if tool && prev == "tool" { 16.0 } else { 20.0 }
+            rows.push(ChatRow { message: i, kind: .Gap, height: gap })
+        }
+        let fenced = false
+        let off: u64 = 0
+        let limit = if user { std.num.min(570.5f32, width * 0.82) - 24.0 } else { width }
+        for line in m.text.split("\n") {
+            if !user && !tool && line.starts_with("```") { fenced = !fenced; off += line.len() + 1; continue }
+            let start = rows.len()
+            let code = tool || fenced
+            let kind: Part = if user { .Prompt } else if tool { .Tool } else if fenced { .Code }
+                else if line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ") { .Heading } else { .Reply }
+            if line == "" { rows.push(ChatRow { message: i }) }
+            else { append_lines(mut rows, i, line, if code { width - 24.0 } else { limit }, code) }
+            for j in start..rows.len() {
+                rows[j].start += off
+                rows[j].end += off
+                rows[j].kind = kind
+                rows[j].height = if code { 20.0 } else if user { 21.0 } else { CHAT_LINE }
+            }
+            off += line.len() + 1
+        }
+        if !user && !tool { rows.push(ChatRow { message: i, kind: .Copy, height: 28.0 }) }
+    }
+    rows
+}
+
+/// Zero follows the stream. Any other position anchors a one-based row at the top.
+priv fn scroll_to(first: u64, last: u64, dy: f32) -> u64 {
+    let top = std.f32.clamp(first.to_f32() + dy / CHAT_LINE, 0.0, last.to_f32())
+    let at = if dy > 0.0 { std.f32.ceil(top).to_u64() } else { top.to_u64() }
+    if at >= last { 0 } else { at + 1 }
+}
+
+priv fn bubble(kind: Part) -> bool { kind == .Prompt || kind == .Code || kind == .Tool }
+
+priv fn room(rows: Vec<ChatRow>, i: u64) -> f32 {
+    let r = rows[i]
+    if bubble(r.kind) && (i == 0 || rows[i - 1].kind != r.kind) { r.height + 16.0 } else { r.height }
+}
+
+priv fn copy_reply(mut v: ui.View<Msg>, key: str, id: u64, index: u64, t: Palette) {
+    v.stack(key, ui.Box.fixed(28.0, 28.0)) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.selected), radius: 5.0 })
+        v.button_box("copy", "Copy reply", .Fill, .Fill, st, .CopyChat { id, index })
+        v.row("ink", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.canvas("copy", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ =>
+                let stroke = ui.canvas.StrokeStyle { width: 1.1, ink: t.faint }
+                c.line(ui.canvas.Pt.new(2.0, 10.0), ui.canvas.Pt.new(2.0, 2.0), stroke)
+                c.line(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(10.0, 2.0), stroke)
+                c.line(ui.canvas.Pt.new(10.0, 2.0), ui.canvas.Pt.new(10.0, 5.5), stroke)
+                c.line(ui.canvas.Pt.new(2.0, 10.0), ui.canvas.Pt.new(5.5, 10.0), stroke)
+                c.line(ui.canvas.Pt.new(5.5, 5.5), ui.canvas.Pt.new(14.0, 5.5), stroke)
+                c.line(ui.canvas.Pt.new(14.0, 5.5), ui.canvas.Pt.new(14.0, 14.0), stroke)
+                c.line(ui.canvas.Pt.new(14.0, 14.0), ui.canvas.Pt.new(5.5, 14.0), stroke)
+                c.line(ui.canvas.Pt.new(5.5, 14.0), ui.canvas.Pt.new(5.5, 5.5), stroke)
+            }
+        }
+    }
+}
+
+priv fn chat_block(text: str, rows: Vec<ChatRow>, first: u64, end: u64, width: f32, t: Palette, mut v: ui.View<Msg>) {
+    let prompt = rows[first].kind == .Prompt
+    let font = if prompt { ui.Font.sized(14.0, 16u8) } else { ui.Font.sized(13.0, 17u8) }
+    let size = width
+    if prompt {
+        size = 0.0
+        for i in first..end { size = std.num.max(size, v.measure_text(text[rows[i].start..rows[i].end], font)) }
+        size = std.num.min(width, size + 26.0)
+    }
+    let h = rows[first].height * (end - first).to_f32() + 16.0
+    v.row("group-$first", ui.Box { w: .Fill, h: .Fixed { pt: h }, justify: .End }) { mut v =>
+        let bg = if prompt { t.selected } else { t.surface }
+        let surface = v.style(ui.Style { bg: .Some(bg), radius: 10.0, pad: ui.Insets.xy(12.0, 8.0), clip_children: true })
+        v.col("block", ui.Box.fixed(size, h).with_style(surface)) { mut v =>
+            for i in first..end {
+                let r = rows[i]
+                let line = text[r.start..r.end]
+                let ink = if prompt { t.fg } else if line.starts_with("+") { t.ok } else if line.starts_with("-") { t.warn } else { t.muted }
+                v.text_box("row-$i", line, .Fill, .Fixed { pt: r.height }, v.style(ui.Style { font, color: .Some(ink) }))
+            }
+        }
+    }
+}
+
+priv fn chat_history(chat: Chat, t: Palette, width: f32, height: f32, mut v: ui.View<Msg>) {
+    let id = chat.id
+    let rows = history_rows(chat, width)
+    let available = std.num.max(1.0, height - 24.0)
+    let last = rows.len()
+    let h: f32 = 0.0
+    while last > 0 {
+        let next = room(rows, last - 1)
+        if h + next > available && last < rows.len() { break }
+        h += next
+        last -= 1
+    }
+    if last < rows.len() && bubble(rows[last].kind) && h + 16.0 > available && last + 1 < rows.len() { last += 1 }
+    let first = if chat.scroll == 0 { last } else { std.num.min(last, chat.scroll - 1) }
+    let end = first
+    h = 0.0
+    while end < rows.len() && h < available { h += room(rows, end); end += 1 }
+    v.col("history", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        pad(mut v, "top", 12.0)
+        let i = first
+        while i < end {
+            let r = rows[i]
+            let text = chat.messages[r.message].text
+            if bubble(r.kind) {
+                let start = i
+                while i < end && rows[i].kind == r.kind && rows[i].message == r.message { i += 1 }
+                chat_block(text, rows, start, i, width, t, mut v)
+                continue
+            }
+            if r.kind == .Gap { pad(mut v, "gap-$i", r.height) }
+            else if r.kind == .Copy { copy_reply(mut v, "copy-$i", id, r.message, t) }
+            else {
+                let line = text[r.start..r.end].clone().replace("**", "").replace("`", "")
+                if r.kind == .Heading { line = line.replace("### ", "").replace("## ", "").replace("# ", "") }
+                else if line.starts_with("- ") { line = "• ${line[2..line.len()]}" }
+                let font = if r.kind == .Heading { ui.Font.sized(15.0, ui.FACE_BOLD) } else { ui.Font.sized(14.0, 16u8) }
+                v.text_box("line-$i", line, .Fill, .Fixed { pt: r.height }, v.style(ui.Style { font, color: .Some(t.fg) }))
+            }
+            i += 1
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => if last > 0 && std.f32.is_finite(dy) {
+                .Send(.ChatScroll { id, offset: scroll_to(first, last, dy) })
+            } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn diff_path(line: str) -> str {
+    if !line.starts_with("+++ b/") { return "" }
+    line[6..line.len()].trim().clone()
+}
+
+priv fn review(chat: Chat, width: f32, t: Palette, mut v: ui.View<Msg>) {
+    v.scroll("diff", ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
+        pad(mut v, "top", 12.0)
+        if chat.diff == "" { label(mut v, "empty", "No changes yet", t.muted, 13.0) }
+        let lines = chat.diff.split("\n")
+        for i in 0..lines.len() {
+            let line = lines[i]
+            let path = diff_path(line)
+            if path != "" {
+                item(mut v, "file-$i", "file", path, "Open", t, false, .EditPath(path.clone()))
+            } else if !line.starts_with("--- ") && !line.starts_with("diff --git ") && !line.starts_with("index ") {
+                let color = if line.starts_with("+") { t.ok } else if line.starts_with("-") { t.warn }
+                    else if line.starts_with("@@") { t.accent } else { t.fg }
+                label(mut v, "code-$i", line, color, 13.0, true, 17u8)
+            }
+        }
+    }
+}
+
+priv fn approval(chat: Chat, width: f32, t: Palette, mut v: ui.View<Msg>) {
+    let current = chat.approvals[0]
+    let id = chat.id
+    let panel = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.edge), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(12.0, 8.0) })
+    v.col("approval", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 108.0 }, gap: 5.0, style: panel }) { mut v =>
+        v.scroll("details", ui.Box.fill()) { mut v =>
+            label(mut v, "title", current.title, t.fg, 13.0, true)
+        }
+        v.row("buttons", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0 }) { mut v =>
+            label(mut v, "status", "Approval required", t.warn, 12.0, true)
+            button(mut v, "deny", "Deny", 64.0, t, .Approval { id, request: current.requestId.clone(), allow: false })
+            button(mut v, "allow", "Allow once", 90.0, t, .Approval { id, request: current.requestId.clone(), allow: true }, true)
+        }
+    }
+}
+
+/// TextField owns one native line. Keep editing and undo in the complete
+/// draft and translate offsets from the currently displayed soft-wrapped line.
+priv fn draft_change(move change: ui.FieldChange, start: u64) -> ui.FieldChange {
+    let c = move change
+    c.selection.anchor += start
+    c.selection.caret += start
+    c
+}
+
+/// Keep the widget's selection, revision and undo semantics. TextField
+/// normalizes LF to one space. Restore each explicit line break at the same
+/// byte offset in the backing draft after its native edit.
+fn apply_draft(mut field: ui.TextField, change: ui.FieldChange) {
+    let before = field.rev
+    let _ = field.apply_change(change)
+    if field.rev == before || !change.text.contains("\n") { return }
+    let at = change.selection.start()
+    let inserted = ui.field_single_line(change.text)
+    let parts = change.text.split("\n")
+    let text = ""
+    for i in 0..parts.len() {
+        if i > 0 { text.push("\n") }
+        let part = parts[i]
+        if i + 1 < parts.len() && part.ends_with("\r") {
+            text.push(ui.field_single_line(part[0..part.len() - 1]))
+        } else { text.push(ui.field_single_line(part)) }
+    }
+    if text.len() != inserted.len() || at + text.len() > field.value.len() { return }
+    let old = field.value
+    field.value = "${old[0..at]}$text${old[at + text.len()..old.len()]}"
+}
+
+priv fn jump_draft(chat: Chat, at: u64) -> Msg {
+    .ChatInput { id: chat.id, change: ui.FieldChange {
+        operation: .Select, selection: ui.FieldSelection { anchor: at, caret: at }, basis: .Some(chat.draft.rev)
+    } }
+}
+
+priv fn draft_lines(chat: Chat, width: f32) -> Vec<ChatRow> {
+    let rows: Vec<ChatRow> = []
+    // Keep multi-line selections intact for native copy, cut and replacement.
+    if chat.draft.selection.empty() { append_lines(mut rows, 0, chat.draft.value, width - 34.0, false) }
+    if rows.is_empty() { rows.push(ChatRow { message: 0, end: chat.draft.value.len() }) }
+    else if chat.draft.value.ends_with("\n") {
+        let last = chat.draft.value.len()
+        rows.push(ChatRow { message: 0, start: last, end: last })
+    }
+    rows
+}
+
+priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, fill: ui.Color, t: Palette, mut v: ui.View<Msg>) {
+    let id = chat.id
+    let caret = chat.draft.selection.caret
+    let at_break = caret < chat.draft.value.len() && chat.draft.value.byte(caret) == 10
+    let active = lines.find_index(|r| r.end > caret || (r.end == caret && at_break)) ?? (lines.len() - 1)
+    let first = if active >= limit { active + 1 - limit } else { 0u64 }
+    let hint = if chat.status == "running" { "Draft a follow-up" } else { "Ask anything…" }
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, 16u8), bg: .Some(fill), pad: ui.Insets.xy(8.0, 0.0),
+        color: .Some(if chat.draft.value == "" { t.faint } else { t.fg })
+    })
+    for i in first..std.num.min(first + limit, lines.len()) {
+        let line = lines[i]
+        let start = line.start
+        let text = chat.draft.value[start..line.end]
+        if active == i {
+            let spec = ui.FieldSpec { h: .Fixed { pt: 21.0 }, style: st }
+            if lines.len() == 1 {
+                v.text_field("draft", hint, chat.draft, spec, { move ch => Msg.ChatInput { id, change: ch } })
+            } else {
+                let part = ui.TextField { value: text.clone(), rev: chat.draft.rev }
+                part.select(caret - start, caret - start)
+                v.text_field("draft", hint, part, spec, { move ch => Msg.ChatInput { id, change: draft_change(move ch, start) } })
+                // Native Select All would only see this visual line. The next
+                // edit must replace the entire draft, including hidden lines.
+                v.on_key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .ChatInput {
+                    id, change: ui.FieldChange {
+                        operation: .Select, selection: ui.FieldSelection { anchor: 0, caret: chat.draft.value.len() }
+                        basis: .Some(chat.draft.rev)
+                    }
+                })
+                if i > 0 {
+                    v.on_key(.Up, ui.Mods {}, jump_draft(chat, lines[i - 1].start))
+                    if caret == start { v.on_key(.Left, ui.Mods {}, jump_draft(chat, std.text.prev_grapheme(chat.draft.value, start))) }
+                }
+                if i + 1 < lines.len() { v.on_key(.Down, ui.Mods {}, jump_draft(chat, lines[i + 1].start)) }
+            }
+            v.on_key(.Enter, ui.Mods {}, .Send(id))
+            v.on_key(.Enter, ui.Mods { shift: true }, .ChatInput {
+                id, change: ui.FieldChange { operation: .Paste, text: "\n", selection: chat.draft.selection, basis: .Some(chat.draft.rev) }
+            })
+        } else {
+            v.button_box("draft-$i", text, .Fill, .Fixed { pt: 21.0 }, st, jump_draft(chat, start))
+        }
+    }
+}
+
+priv fn submit_control(a: App, chat: Chat, t: Palette, mut v: ui.View<Msg>) {
+    let stop = chat.status == "running"
+    let live = a.connected && (stop || !chat.draft.value.trim().is_empty())
+    // Preblend OpenCode's disabled 40% colors in sRGB. GPU alpha composition
+    // would otherwise brighten the disabled face over the dark surface.
+    let bg = ui.Color.from_rgb(if a.dark { if live { 0xdbdbdb } else { 0x6d6d6d } }
+        else { if live { 0x242424 } else { 0xa7a7a7 } }, 1.0)
+    let ink = ui.Color.from_rgb(if a.dark { if live { 0x161616 } else { 0x1e1e1e } }
+        else { 0xffffff }, 1.0)
+    let surface = v.style(ui.Style {
+        bg: .Some(bg), radius: 6.0, shadow_blur: 1.5, shadow_dy: 1.0,
+        shadow_alpha: if live { 0.2 } else { 0.08 }
+    })
+    v.stack("submit", ui.Box.fixed(28.0, 28.0).with_style(surface)) { mut v =>
+        if live {
+            let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover), radius: 6.0 })
+            v.button_box("action", if stop { "Stop" } else { "Send" }, .Fill, .Fill, hit, if stop { .Stop(chat.id) } else { .Send(chat.id) })
+        }
+        v.col("ink", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            glyph(mut v, "icon", if stop { "stop" } else { "send" }, ink)
+        }
+    }
+}
+
+priv fn composer(a: App, chat: Chat, width: f32, lines: Vec<ChatRow>, limit: u64, height: f32, t: Palette, mut v: ui.View<Msg>) {
+    let id = chat.id
+    let busy = chat.status == "running"
+    let fill = if a.dark { t.surface } else { t.bg }
+    let panel = v.style(ui.Style {
+        bg: .Some(fill), border: .Some(ui.Color.from_rgb(if a.dark { 0x343434 } else { 0xdcdcdc }, 1.0)),
+        border_w: 0.75, radius: 10.0, pad: ui.Insets.xy(8.0, 0.0)
+        shadow_blur: 4.0, shadow_dy: 2.0, shadow_alpha: if a.dark { 0.30 } else { 0.09 }
+    })
+    v.col("dock", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: panel }) { mut v =>
+        pad(mut v, "top", 16.0)
+        draft_field(chat, lines, limit, fill, t, mut v)
+        pad(mut v, "after", 8.0)
+        v.row("actions", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 2.0, align: .Center }) { mut v =>
+            icon_button(mut v, "add", "plus", "New session", t, .Do(.Show(.New)))
+            v.spacer("before-mode", .Fixed { pt: 10.0 }, .Hug)
+            let subtitle = if !a.connected { "Offline" } else if busy { "Working…" } else if chat.status == "failed" { "Run failed" } else { "Build" }
+            label(mut v, "mode", subtitle, if chat.status == "failed" { t.warn } else { t.muted }, 13.0)
+            if width > 380.0 {
+                v.spacer("between", .Fixed { pt: 18.0 }, .Hug)
+                label(mut v, "host", short(a.host, 18), t.faint, 13.0)
+                label(mut v, "slash", " / ", t.faint, 13.0)
+                label(mut v, "agent", "BloodCode", t.muted, 13.0)
+            }
+            v.spacer("space", .Fill, .Hug)
+            if !chat.messages.is_empty() || chat.diff_open {
+                icon_button(mut v, "changes", if chat.diff_open { "chat" } else { "file" }, if chat.diff_open { "Back to chat" } else { "View changes" }, t, .Diff(id))
+            }
+            submit_control(a, chat, t, mut v)
+        }
+    }
+}
+
+fn chat_pane(a: App, b: Placement, chat: Chat, t: Palette, mut v: ui.View<Msg>) {
+    let width: f32 = std.num.max(1.0, std.num.min(720.0, b.w - 24.0))
+    let pending = !chat.approvals.is_empty()
+    let fresh = !pending && !chat.diff_open && chat.messages.is_empty()
+    let lines = draft_lines(chat, width)
+    let limit = if b.h < 420.0 { 2u64 } else { 8u64 }
+    let dock = 89.0 + (std.num.min(limit, lines.len()) - 1).to_f32() * 21.0
+    let height = b.h - dock - 12.0 - (if pending { 116.0f32 } else { 0.0f32 })
+    v.col("column", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        if chat.diff_open { review(chat, width - 24.0, t, mut v) }
+        else if fresh {
+            if height > 116.0 {
+                pad(mut v, "lead", std.num.max(0.0, std.num.min(b.h * 0.25375 - 48.0, height - 116.0)))
+                v.row("brand", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                    mark(mut v, t)
+                    label(mut v, "wordmark", "BloodCode", t.fg, 30.0, false, ui.FACE_BOLD)
+                }
+                pad(mut v, "space", 32.0)
+            }
+        } else {
+            chat_history(chat, t, width - 24.0, height, mut v)
+            if chat.scroll != 0 { button(mut v, "latest", "Jump to latest", 126.0, t, .ChatScroll { id: chat.id, offset: 0 }) }
+        }
+        if pending { approval(chat, width, t, mut v); pad(mut v, "space", 8.0) }
+        v.stack("composer", ui.Box.fixed(width, dock)) { mut v =>
+            // Blood's native keyboard ring extends 3.5pt outside its anchor.
+            // Inset the anchor so its outer contour hugs the card, and tint
+            // the ring without dimming the prompt, caret or toolbar.
+            let draft = v.scope_id().child("dock").child("draft")
+            v.col("focus", ui.Box.fill().with_style(v.style(ui.Style { pad: ui.Insets.all(2.5) }))) { mut v =>
+                v.rect("shape", ui.Box.fill().with_style(v.style(ui.Style {
+                    radius: 7.5, opacity: if a.dark { 0.16 } else { 0.64 }, focus_for: draft
+                })))
+                v.decorative()
+            }
+            composer(a, chat, width, lines, limit, dock, t, mut v)
+        }
+        if fresh {
+            pad(mut v, "location-gap", 4.0)
+            v.row("location", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                icon_button(mut v, "workspace", "folder", "Project options", t, .Do(.Show(.Project)))
+                label(mut v, "project", if b.w > 560.0 { a.project } else { leaf(a.project) }, t.muted, 13.0, true)
+            }
+        }
+        pad(mut v, "bottom", 12.0)
+    }
+}
+
+test "chat hard breaks, wrapped continuation and undo update the complete draft" {
+    let c = Chat { id: 1, key: "test" }
+    c.draft.set("Hello")
+    apply_draft(mut c.draft, ui.FieldChange { operation: .Paste, selection: c.draft.selection, text: "\n" })
+    assert c.draft.value == "Hello\n" && c.draft.selection.caret == 6
+    let lines = draft_lines(c, 360.0)
+    assert lines.len() == 2 && lines[1].start == 6 && lines[1].end == 6
+    let write = ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "世界" }
+    apply_draft(mut c.draft, draft_change(move write, lines[1].start))
+    assert c.draft.value == "Hello\n世界"
+    apply_draft(mut c.draft, ui.FieldChange { operation: .Undo, selection: c.draft.selection })
+    assert c.draft.value == "Hello\n"
+    apply_draft(mut c.draft, ui.FieldChange { operation: .Paste, selection: c.draft.selection, text: "two\r\nthree" })
+    assert c.draft.value == "Hello\ntwo\nthree"
+    let before = c.draft.value.clone()
+    apply_draft(mut c.draft, ui.FieldChange { operation: .Paste, selection: c.draft.selection, text: "x\ny", basis: .Some(0) })
+    assert c.draft.value == before
+}
+
+test "chat review links and wrapped code keep their original message offsets" {
+    let c = Chat { id: 1, key: "test", messages: [
+        Line { role: "user", text: "Check 🧑‍💻 fixtures" },
+        Line { role: "assistant", text: "## Changed\n```blood\nlet π = 3.14\n```\nDone" },
+        Line { role: "tool", text: "result" }
+    ] }
+    let rows = history_rows(c, 495.0)
+    assert rows[0].kind == .Prompt
+    let seen = false
+    for row in rows {
+        if row.kind == .Code {
+            assert c.messages[row.message].text[row.start..row.end] == "let π = 3.14"
+            seen = true
+        }
+    }
+    assert seen && rows[rows.len() - 1].kind == .Tool
+    assert diff_path("+++ b/src/first file.blood") == "src/first file.blood"
+    assert diff_path("+++ /dev/null") == ""
+    assert scroll_to(10, 10, -22.4) == 10 && scroll_to(9, 10, 22.4) == 0
+}
+
+priv fn draft_test_draw(chat: Chat, mut v: ui.View<Msg>) {
+    let t = theme(true)
+    v.col("dock", ui.Box.fill()) { mut v => draft_field(chat, draft_lines(chat, 156.0), 8, t.surface, t, mut v) }
+}
+
+priv fn draft_test_handle(mut chat: Chat, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if m is .ChatInput { change, .. } { apply_draft(mut chat.draft, change) }
+    cmds
+}
+
+test "Ctrl+A replaces the whole draft across soft wraps and hard breaks" {
+    let c = Chat { id: 1, key: "test" }
+    c.draft.set("old instructions that wrap at this width")
+    apply_draft(mut c.draft, ui.FieldChange { operation: .Paste, selection: c.draft.selection, text: "\nlast line" })
+    let original = c.draft.value.clone()
+    assert draft_lines(c, 156.0).len() > 2
+    let w = ui.Scene.open<Msg>(128, 156.0, 250.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draft_test_draw)
+    w.input_with(mut c, .Focus { id: ui.key("dock").child("draft") }, draft_test_draw, draft_test_handle)
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draft_test_draw)
+    w.input_with(mut c, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draft_test_draw, draft_test_handle)
+    assert c.draft.selected() == original
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draft_test_draw)
+    w.input_with(mut c, .Key { key: .Backspace }, draft_test_draw, draft_test_handle)
+    assert c.draft.value == ""
+}

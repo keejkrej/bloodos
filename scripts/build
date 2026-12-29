@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Build the desktop and matching sidecars into one relocatable directory.
+set -euo pipefail
+mode=${1:---dev}
+if (( $# > 1 )) || [[ "$mode" != --dev && "$mode" != --release ]]; then
+    echo "Usage: scripts/build [--dev | --release]" >&2
+    exit 2
+fi
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+export BLOODOS_TOOLCHAIN="${BLOODOS_TOOLCHAIN:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodos}"
+cd "$root"
+rm -f out/build-mode
+scripts/setup-linux
+mkdir -p out/fonts out/licenses/{blood,wgpu-native}
+cp desktop/licenses/OpenCode.txt out/licenses/
+cp "$BLOODOS_TOOLCHAIN"/v0.0.20/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} out/licenses/blood/
+cp "$BLOODOS_TOOLCHAIN"/wgpu-29.0.1.1/LICENSE.MIT out/licenses/wgpu-native/
+cp "$BLOODOS_TOOLCHAIN"/fonts/{inter.ttf,inter-440.ttf,inter-530.ttf,mono.ttf,inter-OFL.txt,ibmplexmono-OFL.txt} out/fonts/
+install -m 644 "$BLOODOS_TOOLCHAIN/wgpu-29.0.1.1/lib/libwgpu_native.so" out/
+install -m 644 browser/bloodos-web.py out/
+scripts/blood pkg fetch --frozen
+export BLOODOS_BUNDLE=1
+echo "Building BloodOS desktop and pinned BloodCode host ($mode)"
+BLOOD_BIN="$root/scripts/blood" BLOODOS_OUT="$root/out" host/build "$mode"
+scripts/blood build desktop "$mode" -o out/bloodos
+printf '%s\n' "$mode" > out/build-mode
+echo "Ready. Launch with scripts/run"

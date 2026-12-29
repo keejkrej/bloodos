@@ -1,0 +1,31 @@
+/// One dedicated transport for the shell. Only call these on the UI thread.
+/// Each response or event is a complete JSON record. Drain next() on fd() wake.
+namespace boshost
+
+pub extern service Raw {
+    fn start(workspace: [u8]) -> i32 = "bos_host_start";
+    fn send(request: [u8]) -> i32 = "bos_host_send";
+    fn next() -> u64 = "bos_host_next";
+    fn take(mut dst: [u8]) = "bos_host_take";
+    fn fd() -> i32 = "bos_host_fd";
+    fn stop() = "bos_host_stop";
+}
+
+pub fn start(workspace: str) -> bool needs { Raw } {
+    Raw.start(std.bytes.of_str(workspace)) == 1
+}
+
+pub fn send(request: str) -> bool needs { Raw } {
+    Raw.send(std.bytes.of_str(request)) == 1
+}
+
+pub fn next() -> Option<str> needs { Raw } {
+    let n = Raw.next()
+    if n == 0 { return .None }
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    Raw.take(mut buf)
+    .Some(std.text.from_utf8(buf) ?? "{\"event\":\"disconnected\",\"error\":\"Invalid host reply\"}")
+}
+
+pub fn fd() -> i32 needs { Raw } { Raw.fd() }
+pub fn stop() needs { Raw } { Raw.stop() }

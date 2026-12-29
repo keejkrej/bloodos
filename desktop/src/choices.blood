@@ -1,0 +1,77 @@
+namespace desktop
+
+fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+fn shortcut(k: desktop.sessions.Kind) -> str {
+    match k { .Chat => "Ctrl N", .Editor => "Ctrl O", .Terminal => "Ctrl Shift T", .Browser => "Ctrl T" }
+}
+
+fn App.choices(a: App) -> Vec<Choice> {
+    let items: Vec<Choice> = []
+    let active = a.sessions.active
+    if a.modal == .Commands || a.modal == .New {
+        for k in KINDS {
+            items.push(Choice { title: app_label(k), icon: app_icon(k), hint: shortcut(k), job: .Start(k) })
+        }
+    }
+    if a.modal == .Commands {
+        items.push(Choice { title: "Reopen a session", icon: "history", job: .Show(.History) })
+        items.push(Choice { title: if a.sidebar && !a.sessions.fullscreen { "Hide sidebar" } else { "Show sidebar" }, icon: "sidebar", job: .Sidebar })
+        items.push(Choice { title: if a.sessions.grouped { "Ungroup sessions" } else { "Group by app" }, icon: "group", job: .Group })
+        items.push(Choice { title: if a.dark { "Use light theme" } else { "Use dark theme" }, icon: "sun", job: .Theme })
+        items.push(Choice { title: if a.sessions.fullscreen { "Exit full screen" } else { "Full screen" }, icon: "full", job: .Full, hint: "F11" })
+        items.push(Choice { title: "Save screenshot", icon: "camera", job: .Show(.SavePng) })
+        items.push(Choice { title: "Reconnect workspace", icon: "history", job: .Reconnect })
+        items.push(Choice { title: "New workspace", icon: "plus", job: .Workspace(0) })
+        for wid in a.workspace_ids() {
+            if wid != a.workspace { items.push(Choice { title: "Switch to workspace $wid", icon: "group", job: .Workspace(wid) }) }
+        }
+        items.push(Choice { title: "Quit BloodOS", icon: "x", hint: "Ctrl Shift Q", job: .Quit })
+        if active != 0 { items.push(Choice { title: "Close session", icon: "x", hint: "Ctrl W", job: .Close(active) }) }
+    }
+    if a.modal == .Commands || a.modal == .Row {
+        if a.sessions.secondary != 0 {
+            items.push(Choice { title: "Remove split", icon: "sidebar", job: .Untile })
+            items.push(Choice { title: if a.sessions.focused { "Restore split" } else { "Focus current session" }, icon: "full", job: .Focus })
+        }
+        let target = if a.modal == .Row { a.target } else { active }
+        for r in a.sessions.rows {
+            if !r.open || r.window != a.window { continue }
+            if a.modal == .Commands { items.push(Choice { title: r.title.clone(), icon: app_icon(r.kind), hint: "Switch", job: .Visit(r.id) }) }
+            if r.id != active && (target == active || r.id == target) {
+                items.push(Choice { title: "Tile right · ${r.title}", icon: "sidebar", job: .Tile { id: r.id, stacked: false } })
+                items.push(Choice { title: "Tile below · ${r.title}", icon: "stack", job: .Tile { id: r.id, stacked: true } })
+            }
+        }
+        if a.modal == .Row {
+            items.push(Choice { title: "Move to new window", icon: "group", job: .MoveWindow(0) })
+            for win in a.window_ids() {
+                if win != a.window { items.push(Choice { title: "Move to ${window_title(win)}", icon: "group", job: .MoveWindow(win) }) }
+            }
+            items.push(Choice { title: "Close session", icon: "x", job: .Close(target) })
+            if a.term(target) is .Some(i) && !a.terms[i].ended {
+                items.push(Choice { title: "End terminal process", icon: "stop", job: .End(target) })
+            }
+        }
+    }
+    if a.modal == .History {
+        for r in a.sessions.rows {
+            if !r.open && r.window == a.window { items.push(Choice { title: r.title.clone(), icon: app_icon(r.kind), hint: app_name(r.kind), job: .Restore(r.id) }) }
+        }
+    }
+    if a.modal == .Project {
+        items.push(Choice { title: a.host.clone(), hint: if a.connected { "Connected" } else { "Offline" }, icon: "folder", job: .Cancel })
+        items.push(Choice { title: "Reconnect workspace", icon: "history", job: .Reconnect })
+        items.push(Choice { title: "Reopen a session", icon: "terminal", job: .Show(.History) })
+    }
+    let q = lower(a.query.value)
+    if q != "" { items.retain(|c| lower(c.title).contains(q)) }
+    items
+}

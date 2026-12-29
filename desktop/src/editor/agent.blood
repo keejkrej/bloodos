@@ -1,0 +1,99 @@
+/// This adapter only controls the Find pane of a single clean document. The
+/// shell supplies the authenticated identity on every call, never a page or
+/// caller-supplied identity. It owns prompting and connection/run lifetimes.
+namespace desktop.editor
+
+@derive(Eq)
+pub struct GrantScope {
+    pub connection: str
+    pub environment: str
+    pub workspace: str
+    pub chat: str
+    pub run: str
+    pub session: str
+    pub view: str
+    pub agent: str = "Agent"
+}
+
+priv struct Access {
+    scope: Option<GrantScope> = .None
+    paused: bool = false
+    token: u64 = 0
+    highlight: Option<ui.doc.Selection> = .None
+}
+
+@derive(Copy)
+pub struct Observation {
+    pub token: u64
+    pub opened: bool
+    /// One-based. Zero means no match selected.
+    pub line: u64
+}
+
+pub fn grant(mut b: Buffer, move scope: GrantScope) -> bool {
+    if b.dirty || b.truncated || b.disk is .Some(_) || b.pending is .Some(_)
+        || scope.connection == "" || scope.environment == "" || scope.workspace == ""
+        || scope.chat == "" || scope.run == "" || scope.session == "" || scope.view == "" {
+        return false
+    }
+    b.access.scope = .Some(move scope)
+    b.access.token += 1
+    b.access.paused = false
+    b.access.highlight = .None
+    // Do not expose or reuse a previous user's search.
+    b.match_line = 0
+    b.query.set("")
+    true
+}
+
+pub fn revoke(mut b: Buffer) {
+    b.access.token += 1
+    b.access.scope = .None
+    b.access.paused = false
+    b.access.highlight = .None
+}
+
+pub fn pause(mut b: Buffer) {
+    if b.access.scope is .Some(_) && !b.access.paused {
+        b.access.paused = true
+        b.access.highlight = .None
+        b.access.token += 1
+    }
+}
+
+/// A paused grant can be resumed. Editing or revoking removes its scope.
+pub fn has_grant(b: Buffer, scope: GrantScope) -> bool {
+    b.access.scope is .Some(current) && current == scope
+}
+
+pub fn observe(b: Buffer, scope: GrantScope) -> Option<Observation> {
+    if b.access.paused || b.dirty || b.truncated || b.disk is .Some(_) || !has_grant(b, scope) { return .None }
+    .Some(Observation { token: b.access.token, opened: b.finding, line: b.match_line })
+}
+
+pub fn act(mut b: Buffer, scope: GrantScope, token: u64, operation: str, value: str) -> bool {
+    let .Some(before) = observe(b, scope) else { return false }
+    if token != before.token { return false }
+    match operation {
+        "find.open" => b.finding = true
+        "find.fill" if b.finding && value.len() <= 512 && ui.field_single_line(value) == value => {
+            b.query.set(value)
+            b.match_line = 0
+            b.access.highlight = .None
+        }
+        "find.next" if b.finding && b.query.value != "" => {
+            // A background match must never redirect the next user keystroke.
+            let saved = ui.doc.Selection { anchor: b.anchor, caret: b.caret }
+            let from = if b.access.highlight is .Some(sel) { sel.caret } else { 0u64 }
+            find(mut b, from)
+            if b.match_line != 0 {
+                b.access.highlight = .Some(ui.doc.Selection { anchor: b.anchor, caret: b.caret })
+            }
+            b.anchor = saved.anchor
+            b.caret = saved.caret
+        }
+        _ => return false
+    }
+    b.access.token += 1
+    true
+}

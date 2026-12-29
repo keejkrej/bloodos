@@ -1,0 +1,194 @@
+namespace desktop
+
+priv fn fixture() -> App { App { project: "/work", host: "Local", prefix: "view", connected: true } }
+
+test "window navigation never steals hidden sessions" {
+    let a = fixture()
+    a.start(.Chat)
+    a.start(.Chat)
+    a.start(.Chat)
+    a.move_window(2, 0)
+    assert a.window == 2 && a.sessions.active == 2
+    a.cycle(1)
+    assert a.window == 2 && a.sessions.active == 2
+    a.enter(1)
+    a.cycle(-1)
+    assert a.sessions.active == 1
+    a.visit(2)
+    assert a.window == 1 && a.sessions.active == 1 && a.window_of(2) == 2
+    a.cycle(1)
+    assert a.sessions.active == 3 && a.window_of(2) == 2
+    a.close(1, false)
+    a.switch_workspace(0)
+    a.show(.History)
+    assert a.choices().is_empty()
+    let cmds = ui.Cmds.new<Msg>()
+    a.act(.Restore(1), mut cmds)
+    assert a.sessions.active == 0 && a.window_of(1) == 1
+}
+
+test "async file read follows the requesting window without taking focus" {
+    let a = fixture()
+    a.read_path("hello.txt")
+    a.switch_workspace(0)
+    a.start(.Chat)
+    a.want_focus = false
+    a.receive("{\"id\":1,\"ok\":true,\"op\":\"file.read\",\"path\":\"hello.txt\",\"text\":\"hi\",\"revision\":\"1\"}")
+    assert a.window == 2 && a.workspace == 2 && a.sessions.active == 1 && !a.want_focus
+    assert a.window_of(2) == 1 && a.profile(1).active == 2
+    a.read_path("hello.txt")
+    assert a.pending.len() == 1 && a.pending[0].window == 2 && a.sessions.active == 1
+    a.receive("{\"id\":2,\"ok\":true,\"op\":\"file.read\",\"path\":\"hello.txt\",\"text\":\"hi\",\"revision\":\"1\"}")
+    assert a.files.len() == 2 && a.window_of(3) == 2
+    assert a.sessions.active == 3 && a.window == 2 && a.profile(1).active == 2
+}
+
+test "terminal opens once on connection, reattaches to the current grid and never restarts after exit" {
+    let a = fixture()
+    a.connected = false
+    a.start(.Terminal)
+    a.start(.Chat)
+    assert a.out.is_empty()
+    a.receive("{\"event\":\"ready\"}")
+    assert a.out.len() == 2 && a.out[1].contains("terminal.open")
+    let _ = desktop.terminal.resize(mut a.terms[0].pane, 1234.0, 620.0, true)
+    let (cols, rows) = desktop.terminal.grid(a.terms[0].pane)
+    a.disconnect("test")
+    a.receive("{\"event\":\"ready\"}")
+    assert a.out.len() == 2
+    let r: Request = std.json.decode(a.out[1])?
+    assert r.op == "terminal.attach" && r.cols == cols && r.rows == rows
+    a.issue(1, Request { op: "terminal.close", session: "view-1" })
+    a.receive("{\"id\":5,\"op\":\"terminal.close\",\"ok\":true}")
+    assert a.terms[0].ended
+    a.disconnect("test")
+    a.receive("{\"event\":\"ready\"}")
+    a.term_action(1, .Send { data: "x" })
+    assert a.out.len() == 1 && a.out[0].contains("sessions.list")
+}
+
+test "failed and interrupted sends keep the draft, successful sends preserve edits made while waiting" {
+    let a = fixture()
+    a.start(.Chat)
+    a.chats[0].draft.set("keep me")
+    a.send_chat(1)
+    a.receive("{\"id\":1,\"op\":\"chat.send\",\"ok\":false,\"error\":\"offline\"}")
+    assert a.chats[0].draft.value == "keep me" && !a.is_busy(1)
+    a.send_chat(1)
+    a.disconnect("test")
+    assert a.chats[0].draft.value == "keep me" && !a.is_busy(1)
+    a.receive("{\"event\":\"ready\"}")
+    for r in a.out { assert !r.contains("chat.send") }
+    a.send_chat(1)
+    let id = a.seq
+    a.chats[0].draft.set("new draft")
+    a.receive("{\"id\":$id,\"op\":\"chat.send\",\"ok\":true}")
+    assert a.chats[0].draft.value == "new draft"
+    a.receive("{\"event\":\"chat.error\",\"session\":\"view-1\",\"error\":\"subscription ended\"}")
+    assert a.chats[0].status == "failed" && a.warning == "subscription ended"
+}
+
+test "chat close detaches idle sessions and waits until a running chat finishes" {
+    let a = fixture()
+    a.start(.Chat)
+    a.chats[0].draft.set("work")
+    a.send_chat(1)
+    a.close(1, false)
+    assert a.out.len() == 1
+    a.receive("{\"event\":\"chat.state\",\"session\":\"view-1\",\"status\":\"idle\"}")
+    assert a.out.len() == 2 && a.out[1].contains("chat.detach")
+    let cmds = ui.Cmds.new<Msg>()
+    a.act(.Restore(1), mut cmds)
+    assert a.out.len() == 3 && a.out[2].contains("chat.attach")
+    a.close(1, false)
+    assert a.out.len() == 4 && a.out[3].contains("chat.detach")
+}
+
+test "untiled launch and explicit split keep distinct views" {
+    let a = fixture()
+    a.start(.Chat)
+    a.new_page("")
+    assert layout(a).first.id == 2 && layout(a).second.id == 0
+    desktop.sessions.tile(mut a.sessions, 1, false)
+    assert layout(a).first.id == 2 && layout(a).second.id == 1
+    a.start(.Terminal)
+    assert layout(a).first.id == 3 && layout(a).second.id == 0
+    a.visit(2)
+    assert layout(a).second.id == 1
+    a.sessions.fullscreen = true
+    assert layout(a).second.id == 0 && layout(a).side == 0.0
+}
+
+priv fn test_stage(a: App, mut v: ui.View<Routed>) { draw_main(1, a, mut v) }
+
+test "native vertical shell implements OpenCode spacing and pane placement" {
+    let a = fixture()
+    a.width = 1280.0
+    a.height = 820.0
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let root = ui.key("window").child("root").child("desktop")
+    let .Some(nav) = w.rect_of(root.child("sidebar").child("new")) else { assert false; return }
+    assert nav.x == 11.0 && nav.y == 50.0 && nav.w == 226.0 && nav.h == 28.0
+    let pane = root.child("body").child("pane-0")
+    let .Some(frame) = w.rect_of(pane) else { assert false; return }
+    assert frame.x == 248.0 && frame.y == 8.0 && frame.w == 1024.0 && frame.h == 804.0
+    let .Some(header) = w.rect_of(pane.child("header")) else { assert false; return }
+    assert header.x == frame.x && header.y == frame.y && header.h == 48.0
+}
+
+test "browser tiles share physical bounds with the declared scene" {
+    let a = fixture()
+    a.new_page("")
+    a.new_page("")
+    for stacked in [false, true] {
+        a.visit(1)
+        desktop.sessions.tile(mut a.sessions, 2, stacked)
+        let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        for id in 1u64..3u64 {
+            let root = ui.key("window").child("root").child("desktop").child("body").child("tiles").child("pane-$id")
+            let .Some(place) = a.placement(id) else { assert false; return }
+            let .Some(page) = w.rect_of(root.child("page")) else { assert false; return }
+            assert page.x == place.x && page.y == place.y + NAV_H && page.w == place.w && page.h == place.h - NAV_H
+        }
+    }
+}
+
+test "a picker only covers its own window, and a late park ack retires a closed page" {
+    let a = fixture()
+    a.new_page("")
+    a.new_page("")
+    a.pages[1].live = true
+    a.move_window(2, 0)
+    a.show(.Commands)
+    assert a.modal_visible(2) && !a.modal_visible(1)
+    assert a.placement(1) is .Some(_)
+    let cmds = ui.Cmds.new<Msg>()
+    a.act(.Cancel, mut cmds)
+    a.close_window(mut cmds)
+    assert a.window == 1 && a.parking.len() == 1
+    a.close(2, false)
+    assert a.page(2) is .None
+    assert a.finish_parking(browser.Event { id: 2, kind: "parked", data: "2" })
+    assert a.parking.is_empty()
+}
+
+test "deferred screenshot targets its originating window and fails after close" {
+    let a = fixture()
+    a.start(.Chat)
+    a.start(.Chat)
+    a.move_window(2, 0)
+    let cmds = ui.Cmds.new<Msg>()
+    a.show(.SavePng)
+    a.query.set("sample.png")
+    a.submit(mut cmds)
+    a.enter(1)
+    let .Capture(snapshot) = a.effects.pop()? else { assert false; return }
+    assert snapshot.path == "sample.png"
+    a.capture_due = .Some(snapshot)
+    assert a.capture_target() == 2
+    a.enter(2)
+    a.close_window(mut cmds)
+    assert a.window == 1 && a.capture_target() == 0
+}

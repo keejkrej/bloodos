@@ -1,0 +1,146 @@
+namespace desktop.editor
+
+fn scoped() -> GrantScope {
+    GrantScope {
+        connection: "device", environment: "dev", workspace: "worktree",
+        chat: "chat", run: "run", session: "file", view: "view"
+    }
+}
+
+test "Save acknowledges only the draft submitted, preserving later edits" {
+    let b = open("main", "word", "a")
+    paste(mut b, "a ")
+    assert b.dirty && begin_save(mut b)
+    paste(mut b, "bc ")
+    assert !begin_save(mut b)
+    saved(mut b, "b")
+    assert b.dirty && b.revision == "b" && text(b) == "a bc word"
+    change(mut b, .Undo)
+    assert !b.dirty && text(b) == "a word"
+    change(mut b, .Redo)
+    assert b.dirty && text(b) == "a bc word"
+    conflict(mut b, "other", "c")
+    assert !begin_save(mut b) && text(b) == "a bc word" && b.revision == "b"
+}
+
+test "Find references expire on use, takeover and editing" {
+    let b = open("main", "hello\nworld\nworld", "a")
+    let scope = scoped()
+    assert grant(mut b, scoped())
+    let wrong = scoped()
+    wrong.workspace = "other"
+    assert observe(b, wrong) is .None
+    let token = b.access.token
+    assert !act(mut b, scope, token, "approval", "allow")
+    assert act(mut b, scope, token, "find.open", "")
+    assert !act(mut b, scope, token, "find.fill", "world")
+    let next = b.access.token
+    assert act(mut b, scope, next, "find.fill", "world")
+    let fresh = b.access.token
+    assert act(mut b, scope, fresh, "find.next", "")
+    assert observe(b, scope) is .Some(obs) && obs.line == 2 && !b.focused
+    let old = b.access.token
+    pause(mut b)
+    assert observe(b, scope) is .None
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = on(mut b, .Resume, mut cmds)
+    assert !act(mut b, scope, old, "find.next", "")
+    paste(mut b, "earth")
+    assert observe(b, scope) is .None && !grant(mut b, scoped())
+}
+
+test "Preview is immutable and cannot be granted or saved" {
+    let b = open("main", "preview", "a")
+    b.truncated = true
+    paste(mut b, "oops")
+    assert text(b) == "preview"
+    assert !grant(mut b, scoped()) && !begin_save(mut b)
+}
+
+test "Background highlights never replace the user's selection or move the insertion point" {
+    let b = open("main", "here\nthere\nthere", "a")
+    let scope = scoped()
+    place(mut b, 4, false)
+    assert grant(mut b, scoped())
+    for op in ["find.open", "find.fill", "find.next", "find.next"] {
+        let token = b.access.token
+        assert act(mut b, scope, token, op, "there")
+    }
+    assert b.match_line == 3 && b.caret == 4 && b.anchor == 4
+    paste(mut b, "!")
+    assert text(b) == "here!\nthere\nthere"
+    assert observe(b, scope) is .None
+}
+
+test "Line and grapheme movement, selection, clipboard, and CRLF replacement" {
+    let b = open("main", "A✌️B\r\nsecond", "a")
+    let mods = ui.Mods {}
+    let _ = key_press(mut b, .Right, mods)
+    let _ = key_press(mut b, .Right, ui.Mods { shift: true })
+    let copy = key_press(mut b, .Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert copy is .Copy { data } && data == "✌️"
+    let _ = key_press(mut b, .Backspace, mods)
+    assert text(b) == "AB\r\nsecond"
+    let _ = key_press(mut b, .End, mods)
+    assert b.caret == 2
+    let _ = key_press(mut b, .Right, mods)
+    assert b.caret == 4
+    let _ = key_press(mut b, .Enter, mods)
+    assert text(b) == "AB\r\n\r\nsecond"
+}
+
+test "Reload requires explicit discard and retains the last saved base until reply" {
+    let b = open("main", "saved", "a")
+    let cmds = ui.Cmds.new<Msg>()
+    paste(mut b, "new ")
+    conflict(mut b, "changed", "b")
+    assert on(mut b, .Reload, mut cmds) is .None && b.confirm
+    assert on(mut b, .Cancel, mut cmds) is .None && !b.confirm
+    assert text(b) == "new saved"
+    assert on(mut b, .Reload, mut cmds) is .None && b.confirm
+    assert on(mut b, .Discard, mut cmds) is .Reload && !b.dirty
+    assert text(b) == "saved" && b.revision == "a"
+}
+
+test "Visual columns and pointer hit testing agree on two-column tab stops and Unicode" {
+    let b = open("main.blood", "a\tb\t\t世", "a")
+    let (rendered, first, cols, end) = visible(b.value, 0, b.value.len(), 0, 100)
+    assert rendered == "a b   世" && first == 0 && end == b.value.len() && cols == 8
+    for i in [0u64, 1, 2, 3, 4, 5, end] {
+        assert hit(b, 0, column(b.value, 0, i)) == i
+    }
+    assert gutter(999, 8.0) == 56.0 && gutter(1000, 8.0) == 64.0
+}
+
+test "Syntax scanning respects file type, comments, escaped quotes and Unicode" {
+    assert language("src/editor/draw.blood") == .Code && language("a.md") == .Plain
+    assert token("fn name()", 0, .Code) == (2u64, Ink.Keyword)
+    assert token("fn name()", 3, .Code) == (7u64, Ink.Keyword)
+    assert token("3.4", 0, .Plain) == (3u64, Ink.Plain)
+    assert token("id // hi", 3, .Code) == (8u64, Ink.Comment)
+    assert token("# hi", 0, .HashComments) == (4u64, Ink.Comment)
+    assert token("éclair", 0, .Code) == (7u64, Ink.Variable)
+    let string = "\"a\\\"//b\""
+    assert token(string, 0, .Code) == (string.len(), Ink.String)
+}
+
+test "Long source lines feed only the viewport into syntax highlighting" {
+    let value = ""
+    for i in 0..65536 { value.push("let x = 1; ") }
+    let (drawn, first, col, end) = visible(value, 0, value.len(), 0, 96)
+    assert drawn.len() == 96 && first == 0 && col == 96 && end == 96
+    assert token(drawn, 0, .Code) == (3u64, Ink.Keyword)
+    let (shifted, start, _, stop) = visible(value, 0, value.len(), 132, 192)
+    assert shifted == value[132..192] && start == 132 && stop == 192
+}
+
+test "Find steps backward and wraps without modifying the draft" {
+    let b = open("main", "one\ntwo\none", "a")
+    b.query.set("one")
+    find(mut b, 0)
+    assert b.match_line == 1
+    previous_match(mut b)
+    assert b.match_line == 3
+    previous_match(mut b)
+    assert b.match_line == 1 && !b.dirty
+}

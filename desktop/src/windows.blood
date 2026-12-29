@@ -1,0 +1,355 @@
+/// A workspace owns a set of native windows. The active profile is projected
+/// into App for updates. Drawing always reads the requested window's profile.
+/// Session data stays in App throughout a transfer, including unsaved edits.
+namespace desktop
+
+struct Routed { id: u64, msg: Msg }
+
+struct Profile {
+    id: u64
+    workspace: u64 = 1
+    restore: bool = false
+    width: f32 = 1200.0
+    height: f32 = 780.0
+    sidebar: bool = true
+    side_w: f32 = 240.0
+    active: u64 = 0
+    primary: u64 = 0
+    secondary: u64 = 0
+    stacked: bool = false
+    ratio: f64 = 0.5
+    focused: bool = false
+    fullscreen: bool = false
+}
+
+@derive(Copy)
+struct Parking { window: u64, page: u64, sent: bool = false }
+
+fn window_title(id: u64) -> str {
+    if id == 1 { "BloodOS" } else { "BloodOS · Window $id" }
+}
+
+fn App.profile(a: App, id: u64) -> Profile {
+    if id == a.window {
+        return Profile {
+            id, workspace: a.workspace, width: a.width, height: a.height, sidebar: a.sidebar, side_w: a.side_w,
+            active: a.sessions.active, primary: a.sessions.primary, secondary: a.sessions.secondary,
+            stacked: a.sessions.stacked, ratio: a.sessions.ratio, focused: a.sessions.focused, fullscreen: a.sessions.fullscreen
+        }
+    }
+    for p in a.windows { if p.id == id { return p.clone() } }
+    Profile { id: 0 }
+}
+
+priv fn App.remember(mut a: App) {
+    let p = a.profile(a.window)
+    for other in mut a.windows {
+        if other.workspace == p.workspace { other.restore = false }
+    }
+    p.restore = true
+    if a.windows.find_index(|old| old.id == p.id) is .Some(i) {
+        a.windows[i] = p
+    } else {
+        a.windows.push(p)
+    }
+}
+
+fn App.enter(mut a: App, id: u64) {
+    if a.window == id { return }
+    let p = a.profile(id)
+    if p.id == 0 { return }
+    a.remember()
+    a.window = id
+    a.workspace = p.workspace
+    a.width = p.width
+    a.height = p.height
+    a.sidebar = p.sidebar
+    a.side_w = p.side_w
+    a.sessions.window = id
+    a.sessions.active = p.active
+    a.sessions.primary = p.primary
+    a.sessions.secondary = p.secondary
+    a.sessions.stacked = p.stacked
+    a.sessions.ratio = p.ratio
+    a.sessions.focused = p.focused
+    a.sessions.fullscreen = p.fullscreen
+}
+
+fn App.window_ids(a: App) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for p in a.windows { if p.workspace == a.workspace { ids.push(p.id) } }
+    if ids.is_empty() { ids.push(a.window) }
+    ids
+}
+
+fn App.workspace_ids(a: App) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for p in a.windows { if !ids.contains(p.workspace) { ids.push(p.workspace) } }
+    if ids.is_empty() { ids.push(a.workspace) }
+    ids
+}
+
+fn App.main_window(a: App) -> u64 {
+    for p in a.windows { if p.workspace == a.workspace { return p.id } }
+    a.window
+}
+
+fn App.window_of(a: App, id: u64) -> u64 {
+    let i = desktop.sessions.row_index(a.sessions, id) ?? return 0
+    a.sessions.rows[i].window
+}
+
+fn App.placement(a: App, id: u64) -> Option<Placement> {
+    let win = a.window_of(id)
+    if win == 0 { return .None }
+    let p = a.profile(win)
+    if p.id == 0 || p.workspace != a.workspace { return .None }
+    let l = geometry(p)
+    if l.first.id == id { return .Some(l.first) }
+    if l.second.id == id { return .Some(l.second) }
+    .None
+}
+
+priv fn App.new_window(mut a: App, workspace: u64) -> u64 {
+    a.remember()
+    let id = a.next_window
+    a.next_window += 1
+    a.windows.push(Profile { id, workspace, width: a.width, height: a.height, sidebar: a.sidebar, side_w: a.side_w })
+    id
+}
+
+fn App.switch_workspace(mut a: App, workspace: u64) {
+    if workspace == a.workspace { return }
+    let id: u64 = 0
+    if workspace == 0 {
+        let next = a.next_workspace
+        a.next_workspace += 1
+        id = a.new_window(next)
+    } else {
+        for p in a.windows {
+            if p.workspace == workspace && (id == 0 || p.restore) { id = p.id }
+        }
+    }
+    if id == 0 { return }
+    a.enter(id)
+    a.want_focus = true
+}
+
+fn App.move_window(mut a: App, id: u64, window: u64) {
+    let i = desktop.sessions.row_index(a.sessions, id) ?? return
+    let source = a.sessions.rows[i].window
+    if source == window || !a.sessions.rows[i].open { return }
+    if window != 0 && (a.profile(window).id == 0 || a.profile(window).workspace != a.workspace) { return }
+    if a.profile(source).id == 0 || a.profile(source).workspace != a.workspace { return }
+    let target = if window == 0 { a.new_window(a.workspace) } else { window }
+    a.enter(source)
+    desktop.sessions.transfer(mut a.sessions, id, target)
+    a.enter(target)
+    desktop.sessions.select(mut a.sessions, id)
+    a.want_focus = true
+}
+
+fn App.drag_out(mut a: App, id: u64, x: f32, y: f32) -> bool {
+    if x >= 0.0 && y >= 0.0 && x < a.width && y < a.height { return false }
+    if a.window_of(id) != a.window { return false }
+    a.move_window(id, 0)
+    true
+}
+
+/// An X11 child dies with its old parent. Hide retiring windows until the
+/// browser confirms the WebView has been safely parked or reparented.
+fn App.parked(mut a: App, id: u64, source: u64) {
+    a.parking.retain(|p| p.page != id || p.window != source)
+}
+
+fn App.quit(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    for i in 0..a.sessions.rows.len() {
+        if a.sessions.rows[i].open && a.sessions.rows[i].dirty {
+            let id = a.sessions.rows[i].id
+            let window = a.sessions.rows[i].window
+            a.enter(window)
+            desktop.sessions.select(mut a.sessions, id)
+            a.target = id
+            a.show(.Dirty)
+            return
+        }
+    }
+    cmds.quit()
+}
+
+fn App.close_window(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    let source = a.window
+    let target = a.main_window()
+    if source == target {
+        for id in a.window_ids() { if id != source { target = id; break } }
+    }
+    // Keep an occupied workspace intact, including its detached sessions.
+    // Only an empty workspace disappears when closing its last window.
+    if source == target {
+        for p in a.windows { if p.workspace != a.workspace { target = p.id; break } }
+        if source == target { a.quit(mut cmds); return }
+        a.enter(target)
+        if a.sessions.rows.find_index(|r| r.window == source) is .None {
+            a.windows.retain(|p| p.id != source)
+        }
+        a.want_focus = true
+        return
+    }
+    let selected = a.sessions.active
+    for i in 0..a.sessions.rows.len() {
+        if a.sessions.rows[i].window != source { continue }
+        let page = a.sessions.rows[i].id
+        if a.page(page) is .Some(j) && a.pages[j].live { a.parking.push(Parking { window: source, page }) }
+        a.sessions.rows[i].window = target
+    }
+    a.enter(target)
+    a.windows.retain(|p| p.id != source)
+    if selected != 0 { desktop.sessions.select(mut a.sessions, selected) }
+    a.want_focus = true
+}
+
+priv fn declare_window(p: Profile, visible: bool, dark: bool, mut sh: ui.app.Shell<u64, Routed>) {
+    let id = p.id
+    sh.window_with(id, window_title(id), ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(p.width, p.height), min: .Some(ui.app.Size.new(420.0, 320.0)),
+            close: .Ask, visible
+        }
+        theme: if dark { .Dark } else { .Light }
+        capacity: 1024
+    })
+    sh.on_close(Routed { id, msg: .CloseWindow })
+    sh.on_change { w => Routed { id, msg: .Size { w: w.w, h: w.h } } }
+}
+
+fn declare(a: App, mut sh: ui.app.Shell<u64, Routed>) {
+    if a.windows.is_empty() { declare_window(a.profile(a.window), true, a.dark, mut sh) }
+    for p in a.windows { declare_window(a.profile(p.id), p.workspace == a.workspace, a.dark, mut sh) }
+    for i in 0..a.parking.len() {
+        let win = a.parking[i].window
+        if a.parking.find_index(|p| p.window == win) is .Some(at) && i == at {
+            declare_window(Profile { id: win }, false, a.dark, mut sh)
+        }
+    }
+}
+
+fn draw_main(id: u64, a: App, mut v: ui.View<Routed>) {
+    let p = a.profile(id)
+    if p.id == 0 || p.workspace != a.workspace { return }
+    v.scope("window", |move m: Msg| -> Routed { Routed { id, msg: move m } }) { mut v =>
+        draw_window(a, p, mut v)
+    }
+}
+
+fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
+    let id = r.id
+    // Size callbacks and host traffic may arrive for any window without
+    // activating it. Ignore callbacks for closed or hidden surfaces.
+    if r.msg is .News { a.news = true; return }
+    if r.msg is .WebNews { a.web_news = true; return }
+    let p = a.profile(id)
+    if p.id == 0 || p.workspace != a.workspace { return }
+    if r.msg is .Size { w, h } {
+        if w <= 0.0 || h <= 0.0 { return }
+        a.sync_window = id
+        if id == a.window { a.width = w; a.height = h }
+        else if a.windows.find_index(|win| win.id == id) is .Some(i) {
+            a.windows[i].width = w
+            a.windows[i].height = h
+        }
+        return
+    }
+    let passive = r.msg is .Terminal { msg: .Tick(_), .. }
+    let sub = ui.Cmds.new<Msg>()
+    if !passive && a.window != id && a.modal != .None {
+        // A popup belongs to the window where it was created. Leaving the
+        // window dismisses it without approving any pending request.
+        update(mut a, .Dismiss, mut sub)
+        a.want_focus = false
+    }
+    if !passive { a.enter(id) }
+    update(mut a, move r.msg, mut sub)
+    sub.drain { move e => cmds.push(e.map(|move m| Routed { id, msg: move m })) }
+}
+
+test "dragging a tile out preserves its ID, dirty state and the original window's geometry" {
+    let a = App { project: "proj", host: "local", prefix: "dev" }
+    let file = desktop.sessions.add(mut a.sessions, .Editor, "doc", false)
+    let term = desktop.sessions.add(mut a.sessions, .Terminal, "shell", false)
+    desktop.sessions.tile(mut a.sessions, file, false)
+    desktop.sessions.set_dirty(mut a.sessions, file, true)
+    assert !a.drag_out(file, 100.0, 100.0)
+    assert a.drag_out(file, -5.0, 100.0)
+    assert a.window_ids().len() == 2 && a.window_of(file) == 2 && a.window_of(term) == 1
+    assert a.profile(1).active == term && a.profile(1).secondary == 0
+    assert a.profile(2).active == file && a.placement(file) is .Some(_)
+    assert a.sessions.rows.len() == 2 && a.sessions.rows[0].dirty
+    let cmds = ui.Cmds.new<Routed>()
+    route(mut a, Routed { id: 1, msg: .Size { w: 940.0, h: 700.0 } }, mut cmds)
+    assert a.window == 2 && a.profile(1).width == 940.0 && a.profile(2).width == 1200.0
+    a.switch_workspace(0)
+    a.switch_workspace(1)
+    assert a.window == 2 && a.sessions.active == file
+    route(mut a, Routed { id: 2, msg: .CloseWindow }, mut cmds)
+    assert a.window == 1 && a.window_of(file) == 1 && a.sessions.active == file
+    assert a.sessions.rows[0].dirty && a.window_ids().len() == 1
+}
+
+test "closing a workspace cannot quit with dirty edits in a hidden workspace" {
+    let a = App { project: "proj", host: "local", prefix: "dev" }
+    let file = desktop.sessions.add(mut a.sessions, .Editor, "doc", false)
+    desktop.sessions.set_dirty(mut a.sessions, file, true)
+    a.switch_workspace(0)
+    assert a.workspace == 2 && a.window == 2 && a.workspace_ids().len() == 2
+    assert a.placement(file) is .None && a.sessions.active == 0
+    let cmds = ui.Cmds.new<Msg>()
+    a.close_window(mut cmds)
+    assert cmds.is_empty() && a.workspace == 1 && a.sessions.active == file
+    assert a.sessions.rows[0].dirty && a.placement(file) is .Some(_)
+    a.close_window(mut cmds)
+    assert cmds.is_empty() && a.modal == .Dirty && a.target == file
+    assert a.sessions.rows[0].dirty
+    desktop.sessions.set_dirty(mut a.sessions, file, false)
+    a.close_window(mut cmds)
+    assert cmds.pop() is .Some(.Quit)
+}
+
+test "workspaces preserve split geometry and inactive windows never claim focus" {
+    let a = App { project: "proj", host: "local", prefix: "dev" }
+    let one = desktop.sessions.add(mut a.sessions, .Chat, "one", false)
+    let two = desktop.sessions.add(mut a.sessions, .Chat, "two", false)
+    desktop.sessions.tile(mut a.sessions, one, true)
+    desktop.sessions.resize(mut a.sessions, 0.6)
+    a.switch_workspace(0)
+    let three = desktop.sessions.add(mut a.sessions, .Chat, "three", false)
+    assert a.window_of(three) == 2 && a.sessions.active == three
+    let cmds = ui.Cmds.new<Routed>()
+    route(mut a, Routed { id: 1, msg: .CloseWindow }, mut cmds)
+    assert a.window == 2 && a.workspace_ids().len() == 2
+    a.switch_workspace(1)
+    assert a.sessions.active == one && a.sessions.primary == two && a.sessions.ratio == 0.6
+    assert a.placement(one) is .Some(_) && a.placement(two) is .Some(_) && a.placement(three) is .None
+    a.switch_workspace(2)
+    assert a.sessions.active == three && !desktop.sessions.is_split(a.sessions)
+    let c = ui.Cmds.new<Msg>()
+    a.close_window(mut c)
+    assert a.workspace == 1 && a.window_of(three) == 2 && a.workspace_ids().len() == 2
+    desktop.sessions.set_dirty(mut a.sessions, one, true)
+    a.switch_workspace(2)
+    a.quit(mut c)
+    assert c.is_empty() && a.workspace == 1 && a.modal == .Dirty && a.target == one
+}
+
+
+test "narrow windows fold the secondary tile and restore its unchanged placement" {
+    let p = Profile { id: 1, active: 2, primary: 1, secondary: 2, width: 863.0, height: 600.0 }
+    assert geometry(p).first.id == 2 && geometry(p).second.id == 0
+    p.width = 864.0
+    assert geometry(p).first.id == 1 && geometry(p).second.id == 2
+    assert geometry(p).first.w == 420.0 && geometry(p).second.w == 420.0
+    p.stacked = true
+    p.height = 599.0
+    assert geometry(p).second.id == 0
+    p.height = 600.0
+    assert geometry(p).first.h == 240.0 && geometry(p).second.h == 240.0
+}

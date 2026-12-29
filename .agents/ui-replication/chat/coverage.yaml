@@ -1,0 +1,16 @@
+schema: ui-coverage/1
+surfaces:
+  - id: chat
+    kind: panel
+    entry: Open a BloodCode session
+    viewports: [1200x780, 960x620, 700x480]
+    states: [empty, assistant, user, tool, code, long-content, scrollback, approval, diff]
+    evidence: [packages/desktop/docs/assets/app-hero-dark.png, crates/session-view/src/timeline/rhythm.rs]
+    status: open
+  - id: chat.composer
+    kind: panel
+    entry: Focus draft
+    viewports: [1200x780, 960x620, 700x480]
+    states: [disabled, focused, edited, multiline, running, disconnected, failed]
+    evidence: [crates/session-view/src/composer/view.rs, crates/opencode-ui/src/style.rs]
+    status: open

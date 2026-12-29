@@ -1,0 +1,95 @@
+/// A line-local lexer for the clipped viewport. No file-wide parse or retained
+/// token array. Unknown extensions and clipped prefixes use plain code ink.
+namespace desktop.editor
+
+@derive(Copy, Eq)
+enum Language { Plain, Code, HashComments, Json }
+
+@derive(Copy, Eq)
+enum Ink { Plain, Variable, Keyword, Type, Constant, String, Comment, Punctuation }
+
+fn language(path: str) -> Language {
+    for suffix in [".blood", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".c", ".h", ".cpp", ".java", ".swift", ".cs"] {
+        if path.ends_with(suffix) { return .Code }
+    }
+    for suffix in [".py", ".sh", ".rb", ".yaml", ".yml", ".toml"] {
+        if path.ends_with(suffix) { return .HashComments }
+    }
+    if path.ends_with(".json") { .Json } else { .Plain }
+}
+
+// Rune CodeLook maps these oc-2 syntax roles to the OpenCode v2 palettes.
+fn ink(kind: Ink, dark: bool) -> ui.Color {
+    match kind {
+        .Plain => tone(dark, 0x6f6f6f, 0xa0a0a0)
+        .Variable => tone(dark, 0x171717, 0xededed)
+        .Keyword => tone(dark, 0xc83d8b, 0xf799c6)
+        .Type => tone(dark, 0x5230c2, 0x9e99f7)
+        .Constant => tone(dark, 0x007b80, 0x93e9f6)
+        .String => tone(dark, 0x198b43, 0x96e3a6)
+        .Comment => tone(dark, 0x5c5c5c, 0xaeaeae)
+        .Punctuation => tone(dark, 0x6f6f6f, 0x707070)
+    }
+}
+
+priv fn word(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (c >= '0' && c <= '9') || c >= 128
+}
+
+priv fn identify(s: str, call: bool) -> Ink {
+    match s {
+        "as" | "async" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue"
+        | "def" | "defer" | "else" | "enum" | "export" | "fails" | "fn" | "for" | "from"
+        | "func" | "function" | "if" | "impl" | "import" | "in" | "interface" | "is" | "let"
+        | "match" | "mod" | "move" | "mut" | "namespace" | "needs" | "new" | "package"
+        | "priv" | "private" | "provide" | "pub" | "public" | "return" | "static" | "struct"
+        | "switch" | "test" | "throw" | "trait" | "try" | "type" | "use" | "var" | "while" => .Keyword
+        "true" | "false" | "null" | "nil" | "None" | "True" | "False" => .Constant
+        "str" | "string" | "bool" | "boolean" | "f32" | "f64" | "u8" | "u16" | "u32" | "u64"
+        | "i8" | "i16" | "i32" | "i64" | "int" | "float" | "number" | "void" => .Type
+        _ => if s.byte(0) >= '0' && s.byte(0) <= '9' { .Constant }
+             else if s.byte(0) >= 'A' && s.byte(0) <= 'Z' { .Type }
+             else if call { .Keyword } else { .Variable }
+    }
+}
+
+fn token(s: str, at: u64, lang: Language) -> (u64, Ink) {
+    let c = s.byte(at)
+    let end = at + 1
+    if lang == .Plain { return (s.len(), .Plain) }
+    if (lang == .HashComments && c == '#') ||
+        (lang == .Code && c == '/' && end < s.len() && s.byte(end) == '/') {
+        return (s.len(), .Comment)
+    }
+    if c == '"' || c == '\'' || c == '`' {
+        while end < s.len() {
+            let b = s.byte(end)
+            end += 1
+            if b == c { break }
+            if b == '\\' && end < s.len() { end += 1 }
+        }
+        return (end, .String)
+    }
+    if word(c) {
+        while end < s.len() && word(s.byte(end)) { end += 1 }
+        return (end, identify(s[at..end], end < s.len() && s.byte(end) == '('))
+    }
+    (end, .Punctuation)
+}
+
+fn paint_code(mut v: ui.View<Msg>, s: str, lang: Language, dark: bool, rect: ui.Rect, cell: f32) {
+    let at: u64 = 0
+    let x = rect.x
+    let font = ui.Font.sized(13.0, MONO)
+    let runs: u64 = 0
+    while at < s.len() {
+        // Bound draw calls even on generated code with many one-cell tokens.
+        let (end, kind) = token(s, at, if runs < 96 { lang } else { .Plain })
+        if s.byte(at) != ' ' || end > at + 1 {
+            let _ = v.paint_text(s[at..end], ui.PaintText { at: ui.Rect { x, ..rect }, color: ink(kind, dark), font })
+            runs += 1
+        }
+        x += column(s, at, end).to_f32() * cell
+        at = end
+    }
+}

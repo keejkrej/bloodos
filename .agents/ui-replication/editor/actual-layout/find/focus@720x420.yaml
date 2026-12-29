@@ -1,0 +1,7 @@
+schema: ui-layout-spec/1
+meta: {surface: find, state: focus, viewport: {w: 720, h: 420}, dpr: 1, source: actual, method: hybrid, confidence: mixed, evidence: [/tmp/bloodos-edit.DzFmYWzp/find.png, desktop/src/editor/draw.blood]}
+nodes:
+  - {key: overlay, parent: viewer, order: 1, role: group, bounds: {x: 472, y: 52, w: 240, h: 28}, flow: {dir: row, gap: 8}, box: {padding: [0,4,0,8], border: [1,1,1,1]}}
+  - {key: query, parent: overlay, order: 0, role: field, size: {w: fill, h: 20}}
+  - {key: count, parent: overlay, order: 1, role: text, variant: line}
+  - {key: actions, parent: overlay, order: 2, role: group, size: {w: 60, h: 20}}

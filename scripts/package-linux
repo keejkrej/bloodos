@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Package the completed local build. Never glob out/, which may contain private files.
+set -euo pipefail
+umask 022
+cd "$(dirname -- "$0")/.."
+name=bloodos-linux-x86_64
+if [[ ! -f out/build-mode || $(<out/build-mode) != --release ||
+      ! -f out/host/profile || $(<out/host/profile) != '--release bundle=1' ||
+      out/bloodos -nt out/build-mode || out/bloodcode -nt out/build-mode ]]; then
+    echo "Run scripts/build --release before packaging." >&2
+    exit 1
+fi
+for dir in out out/{host,fonts,licenses,licenses/blood,licenses/wgpu-native,dist}; do
+    if [[ -L "$dir" ]]; then
+        echo "Refusing to package through a symlink at $dir." >&2
+        exit 1
+    fi
+done
+mkdir -p out/dist
+stage=$(mktemp -d "out/dist/.package.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+pkg="$stage/$name"
+mkdir -p "$pkg"/{host,fonts,licenses/{blood,wgpu-native}}
+for file in bloodos bloodcode bloodos-web.py libwgpu_native.so \
+    host/{client,device,mcp,service,tools}.mjs host/revision \
+    fonts/{inter.ttf,inter-440.ttf,inter-530.ttf,mono.ttf,inter-OFL.txt,ibmplexmono-OFL.txt} \
+    licenses/OpenCode.txt \
+    licenses/blood/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} \
+    licenses/wgpu-native/LICENSE.MIT; do
+    src="out/$file"
+    if [[ ! -f "$src" || ! -s "$src" || -L "$src" ]]; then
+        echo "Missing or invalid $src. Run scripts/build --release." >&2
+        exit 1
+    fi
+    install -m 644 "$src" "$pkg/$file"
+done
+chmod 755 "$pkg"/{bloodos,bloodcode}
+install -m 755 scripts/launch "$pkg/launch"
+install -m 644 docs/toolchain-packaging.md "$pkg/README.md"
+(
+    cd "$pkg"
+    find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+)
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -czf "$stage/$name.tar.gz" -C "$stage" "$name"
+chmod 600 "$stage/$name.tar.gz"
+mv -f "$stage/$name.tar.gz" "out/dist/$name.tar.gz"
+echo "Local preview archive saved to out/dist/$name.tar.gz"

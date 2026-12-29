@@ -1,0 +1,190 @@
+/// One app session. Text and undo are local until the host acknowledges the exact
+/// draft sent by Save. A later keystroke must never be cleared by a late reply.
+namespace desktop.editor
+
+pub struct Buffer {
+    pub path: str
+    pub revision: str
+    pub dirty: bool = false
+    pub truncated: bool = false
+    priv doc: ui.doc.Document
+    priv value: str
+    priv base: str
+    priv pending: Option<str> = .None
+    priv disk: Option<Snapshot> = .None
+    priv compare: bool = false
+    priv confirm: bool = false
+    priv lines: Vec<u64>
+    priv anchor: u64 = 0
+    priv caret: u64 = 0
+    priv first: u64 = 0
+    priv left: u64 = 0
+    priv rows: u64 = 16
+    priv cols: u64 = 48
+    priv focused: bool = false
+    priv dragging: bool = false
+    priv finding: bool = false
+    priv query_focused: bool = false
+    priv query: ui.TextField = ui.TextField {}
+    priv match_line: u64 = 0
+    priv access: Access = Access {}
+}
+
+priv struct Snapshot { value: str, revision: str, lines: Vec<u64> }
+
+pub fn open(path: str, text: str, revision: str) -> Buffer {
+    Buffer {
+        path: path.clone(), revision: revision.clone(), base: text.clone(),
+        doc: ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit {}),
+        value: text.clone(), lines: starts(text)
+    }
+}
+
+pub fn text(b: Buffer) -> str { b.value.clone() }
+
+pub fn can_save(b: Buffer) -> bool {
+    b.dirty && !b.truncated && b.pending is .None && b.disk is .None
+}
+
+pub fn begin_save(mut b: Buffer) -> bool {
+    if !can_save(b) { return false }
+    b.pending = .Some(b.value.clone())
+    true
+}
+
+pub fn saved(mut b: Buffer, revision: str) {
+    let .Some(snapshot) = std.mem.replace(mut b.pending, .None) else { return }
+    b.base = snapshot.clone()
+    b.revision = revision.clone()
+    b.dirty = b.base != b.value
+}
+
+pub fn save_failed(mut b: Buffer) { b.pending = .None }
+
+pub fn conflict(mut b: Buffer, text: str, revision: str) {
+    revoke(mut b)
+    b.pending = .None
+    b.disk = .Some(Snapshot { value: text.clone(), revision: revision.clone(), lines: starts(text) })
+    b.compare = false
+}
+
+fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn starts(value: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(0)
+    for i in 0..value.len() { if value.byte(i) == '\n' { out.push(i + 1) } }
+    move out
+}
+
+fn line_at(b: Buffer, byte: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = b.lines.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if b.lines[mid] > byte { hi = mid } else { lo = mid }
+    }
+    lo
+}
+
+fn row_end(value: str, lines: Vec<u64>, row: u64) -> u64 {
+    if row + 1 >= lines.len() { return value.len() }
+    let at = lines[row + 1] - 1
+    if at > lines[row] && value.byte(at - 1) == '\r' { at - 1 } else { at }
+}
+
+fn span(value: str, pos: u64, next: u64, col: u64) -> u64 {
+    if value.byte(pos) == '\t' { 2 - col % 2 } else { larger(1, std.text.grapheme_width(value[pos..next])) }
+}
+
+fn column(value: str, from: u64, to: u64) -> u64 {
+    let col: u64 = 0
+    let pos = from
+    while pos < to {
+        let next = std.text.next_grapheme(value, pos)
+        col += span(value, pos, next, col)
+        pos = next
+    }
+    col
+}
+
+fn hit(b: Buffer, row: u64, col: u64) -> u64 {
+    if row >= b.lines.len() { return b.value.len() }
+    let end = row_end(b.value, b.lines, row)
+    let pos = b.lines[row]
+    let x: u64 = 0
+    while pos < end && x < col {
+        let next = std.text.next_grapheme(b.value, pos)
+        x += span(b.value, pos, next, x)
+        pos = next
+    }
+    pos
+}
+
+fn reveal(mut b: Buffer) {
+    let row = line_at(b, b.caret)
+    let col = column(b.value, b.lines[row], b.caret)
+    if row < b.first { b.first = row }
+    if row >= b.first + b.rows { b.first = row + 1 - b.rows }
+    if col < b.left { b.left = col }
+    if col >= b.left + b.cols { b.left = col + 1 - b.cols }
+}
+
+pub fn goto_line(mut b: Buffer, line: u64) {
+    let index = smaller(larger(line, 1) - 1, b.lines.len() - 1)
+    let offset = b.lines[index]
+    place(mut b, offset, false)
+}
+
+fn place(mut b: Buffer, at: u64, extend: bool) {
+    b.caret = at
+    if !extend { b.anchor = at }
+    reveal(mut b)
+}
+
+fn change(mut b: Buffer, move edit: ui.doc.Edit) {
+    if b.truncated || b.compare { return }
+    let rev = b.doc.rev()
+    let .Some(delta) = b.doc.apply(rev, edit) else { return }
+    revoke(mut b)
+    b.value = b.doc.to_str()
+    b.lines = starts(b.value)
+    b.dirty = b.value != b.base
+    b.match_line = 0
+    let at = ui.doc.boundary(b.value, delta.at + delta.inserted_len, .After)
+    place(mut b, at, false)
+}
+
+fn insert(mut b: Buffer, value: str) {
+    let sel = ui.doc.Selection { anchor: b.anchor, caret: b.caret }
+    change(mut b, .Replace { selection: sel, text: value.clone() })
+}
+
+pub fn paste(mut b: Buffer, data: str) {
+    if !data.is_empty() { insert(mut b, data) }
+}
+
+/// The Find field and the editor's caret are independent of OS focus.
+/// Highlight the match in the existing buffer without emitting a Focus command.
+fn find(mut b: Buffer, start: u64) {
+    b.match_line = 0
+    if b.query.value.is_empty() { return }
+    let at = b.value.find_from(b.query.value, start) ?? b.value.find(b.query.value) ?? return
+    b.anchor = ui.doc.boundary(b.value, at, .Before)
+    b.caret = ui.doc.boundary(b.value, at + b.query.value.len(), .After)
+    b.match_line = line_at(b, at) + 1
+    reveal(mut b)
+}
+
+fn next_match(mut b: Buffer) {
+    let from = if b.match_line == 0 { 0u64 } else { b.caret }
+    find(mut b, from)
+}
+
+fn previous_match(mut b: Buffer) {
+    if b.query.value == "" { return }
+    let at = smaller(b.anchor, b.caret)
+    let from = b.value[0..at].rfind(b.query.value) ?? b.value.rfind(b.query.value) ?? return
+    find(mut b, from)
+}

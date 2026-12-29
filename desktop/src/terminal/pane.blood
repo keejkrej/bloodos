@@ -1,0 +1,227 @@
+/// Device-owned VT state. The desktop routes actions to the host or to its own
+/// clipboard and Browser policies. Only direct user input can request those.
+namespace desktop.terminal
+
+pub enum Msg { Input(ui.InputEvent), Tick(u64) }
+
+pub enum Action {
+    None
+    Send { data: str }
+    Resize { cols: u64, rows: u64 }
+    Paste
+    Copy { data: str }
+    Link { url: str }
+}
+
+pub struct Pane {
+    body: ui.terminal.PaneState
+    w: f32 = 0.0
+    h: f32 = 0.0
+    wheel: f32 = 0.0
+    now: u64 = 0
+    timer: bool = false
+    reply: str = ""
+}
+
+priv const LINE: f32 = 20.0
+
+priv fn paint(mut t: Pane, dark: bool) {
+    let kind: ui.terminal.ThemeKind = if dark { .Dark } else { .Light }
+    let theme = ui.terminal.Theme.for_kind(kind)
+    let ink = ui.terminal.Srgb { r: 22, g: 22, b: 22 }
+    theme.bg = if dark { ink } else { ui.terminal.Srgb { r: 255, g: 255, b: 255 } }
+    theme.fg = if dark { ui.terminal.Srgb { r: 250, g: 250, b: 250 } } else { ink }
+    theme.cursor = theme.fg
+    theme.cursor_text = theme.bg
+    t.body.set_custom_theme(move theme, kind)
+}
+
+pub fn open() -> Pane {
+    let t = Pane { body: ui.terminal.PaneState.with_scrollback(24, 80, .Dark, 5000, ui.terminal.HostPlatform.current()) }
+    t.body.set_metrics(ui.terminal.CellMetrics {
+        cell_w: 8.0, cell_h: LINE, pad_x: 12.0, pad_y: 8.0, ..ui.terminal.CellMetrics.default_mono()
+    }, 13.0)
+    t.body.mono_face = 17
+    t.body.bold_face = 17
+    t.body.italic_face = 17
+    t.body.bold_italic_face = 17
+    // Keep an idle terminal still, even on a software-rendered desktop.
+    t.body.cursor_blink_enabled = false
+    paint(mut t, true)
+    let acts: Vec<ui.terminal.PaneAction> = []
+    t.body.handle_input(.Focus(false), 0, mut acts)
+    t
+}
+
+pub fn grid(t: Pane) -> (u64, u64) {
+    let size = t.body.term.size()
+    (size.cols, size.rows)
+}
+
+pub fn resize(mut t: Pane, width: f32, height: f32, dark: bool) -> Action {
+    if (t.body.theme_kind() is .Dark) != dark { paint(mut t, dark) }
+    if width == t.w && height == t.h { return .None }
+    if width < 32.0 || height < 36.0 || !std.f32.is_finite(width) || !std.f32.is_finite(height) { return .None }
+    t.w = width
+    t.h = height
+    let acts: Vec<ui.terminal.PaneAction> = []
+    t.body.handle_input(.Resize { width_pt: width, height_pt: height }, t.now, mut acts)
+    // Commit the grid immediately, including when a hidden tab becomes visible.
+    t.body.tick(t.now + 50_000_000, mut acts)
+    for act in acts {
+        if act is .ResizePty { size, .. } { return .Resize { cols: size.cols, rows: size.rows } }
+    }
+    .None
+}
+
+priv fn bytes(acts: Vec<ui.terminal.PaneAction>) -> str {
+    let out = std.bytes.Bytes.new()
+    for a in acts { if a is .SendBytes(b) { out.push_bytes(b.view_of()) } }
+    out.to_str() ?? ""
+}
+
+pub fn feed(mut t: Pane, data: str, reset: bool) {
+    let acts: Vec<ui.terminal.PaneAction> = []
+    if reset {
+        t.reply = ""
+        t.body.feed(std.bytes.of_str("\x1bc"), t.now, mut acts)
+        t.body.clear_scrollback()
+    }
+    t.body.feed(std.bytes.of_str(data), t.now, mut acts)
+    // No effects from a snapshot. Ignore programmatic clipboard/URL requests on live streams too.
+    if !reset { t.reply.push(bytes(acts)) }
+}
+
+pub fn take_reply(mut t: Pane) -> str { std.mem.replace(mut t.reply, "") }
+
+priv fn from_user(acts: Vec<ui.terminal.PaneAction>) -> Action {
+    for act in acts {
+        match act {
+            .RequestPaste => return .Paste
+            .CopyText(s) => return .Copy { data: s.clone() }
+            .OpenLink(.Url(u)) => {
+                if u.starts_with("https://") || u.starts_with("http://") { return .Link { url: u.clone() } }
+            }
+            _ => ()
+        }
+    }
+    let data = bytes(acts)
+    if data == "" { .None } else { .Send { data } }
+}
+
+/// The desktop has already confirmed this paste with the user when required.
+pub fn paste(mut t: Pane, data: str) -> Action {
+    if data == "" { return .None }
+    let acts: Vec<ui.terminal.PaneAction> = []
+    t.body.handle_input(.Paste(data.clone()), t.now, mut acts)
+    if t.body.overlay is .SafePaste(_) { t.body.confirm_paste(mut acts) }
+    from_user(acts)
+}
+
+priv fn modifiers(m: ui.Mods) -> vt.KeyMods {
+    let mac = ui.terminal.HostPlatform.current() is .MacOs
+    vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: if mac { m.ctrl } else { m.cmd }, super_key: if mac { m.cmd } else { m.ctrl } }
+}
+
+priv fn key_input(t: Pane, key: ui.KeyIn, mods: ui.Mods, repeat: bool) -> Option<ui.terminal.PaneInput> {
+    let m = modifiers(mods)
+    let context = ui.terminal.InputContext { overlay_open: !(t.body.overlay is .None), has_selection: t.body.selection is .Some(_) }
+    let k: vt.Key = match key {
+        .Char { ch } => {
+            if ui.terminal.shortcut_from_host(ch.to_i32(), m, context) is .Some(shortcut) { return .Some(move shortcut) }
+            // Printable keys arrive through Text. Keep the command palette with the desktop.
+            if (!m.ctrl && !m.alt) || (mods.cmd && mods.shift && (ch == 'p' || ch == 'P')) { return .None }
+            .Char(ch)
+        }
+        .Tab => { if mods.cmd { return .None }; .Tab }
+        .Enter => .Enter
+        .Escape => { if context.overlay_open { return .Some(.CloseOverlay) }; .Escape }
+        .Backspace => .Backspace
+        .Space => .Char(32)
+        .Delete => .Delete
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .F { n } => { if n == 6 || n == 11 { return .None }; .F(n) }
+        _ => return .None
+    }
+    let text = if key is .Space && !m.ctrl && !m.alt { " " } else { "" }
+    .Some(.Key(vt.KeyEvent { key: k, mods: m, action: if repeat { .Repeat } else { .Press }, text }))
+}
+
+priv fn button(b: ui.Button) -> vt.MouseButton {
+    match b { .Left => .Left, .Right => .Right, _ => .Middle }
+}
+
+priv fn input(mut t: Pane, e: ui.InputEvent) -> Option<ui.terminal.PaneInput> {
+    let (x_pt, y_pt, mods) = (e.x, e.y, modifiers(e.mods))
+    let (col, row) = t.body.metrics.hit_cell(x_pt, y_pt, t.body.term.size())
+    match e.kind {
+        .Down { button: b, clicks: n } => {
+            let clicks: ui.terminal.ClickKind = if n <= 1 { .Single } else if n == 2 { .Double } else { .Triple }
+            .Some(.PointerDown { button: button(b), col, row, x_pt, y_pt, clicks, mods })
+        }
+        .Move => .Some(.PointerMove { col, row, x_pt, y_pt, mods })
+        .Up { button: b } => .Some(.PointerUp { button: button(b), col, row, x_pt, y_pt, mods })
+        .Cancel => .Some(.PointerUp { button: .Left, col, row, x_pt, y_pt, mods })
+        .Wheel { dy, .. } => {
+            if !std.f32.is_finite(dy) { return .None }
+            t.wheel = std.f32.clamp(t.wheel + dy, -20_000.0, 20_000.0)
+            let lines = std.f32.trunc(t.wheel / LINE)
+            t.wheel -= lines * LINE
+            if lines == 0.0 { return .None }
+            .Some(.Scroll { delta_lines: -lines.to_i64(), col, row, x_pt, y_pt, mods })
+        }
+        .Key { key, repeat } => key_input(t, key, e.mods, repeat)
+        .Text { text } => .Some(.Commit { text: text.clone(), composed: !(t.body.ime is .Inactive) })
+        .Composing { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        _ => .None
+    }
+}
+
+pub fn wants_focus(msg: Msg) -> bool {
+    msg is .Input(e) && (e.kind is .Down { .. } || e.kind is .Focus)
+}
+
+pub fn on(mut t: Pane, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Action {
+    let acts: Vec<ui.terminal.PaneAction> = []
+    match msg {
+        .Input(e) => {
+            if e.time_ns > t.now { t.now = e.time_ns }
+            if input(mut t, e) is .Some(i) { t.body.handle_input(i, t.now, mut acts) }
+        }
+        .Tick(at) => {
+            t.timer = false
+            if at > t.now { t.now = at }
+        }
+    }
+    t.body.tick(t.now, mut acts)
+    // One outstanding wakeup per focused terminal. Hidden sessions need no polling.
+    if !t.timer && t.body.focused && t.body.next_tick_deadline_ns(t.now) is .Some(at) {
+        let delay = if at > t.now + 10_000_000 { at - t.now } else { 10_000_000u64 }
+        t.timer = true
+        cmds.after(std.time.millis((delay / 1_000_000).to_i64()), .Tick(t.now + delay))
+    }
+    from_user(acts)
+}
+
+pub fn draw(t: Pane, mut v: ui.View<Msg>, dark: bool) {
+    let bg = ui.Color.from_rgb(if dark { 0x161616 } else { 0xffffff }, 1.0)
+    v.stack("terminal", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(bg), clip_children: true }) }) { mut v =>
+        ui.terminal.view_pane(t.body, mut v)
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Key { key, repeat } => if key_input(t, key, e.mods, repeat) is .Some(_) { .Send(.Input(move e)) } else { .Pass }
+            .Down { .. } | .Move | .Up { .. } | .Cancel | .Wheel { .. } | .Text { .. } | .Composing { .. } | .Focus | .Blur => .Send(.Input(move e))
+            _ => .Pass
+        }
+    }
+}

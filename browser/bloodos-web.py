@@ -1,0 +1,478 @@
+"""Private GTK 3 main loop for the BloodOS Linux shell's WebKitGTK children."""
+
+import ctypes
+import json
+import os
+import re
+import secrets
+import socket
+import sys
+import time
+from urllib.parse import urlsplit
+
+# An X11 child can be attached to a Blood XCB shell, including Xwayland.
+# Native Wayland windows do not have an XID and must fail before spawning.
+os.environ["GDK_BACKEND"] = "x11"
+os.environ["GDK_SCALE"] = "1"  # Placement coordinates are physical X11 pixels.
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkX11", "3.0")
+gi.require_version("WebKit2", "4.1")
+from gi.repository import Gdk, GdkX11, GLib, Gtk, WebKit2 as WebKit
+
+
+# GTK keeps the popup as a toplevel so its frame clock survives relocation.
+# Reparent only the underlying X11 child through GTK's own display connection.
+x11 = ctypes.CDLL("libX11.so.6")
+gdk = ctypes.CDLL("libgdk-3.so.0")
+gdk.gdk_x11_get_default_xdisplay.restype = ctypes.c_void_p
+x11.XReparentWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                              ctypes.c_int, ctypes.c_int]
+
+
+def reparent(window, parent, x, y):
+    x11.XReparentWindow(gdk.gdk_x11_get_default_xdisplay(), window.get_xid(), parent.get_xid(), x, y)
+
+
+def origin(url):
+    """Conservative URL subset. Recheck the engine's committed location too."""
+    if not isinstance(url, str) or len(url) > 8192 or re.search(r"[\x00-\x20\\\x7f]", url):
+        return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if not host or parts.username is not None or not host.isascii() or port == 0:
+        return None
+    if host != "::1" and not re.fullmatch(r"[a-z0-9._-]+", host):
+        return None
+    if parts.scheme != "https" and not (
+        parts.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")
+    ):
+        return None
+    if host == "::1":
+        host = "[::1]"
+    if port == (443 if parts.scheme == "https" else 80):
+        port = None
+    return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
+
+
+# Executed only in a named, isolated script world. No web content can invoke
+# the shell, provide script source or access this map. The agent gets a narrow
+# set of actions, never a CSS selector or a JavaScript evaluation endpoint.
+SCRIPT = r"""
+(args => {
+  const err = error => JSON.stringify({error});
+  const ok = result => JSON.stringify({result});
+  if (location.origin !== args.origin) return err('access_denied');
+  const visible = el => {
+    if (!el.isConnected || el.closest('[hidden],[inert],[aria-hidden=true]')) return false;
+    if (el.checkVisibility && !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))
+      return false;
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return s.visibility === 'visible' && s.display !== 'none' && s.opacity !== '0'
+      && r.width > 0 && r.height > 0 && r.left < innerWidth && r.right > 0
+      && r.top < innerHeight && r.bottom > 0;
+  };
+  const secret = el => el.type === 'password' || el.type === 'hidden'
+    || /password|one-time-code|cc-|secret|token/i.test(el.autocomplete+' '+el.name);
+  const label = el => String(el.getAttribute('aria-label') || el.labels?.[0]?.innerText
+    || (el.matches('button,a') ? el.innerText : '') || el.placeholder || el.title || '').trim().slice(0,128);
+  const signature = el => [el.tagName,el.type,el.name,label(el),el.getAttribute('href')];
+  if (args.op === 'observe') {
+    const refs = new Map(), controls = [];
+    globalThis.bloodosRefs = {generation:args.generation, refs};
+    let scanned = 0;
+    for (const el of document.querySelectorAll('input,textarea,button,a[href],select')) {
+      if (++scanned > 4096) break;
+      if (!visible(el) || secret(el)) continue;
+      const ref = args.nonce + '-' + controls.length;
+      const role = el.matches('a') ? 'link' : el.matches('button') ? 'button'
+        : el.matches('textarea') || ['text','search','email','url','tel'].includes(el.type)
+          ? 'textbox' : el.type;
+      refs.set(ref,{el, sig:JSON.stringify(signature(el))});
+      controls.push({ref,role,name:label(el),enabled:!el.matches(':disabled,[aria-disabled=true]')});
+      if (controls.length >= 32) break;
+    }
+    const chunks = [];
+    const walker = document.createTreeWalker(document.body || document, NodeFilter.SHOW_TEXT);
+    let len = 0, node, count = 0;
+    while ((node=walker.nextNode()) && count++ < 4096 && len < 4096) {
+      const el = node.parentElement;
+      if (!el || el.closest('script,style,input,textarea,select,[contenteditable]') || !visible(el)) continue;
+      const text = node.data.trim().slice(0,4096-len);
+      if (text) { chunks.push(text); len += text.length + 1; }
+    }
+    return ok({text:chunks.join(' '),controls});
+  }
+  if (args.op === 'scroll') {
+    window.scrollBy(0, (args.direction === 'up' ? -1 : 1)*innerHeight);
+    return ok({top:scrollY,bottom:scrollY+innerHeight});
+  }
+  if (globalThis.bloodosRefs?.generation !== args.generation) return err('stale');
+  const old = globalThis.bloodosRefs.refs.get(args.ref);
+  if (!old || !visible(old.el) || old.sig !== JSON.stringify(signature(old.el))) return err('stale');
+  const el = old.el, box = el.getBoundingClientRect();
+  const hit = document.elementFromPoint((Math.max(0,box.left)+Math.min(innerWidth,box.right))/2,
+                                       (Math.max(0,box.top)+Math.min(innerHeight,box.bottom))/2);
+  if (!hit || !el.contains(hit) || el.matches(':disabled,[aria-disabled=true]')) return err('blocked');
+  if (secret(el) || el.type === 'file') return err('unsupported');
+  // Conservative prompts for recognizable high-impact actions. A site may
+  // implement arbitrary side effects, so this cannot infer a site's intent.
+  const context = [label(el), el.name, el.id, el.getAttribute('href'),
+    el.form?.getAttribute('action'), el.type === 'submit' ? el.value : ''].join(' ');
+  if (/\b(delete|destroy|remove|publish|deploy|buy|purchase|checkout|pay|payment|confirm|send|transfer|sign\s*(in|up)|log\s*in|authenticate|authorize|password|passcode|otp|mfa)\b/i.test(context)
+      || el.form?.querySelector('input[type=password],input[autocomplete^="cc-"]'))
+    return err('sensitive');
+  if (args.op === 'fill') {
+    if (el.readOnly || !el.matches('textarea,input') ||
+        !['text','textarea','search','email','url','tel'].includes(el.type)) return err('unsupported');
+    el.value = args.text;
+    el.dispatchEvent(new Event('input',{bubbles:true}));
+    el.dispatchEvent(new Event('change',{bubbles:true}));
+  } else if (args.op === 'click') {
+    if (!el.matches('button,a[href],input[type=button],input[type=submit],input[type=checkbox],input[type=radio]'))
+      return err('unsupported');
+    el.click();
+  } else return err('unsupported');
+  return ok({dispatched:true});
+})
+"""
+
+
+class Tab:
+    def __init__(self, owner, ident, url, agent):
+        self.owner, self.ident = owner, ident
+        self.generation = self.level = self.origin = self.pending = None
+        self.loading = True
+        self.parent = owner.parking
+        self.approved = origin(url) if agent else None
+        self.failed_load = False
+        self.document = 0
+        self.context = WebKit.WebContext.new_ephemeral()
+        self.context.set_sandbox_enabled(True)
+        self.context.connect("download-started", lambda _, download: download.cancel())
+        self.web = WebKit.WebView.new_with_context(self.context)
+        # Keep a single isolated world alive across evaluate_javascript calls.
+        world = WebKit.UserScript.new_for_world("globalThis.bloodosRefs = null",
+            WebKit.UserContentInjectedFrames.TOP_FRAME, WebKit.UserScriptInjectionTime.START,
+            "bloodos-view", None, None)
+        self.web.get_user_content_manager().add_script(world)
+        self.web.get_settings().set_enable_developer_extras(False)
+        self.web.connect("load-changed", self.loaded)
+        self.web.connect("load-failed", self.failed)
+        self.web.connect("web-process-terminated", self.terminated)
+        self.web.connect("notify::title", self.title)
+        self.web.connect("decide-policy", self.policy)
+        self.web.connect("permission-request", self.deny)
+        self.web.connect("show-notification", lambda *_: True)
+        self.web.connect("run-file-chooser", self.cancel)
+        self.web.connect("authenticate", self.cancel)
+        self.web.connect("enter-fullscreen", lambda *_: True)
+        self.web.connect("context-menu", lambda *_: True)
+        self.web.connect("script-dialog", lambda *_: True)
+        self.web.connect("button-press-event", self.pointer)
+        self.web.connect("scroll-event", self.intervene)
+        self.web.connect("key-press-event", self.key)
+        # Reparent before mapping. A background tab never maps a window or
+        # activates a keyboard seat. Keep a real viewport for DOM layout.
+        self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
+        self.win.set_focus_on_map(False)
+        self.win.set_default_size(900, 600)
+        self.win.add(self.web)
+        self.web.show()
+        self.win.realize()
+        reparent(self.win.get_window(), self.parent, 0, 0)
+        self.web.load_uri(url)
+
+    def send(self, kind, data=""):
+        self.owner.send(self.ident, kind, data)
+
+    def place(self, xid, x, y, w, h, retiring=None):
+        show = w > 0 and h > 0
+        target = self.owner.parking
+        if show:
+            target = self.owner.parent
+            if xid:
+                target = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), xid)
+            if not target or target.is_destroyed():
+                self.send("error", "Missing target window")
+                return
+        window = self.win.get_window()
+        if self.parent != target:
+            self.blur()
+            if not show:
+                self.win.hide()
+            reparent(window, target, x, y)
+            self.parent = target
+        if show:
+            self.win.resize(w, h)
+            self.win.move(x, y)
+            self.win.show()
+            window.move_resize(x, y, w, h)
+        # Release the old parent only after the X server completed the move.
+        window.get_display().sync()
+        if retiring is not None:
+            self.send("parked", retiring)
+        else:
+            self.send("placed", str(target.get_xid()) if show else "0")
+
+    def blur(self):
+        if self.win.get_visible() and self.win.has_toplevel_focus():
+            self.parent.focus(Gdk.CURRENT_TIME)
+
+    def focus(self):
+        if self.win.get_visible():
+            self.web.grab_focus()
+            self.win.get_window().focus(Gdk.CURRENT_TIME)
+
+    def pointer(self, *_):
+        self.send("focus")
+        self.intervene()
+        self.focus()
+        return False
+
+    def intervene(self, *_):
+        self.approved = None
+        if self.generation:
+            self.retire("paused")
+        return False
+
+    def key(self, _, event):
+        shortcuts = {Gdk.KEY_F11: "f11", Gdk.KEY_F6: "f6"}
+        if event.state & Gdk.ModifierType.SHIFT_MASK:
+            shortcuts[Gdk.KEY_F6] = "shift-f6"
+            if event.state & Gdk.ModifierType.CONTROL_MASK:
+                shortcuts[Gdk.KEY_P] = shortcuts[Gdk.KEY_p] = "palette"
+        if event.keyval in shortcuts:
+            self.parent.focus(event.time)
+            self.send("shortcut", shortcuts[event.keyval])
+            return True
+        return self.intervene()
+
+    def cancel(self, _, request):
+        request.cancel()
+        return True
+
+    def deny(self, _, request):
+        request.deny()
+        return True
+
+    def title(self, view, *_):
+        self.send("title", (view.get_title() or "")[:160])
+
+    def failed(self, _view, _event, _uri, _error):
+        if self.failed_load:
+            return True
+        self.failed_load = True
+        self.retire("revoked")
+        self.send("error", "Page failed to load")
+        return True
+
+    def terminated(self, *_):
+        self.failed_load = True
+        self.retire("revoked")
+        self.send("error", "Web process stopped")
+
+    def policy(self, _view, decision, kind):
+        if kind == WebKit.PolicyDecisionType.RESPONSE:
+            if decision.is_mime_type_supported():
+                return False
+        elif kind == WebKit.PolicyDecisionType.NAVIGATION_ACTION:
+            target = origin(decision.get_navigation_action().get_request().get_uri())
+            authorized = self.origin or self.approved
+            if target and (not authorized or target == authorized):
+                return False
+        self.failed_load = True
+        decision.ignore()
+        self.retire("revoked")
+        self.send("error", "Navigation blocked")
+        return True
+
+    def loaded(self, view, event):
+        if event == WebKit.LoadEvent.STARTED:
+            self.loading = True
+            self.failed_load = False
+            self.document += 1
+            if self.pending:
+                self.reply(self.pending, error="stale")
+        if event == WebKit.LoadEvent.COMMITTED:
+            self.document += 1
+            url = view.get_uri()
+            authorized = self.origin or self.approved
+            if authorized and origin(url) != authorized:
+                self.failed_load = True
+                self.retire("revoked")
+                view.stop_loading()
+                self.send("error", "Unexpected origin")
+                return
+            self.send("url", url[:8192])
+        if event == WebKit.LoadEvent.FINISHED:
+            self.loading = False
+            if not self.failed_load:
+                self.send("loaded", origin(view.get_uri()) or "")
+
+    def retire(self, status):
+        active = self.generation
+        self.generation = self.level = self.origin = None
+        if self.pending:
+            self.reply(self.pending, error=status)
+        if active:
+            self.send(status)
+
+    def grant(self, data):
+        grant = json.loads(data)
+        target = grant.get("origin")
+        level = grant.get("level")
+        if self.loading or self.failed_load or level not in ("read", "control") or not target or target != origin(self.web.get_uri()):
+            self.send("error", "Grant requires a matching, loaded origin")
+            return
+        self.retire("revoked")
+        self.origin, self.level = target, level
+        self.generation = secrets.token_hex(16)
+        self.send("granted", self.generation)
+
+    def reply(self, request, result=None, error=None):
+        value = {"request": request.get("request"), "ok": not error}
+        value.update({"error": error} if error else {"result": result})
+        self.send("reply", json.dumps(value, ensure_ascii=False))
+        if self.pending is request:
+            self.pending = None
+
+    def action(self, data):
+        request = json.loads(data)
+        op = request.get("op")
+        if not self.generation or self.generation != request.get("generation"):
+            return self.reply(request, error="access_denied")
+        if self.pending or self.loading:
+            return self.reply(request, error="busy")
+        if op not in ("observe", "wait", "fill", "click", "scroll"):
+            return self.reply(request, error="unsupported")
+        if op not in ("observe", "wait") and self.level != "control":
+            return self.reply(request, error="access_denied")
+        if op in ("fill", "click") and not isinstance(request.get("ref"), str):
+            return self.reply(request, error="stale")
+        if op == "scroll" and request.get("direction") not in ("up", "down"):
+            return self.reply(request, error="unsupported")
+        if op in ("fill", "wait"):
+            text = request.get("text")
+            if not isinstance(text, str) or len(text) > 4096:
+                return self.reply(request, error="unsupported")
+        self.pending = request
+        self.evaluate(request, self.document, time.monotonic() + 5)
+
+    def evaluate(self, request, document, deadline):
+        if self.pending is not request:
+            return False
+        if document != self.document or origin(self.web.get_uri()) != self.origin:
+            self.reply(request, error="stale")
+            return False
+        args = dict(request, origin=self.origin, nonce=secrets.token_hex(12))
+        if request["op"] == "wait":
+            args["op"] = "observe"
+        script = SCRIPT + "(" + json.dumps(args) + ")"
+        self.web.evaluate_javascript(script, -1, "bloodos-view", None, None,
+                                     self.evaluated, (request, document, deadline))
+        return False
+
+    def evaluated(self, view, res, args):
+        request, document, deadline = args
+        if self.pending is not request:
+            return
+        if document != self.document or origin(view.get_uri()) != self.origin:
+            return self.reply(request, error="stale")
+        try:
+            value = json.loads(view.evaluate_javascript_finish(res).to_string())
+        except (GLib.Error, ValueError):
+            return self.reply(request, error="unsupported")
+        if request["op"] == "wait" and "result" in value and request["text"] not in value["result"]["text"]:
+            if time.monotonic() >= deadline:
+                return self.reply(request, error="timeout")
+            GLib.timeout_add(100, self.evaluate, request, document, deadline)
+            return
+        self.reply(request, **value)
+        if value.get("error") == "sensitive":
+            self.retire("paused")
+
+
+class Browser:
+    def __init__(self, child_socket, parent):
+        self.sock, self.parent, self.tabs = child_socket, parent, {}
+        self.staging = Gtk.Window(type=Gtk.WindowType.POPUP)
+        self.staging.realize()
+        self.parking = self.staging.get_window()
+        GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, self.receive)
+
+    def send(self, ident, kind, data=""):
+        message = json.dumps(dict(id=ident, kind=kind, data=data), ensure_ascii=False).encode()
+        if len(message) > 65536:
+            return self.send(ident, "error", "Oversized WebView reply")
+        try:
+            self.sock.send(message, socket.MSG_DONTWAIT)
+        except OSError:
+            Gtk.main_quit()
+
+    def receive(self, *_):
+        packet = self.sock.recv(65536)
+        if not packet:
+            Gtk.main_quit()
+            return False
+        ident = 0
+        try:
+            message = json.loads(packet)
+            ident, kind, data = message["id"], message["kind"], message["data"]
+            tab = self.tabs.get(ident)
+            if kind in ("open", "open_for_agent"):
+                if not origin(data):
+                    self.send(ident, "error", "Use an HTTPS or loopback HTTP address")
+                elif tab and kind == "open_for_agent":
+                    self.send(ident, "error", "Duplicate tab")
+                elif tab:
+                    tab.retire("revoked")
+                    tab.approved = None
+                    tab.web.load_uri(data)
+                else:
+                    self.tabs[ident] = Tab(self, ident, data, kind == "open_for_agent")
+            elif tab and kind == "close":
+                tab.retire("revoked")
+                tab.win.destroy()
+                del self.tabs[ident]
+            elif kind == "park":
+                if tab:
+                    tab.place(0, 0, 0, 0, 0, data)
+                else:
+                    self.send(ident, "parked", data)
+            elif tab and kind == "place":
+                tab.place(*data)
+            elif tab and kind == "focus":
+                tab.focus()
+            elif tab and kind == "blur":
+                tab.blur()
+            elif tab and kind == "reload":
+                tab.intervene()
+                tab.web.reload()
+            elif tab and kind in ("pause", "revoke"):
+                tab.retire("paused" if kind == "pause" else "revoked")
+            elif tab and kind == "grant":
+                tab.grant(data)
+            elif tab and kind == "action":
+                tab.action(data)
+            else:
+                self.send(ident, "error", "Unknown tab or operation")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.send(ident, "error", "Invalid WebView request")
+        return True
+
+
+if __name__ == "__main__":
+    parent = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(sys.argv[1]))
+    if parent is None:
+        sys.exit("Missing X11 parent")
+    Browser(socket.socket(fileno=3), parent)
+    Gtk.main()

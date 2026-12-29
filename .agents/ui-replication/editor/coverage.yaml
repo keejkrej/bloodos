@@ -1,0 +1,5 @@
+schema: ui-coverage/1
+surfaces:
+  - {id: source, kind: panel, entry: Open a source file, viewports: [720x420, 350x420], states: [default, focus, selection, long-content, overflow, empty, hover], evidence: [viewer/toolbar.rs, opencode-code-view/src/file/view/build.rs], status: open}
+  - {id: find, kind: panel, entry: Ctrl+F, viewports: [720x420, 350x420], states: [focus, match, no-match], evidence: [opencode-code-view/src/find_bar.rs], status: open}
+  - {id: editing, kind: panel, entry: Type in source, viewports: [720x420, 350x420], states: [modified, conflict, confirming, saving, truncated, agent-active, paused], evidence: [desktop/src/editor/draw.blood], status: unknown, reason: BloodOS-specific editing and grants}

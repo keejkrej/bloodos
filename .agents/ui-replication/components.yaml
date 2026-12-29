@@ -1,0 +1,7 @@
+schema: ui-components/1
+components:
+  panel: {radius: 10, border_physical_px: 1, fill: panel, border: border, inset: 8}
+  header: {height: 48, title: title}
+  sidebar: {width_default: 240, gutters: [0, 3, 10, 11], fill: ground}
+  action: {height: 28, icon: 16, padding_x: 8, gap: 8, radius: 6}
+  address: {bar_height: 44, focus_outline_pt: 1}

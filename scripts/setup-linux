@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Install the pinned build inputs under the user's cache. No root privileges.
+set -euo pipefail
+
+if [[ $(uname -sm) != 'Linux x86_64' ]]; then
+    echo "The current build supports Linux x86_64 only." >&2
+    exit 1
+fi
+for tool in python3 clang-21 ld.lld-21 curl tar unzip sha256sum pkg-config; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool. See docs/toolchain.md." >&2; exit 1; }
+done
+pkg-config --print-errors --exists wayland-client xkbcommon xcb xcb-randr \
+    fontconfig freetype2 harfbuzz libpng sqlite3
+
+cache="${BLOODOS_TOOLCHAIN:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodos}"
+mkdir -p "$cache"
+stage=$(mktemp -d "$cache/.setup.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
+fetch() {
+    local url=$1 digest=$2 dest=$3
+    echo "Downloading ${url##*/}" >&2
+    curl -fsSL --retry 3 "$url" -o "$stage/download"
+    echo "$digest  $stage/download" | sha256sum --check --status || {
+        echo "Checksum mismatch for $url" >&2
+        exit 1
+    }
+    mv "$stage/download" "$dest"
+}
+
+if [[ ! -x "$cache/v0.0.20/blood" ]]; then
+    fetch https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-x86_64.tar.gz \
+        84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7 "$stage/blood.tar.gz"
+    mkdir "$stage/v0.0.20"
+    tar -xzf "$stage/blood.tar.gz" -C "$stage/v0.0.20"
+    mv -T "$stage/v0.0.20" "$cache/v0.0.20"
+fi
+
+gpu="$cache/wgpu-29.0.1.1"
+if [[ ! -f "$gpu/lib/libwgpu_native.so" ]]; then
+    fetch https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip \
+        95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a "$stage/wgpu.zip"
+    unzip -q "$stage/wgpu.zip" 'include/*' lib/libwgpu_native.so -d "$stage/wgpu"
+    mv -T "$stage/wgpu" "$gpu"
+fi
+[[ -f "$gpu/LICENSE.MIT" ]] || fetch https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.MIT \
+    c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4 "$gpu/LICENSE.MIT"
+
+# Blood 0.0.20 permits webgpu headers under its compiler prefix only. The Linux
+# UI package also emits ELF .deplibs with inline asm, which Blood rejects for
+# dependencies. Emit identical linker metadata via Clang without changing UI.
+mkdir -p "$gpu/bin"
+cat > "$stage/blood-ui-linux.h" <<'HEADER'
+#define _GNU_SOURCE
+#include "ui_linux.h"
+#undef UI_LINUX_DEP_LIB
+#define BLOODOS_PRAGMA(text) _Pragma(#text)
+#define UI_LINUX_DEP_LIB(name) BLOODOS_PRAGMA(comment(lib, name)) extern int ui_linux_deplib_unused(void)
+HEADER
+cat > "$stage/clang" <<'DRIVER'
+#!/bin/sh
+set -eu
+prefix=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+for arg do
+    case "$arg" in
+      */linux/*_linux.c)
+        if [ -f "${arg%/*}/ui_linux.h" ]; then
+            set -- -include "$prefix/include/blood-ui-linux.h" "$@"
+        fi
+        break;;
+    esac
+done
+if [ "${BLOODOS_BUNDLE:-}" != 1 ]; then
+    set -- "-Wl,-rpath,$prefix/lib" "$@"
+fi
+exec clang-21 -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" \
+    -L"$prefix/lib" '-Wl,-rpath,$ORIGIN' "$@"
+DRIVER
+chmod +x "$stage/clang"
+mv "$stage/blood-ui-linux.h" "$gpu/include/blood-ui-linux.h"
+mv "$stage/clang" "$gpu/bin/clang"
+
+fonts="$cache/fonts"
+mkdir -p "$fonts"
+google=https://raw.githubusercontent.com/google/fonts/d50d12f162efc7bde4ce60f64b03949c56c9f317/ofl
+[[ -f "$fonts/inter.ttf" ]] || fetch "$google/inter/Inter%5Bopsz,wght%5D.ttf" \
+    29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031 "$fonts/inter.ttf"
+[[ -f "$fonts/mono.ttf" ]] || fetch "$google/ibmplexmono/IBMPlexMono-Regular.ttf" \
+    6a3412f058c7d8dfd9170c41e85ade48e5156ecb89356110ca57a0a27734af46 "$fonts/mono.ttf"
+[[ -f "$fonts/inter-OFL.txt" ]] || fetch "$google/inter/OFL.txt" \
+    5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57 "$fonts/inter-OFL.txt"
+[[ -f "$fonts/ibmplexmono-OFL.txt" ]] || fetch "$google/ibmplexmono/OFL.txt" \
+    7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da "$fonts/ibmplexmono-OFL.txt"
+
+# Linux FreeType opens the default instance of a variable font supplied as
+# a file. Build the two UI weights without installing anything into Python.
+if [[ ! -s "$fonts/inter-440.ttf" || ! -s "$fonts/inter-530.ttf" ]]; then
+    fetch https://files.pythonhosted.org/packages/c7/4e/ce75a57ff3aebf6fc1f4e9d508b8e5810618a33d900ad6c19eb30b290b97/fonttools-4.61.1-py3-none-any.whl \
+        17d2bf5d541add43822bcf0c43d7d847b160c9bb01d15d5007d84e2217aaa371 "$stage/fonttools.whl"
+    python3 -I - "$stage" "$fonts" <<'PY'
+import sys
+from pathlib import Path
+stage, fonts = map(Path, sys.argv[1:])
+sys.path.insert(0, str(stage / "fonttools.whl"))
+from fontTools.ttLib import TTFont
+from fontTools.varLib.instancer import instantiateVariableFont
+for weight in (440, 530):
+    font = TTFont(fonts / "inter.ttf", recalcTimestamp=False)
+    instantiateVariableFont(font, {"opsz": 14, "wght": weight}, inplace=True)
+    font.save(stage / f"inter-{weight}.ttf")
+PY
+    mv "$stage"/inter-{440,530}.ttf "$fonts/"
+fi

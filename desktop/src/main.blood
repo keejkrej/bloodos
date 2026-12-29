@@ -1,0 +1,266 @@
+namespace desktop
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, boshost.Raw, browser.Native, desktop.device.Native } {
+        std.sys.Process.ignore_sigpipe()
+        run(std.os.args())
+    }
+}
+
+priv fn flag(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return .Some(args[i + 1].clone()) } }
+    .None
+}
+
+priv fn headless(a: App, path: str, inter: str, mono: str, medium: str) -> bool needs { ui.WindowHost } {
+    let win = ui.Window.open(a.width, a.height, "BloodOS", if a.dark { .Dark } else { .Light }, .Headless { scale: if a.hairline == 1.0 { .Scale1x } else { .Retina2x } })
+    if !win.is_open() { return false }
+    defer win.close()
+    let _ = win.font(16u8, inter, 0u8)
+    let _ = win.font(17u8, mono, 0u8)
+    let _ = win.font(18u8, medium, 1u8)
+    let scene = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let kind = scene.step_host_with(a, mut win, |state: App, mut v: ui.View<Routed>| { draw_main(1, state, mut v) })
+    let _ = win.present_offscreen(mut scene, kind, false)
+    win.screenshot(path)
+}
+
+priv fn App.connect(mut a: App) needs { boshost.Raw } {
+    a.connected = false
+    a.warning = ""
+    if boshost.start(a.project) { a.host_fd = boshost.fd() }
+    else { a.disconnect("Could not start the workspace host.") }
+}
+
+priv fn read_clip(mut a: App, handle: u64, id: u64, terminal: bool) needs { ui.WindowHost } {
+    let text = desktop.device.read(handle) ?? return
+    if terminal {
+        let confirm = a.remote
+        for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { confirm = true; break } }
+        if confirm {
+            a.paste = text.clone()
+            a.target = id
+            a.show(.Paste)
+        } else { a.paste_term(id, text) }
+    } else if a.file(id) is .Some(i) {
+        desktop.editor.paste(mut a.files[i].buffer, text)
+        let dirty = a.files[i].buffer.dirty
+        desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+    }
+}
+
+fn App.capture_target(a: App) -> u64 {
+    let .Some(snapshot) = a.capture_due else { return 0 }
+    let p = a.profile(snapshot.window)
+    if p.workspace == a.workspace { p.id } else { 0 }
+}
+
+priv fn App.perform(mut a: App, handle: u64, capture_handle: u64) needs { ui.WindowHost, desktop.device.Native, browser.Native, boshost.Raw, std.sys.Clock } {
+    // Give the shell a presentation turn to remove its Save dialog first.
+    if std.mem.replace(mut a.capture_due, .None) is .Some(snapshot) {
+        let path = snapshot.path
+        a.warning = if capture_handle == 0 { "The screenshot window is no longer available." }
+        else if desktop.device.capture(capture_handle, window_title(snapshot.window), path) { "Saved $path" }
+        else { "Could not capture $path. Check the directory and use a new filename." }
+    }
+    let effects = std.mem.replace(mut a.effects, [])
+    for e in move effects {
+        match move e {
+            .Copy(s) => { if !desktop.device.copy(handle, s) { a.warning = "Clipboard unavailable." } }
+            .Paste { id, terminal } => read_clip(mut a, handle, id, terminal)
+            .Capture(snapshot) => a.capture_due = .Some(snapshot)
+            .WebOpen { id, url } => {
+                let i = a.page(id) ?? continue
+                a.pages[i].live = browser.open(id, url)
+                if !a.pages[i].live { a.pages[i].error = "Could not launch WebKitGTK."; a.pages[i].loading = false }
+                a.web_fd = browser.fd()
+            }
+            .WebReload(id) => browser.reload(id)
+            .WebClose(id) => browser.close(id)
+            .Reconnect => { a.disconnect(""); boshost.stop(); a.connect() }
+            .SavePreferences => {}
+        }
+    }
+    control_effects(mut a)
+    for line in std.mem.replace(mut a.out, []) { if !boshost.send(line) { a.disconnect("Host connection closed."); return } }
+    a.out.clear()
+}
+
+priv fn send(mut r: ui.app.Runner<u64, Routed>, mut a: App, id: u64, move msg: Msg) needs { ui.WindowHost } {
+    let _ = r.send(mut a, id, Routed { id, msg: move msg }, route)
+}
+
+/// A parked acknowledgement belongs to the retiring X11 parent, independent
+/// of whether its tab still exists in the destination.
+fn App.finish_parking(mut a: App, ev: browser.Event) -> bool {
+    if ev.kind != "parked" { return false }
+    a.parked(ev.id, std.num.parse_u64(ev.data) ?? 0)
+    true
+}
+
+priv fn web_events(mut a: App, mut r: ui.app.Runner<u64, Routed>) needs { browser.Native, ui.WindowHost } {
+    while browser.next_event() is .Some(ev) {
+        if a.finish_parking(ev) || process_browser(mut a, ev) { continue }
+        let id = ev.id
+        if id == 0 && ev.kind == "error" {
+            a.parking.clear()
+            a.warning = ev.data.clone()
+            for i in 0..a.pages.len() { a.pages[i].live = false; a.pages[i].error = ev.data.clone() }
+            continue
+        }
+        let i = a.page(id) ?? continue
+        match ev.kind {
+            "title" => desktop.sessions.rename(mut a.sessions, id, short(ev.data, 90))
+            "url" => {
+                a.pages[i].committed = ev.data.clone()
+                a.pages[i].location.set(ev.data)
+            }
+            "loaded" => { a.pages[i].loading = false; a.pages[i].error = "" }
+            "error" => { a.pages[i].error = ev.data.clone(); a.pages[i].loading = false }
+            "focus" => {
+                control_pause(mut a, id)
+                let win = a.window_of(id)
+                send(mut r, mut a, win, .WebFocus(id))
+            }
+            "shortcut" => {
+                let m: Msg = match ev.data {
+                    "f11" => .Do(.Full)
+                    "palette" => .Do(.Show(.Commands))
+                    "f6" => .Cycle(1)
+                    "shift-f6" => .Cycle(-1)
+                    _ => continue
+                }
+                let win = a.window_of(id)
+                send(mut r, mut a, win, move m)
+            }
+            _ => {}
+        }
+    }
+    a.web_fd = browser.fd()
+}
+
+/// Set native child bounds and PTY grids after a turn commits. Detached and
+/// hidden sessions keep their own state but produce no view tree.
+priv fn fit(mut a: App, r: ui.app.Runner<u64, Routed>) -> bool needs { ui.WindowHost, browser.Native } {
+    let changed = false
+    for i in 0..a.terms.len() {
+        let id = a.terms[i].id
+        let p = a.placement(id) ?? continue
+        let dark = a.dark
+        let action = desktop.terminal.resize(mut a.terms[i].pane, p.w, p.h, dark)
+        if action is .Resize { .. } { changed = true }
+        a.term_action(id, move action)
+    }
+    for i in 0..a.parking.len() {
+        if !a.parking[i].sent { a.parking[i].sent = browser.park(a.parking[i].page, a.parking[i].window) }
+    }
+    for i in 0..a.pages.len() {
+        if !a.pages[i].live { continue }
+        let id = a.pages[i].id
+        let win = a.window_of(id)
+        if !a.modal_visible(win) && a.placement(id) is .Some(p) && r.window(win) is .Some(info) && a.pages[i].error == "" {
+            let s = info.scale
+            let _ = browser.place_in(id, window_title(win), p.x * s, (p.y + NAV_H) * s, p.w * s, (p.h - NAV_H) * s)
+        } else { let _ = browser.place(id, 0.0, 0.0, 0.0, 0.0) }
+    }
+    changed
+}
+
+priv fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+    ui.WindowHost, boshost.Raw, browser.Native, desktop.device.Native
+} {
+    let root = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let inter = std.path.join(root, "fonts/inter-440.ttf")
+    let medium = std.path.join(root, "fonts/inter-530.ttf")
+    if !(std.sys.Fs.exists(inter) ?? false) { inter = std.path.join(root, "fonts/inter.ttf") }
+    if !(std.sys.Fs.exists(medium) ?? false) { medium = inter.clone() }
+    let mono = std.path.join(root, "fonts/mono.ttf")
+    let remote = std.sys.Env.var("BLOODOS_SSH") ?? ""
+    if remote != "" && !(flag(args, "--workspace") ?? "").starts_with("/") {
+        std.sys.Stdio.eprintln("BLOODOS_SSH requires --workspace /absolute/path/on/remote.")
+        return 2u8
+    }
+    let project = flag(args, "--workspace") ?? std.sys.Env.var("PWD") ?? "."
+    let a = App {
+        project, remote: remote != "", host: if remote == "" { "Local" } else { remote.clone() }
+        dark: !args.contains("--light"), prefix: "bos-${std.sys.Clock.wall().ns}"
+        width: std.num.clamp(std.num.parse_u64(flag(args, "--width") ?? "1200") ?? 1200, 500, 8192).to_f32()
+        height: std.num.clamp(std.num.parse_u64(flag(args, "--height") ?? "780") ?? 780, 400, 8192).to_f32()
+    }
+    if flag(args, "--headless-render") is .Some(path) {
+        a.hairline = if args.contains("--scale-1x") { 1.0 } else { 0.5 }
+        return if headless(a, path, inter, mono, medium) { 0u8 } else { 1u8 }
+    }
+    let r = ui.app.Runner.open<u64, Routed>()
+    defer r.close()
+    // Blood 0.0.20 on Linux emits an unconditional wake each turn for
+    // unsupported sh.fd registrations. Poll the actual channels after waits.
+    r.set_idle_wait_ms(100)
+    let fast_until: u64 = 0
+    let focus_due = false
+    r.font(16u8, inter)
+    r.font(17u8, mono)
+    r.font(18u8, medium, 1u8)
+    a.connect()
+    defer boshost.stop()
+    defer browser.shutdown()
+    while r.next(mut a, declare, draw_main, route) {
+        a.now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+        a.news = desktop.device.ready(a.host_fd)
+        a.web_news = desktop.device.ready(a.web_fd)
+        let dirty = a.capture_due is .Some(_) || a.news || a.web_news || !a.effects.is_empty() || a.want_focus
+        // F11 is consumed by the Linux window host before UI key dispatch.
+        // Query its actual state only on native size changes.
+        if a.sync_window != 0 {
+            let win = a.sync_window
+            a.sync_window = 0
+            let full = desktop.device.fullscreen(window_title(win))
+            if full >= 0 && a.profile(win).fullscreen != (full == 1) {
+                if win == a.window { a.sessions.fullscreen = full == 1 }
+                else if a.windows.find_index(|w| w.id == win) is .Some(i) { a.windows[i].fullscreen = full == 1 }
+                dirty = true
+            }
+        }
+        if r.window(a.window) is .Some(info) && info.scale > 0.0 {
+            let px = 1.0 / info.scale
+            if a.hairline != px { a.hairline = px; dirty = true }
+        }
+        if a.news {
+            a.news = false
+            while boshost.next() is .Some(line) { a.receive(line) }
+        }
+        if a.web_news { a.web_news = false; web_events(mut a, mut r) }
+        if a.web_focused != 0 {
+            let id = a.web_focused
+            let leave = a.modal != .None || a.sessions.active != id || a.want_focus || a.window_of(id) != a.window
+            if !leave && r.find_slot(a.window) is .Some(i) && r.take_slot(i) is .Some(slot) {
+                leave = !slot.session.scene.focused().is_none()
+                r.restore_slot(i, move slot)
+            }
+            if leave { browser.blur(id); a.web_focused = 0 }
+        }
+        if fit(mut a, r) { dirty = true }
+        // Keep bursty PTY output and request/response traffic responsive.
+        // X11 input itself always wakes the runner immediately.
+        if dirty || !a.out.is_empty() { fast_until = a.now_ms + 140 }
+        r.set_idle_wait_ms(if a.now_ms < fast_until { 8 } else { 100 })
+        let source = a.capture_target()
+        a.perform(r.window_handle(a.window), if source != 0 { r.window_handle(source) } else { 0 })
+        // Focus is accepted only after the new input has been presented.
+        if focus_due && !a.want_focus {
+            focus_due = false
+            let win = a.window
+            let id = a.sessions.active
+            send(mut r, mut a, win, .FocusInput(id))
+        }
+        if a.want_focus {
+            a.want_focus = false
+            focus_due = true
+            dirty = true
+        }
+        if dirty { r.invalidate_all(); r.wake_now() }
+    }
+    if r.open_error_count() != 0 { std.sys.Stdio.eprintln("Unable to open the BloodOS window."); return 1u8 }
+    0u8
+}

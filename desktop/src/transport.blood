@@ -1,0 +1,256 @@
+/// UI boundary to the wake-driven, host-owned RPC channel. Only pending
+/// *requests* remember the local view ID. Events name their backing handle.
+namespace desktop
+
+@derive(std.Json)
+struct Request {
+    op: str
+    id: u64 = 0
+    session: str = ""
+    path: str = ""
+    text: str = ""
+    data: str = ""
+    query: str = ""
+    revision: str = ""
+    requestId: str = ""
+    allow: bool = false
+    cols: u64 = 0
+    rows: u64 = 0
+}
+
+@derive(std.Json)
+struct Resource { session: str, title: str = "" }
+
+@derive(std.Json)
+struct Reply {
+    id: u64 = 0
+    event: str = ""
+    op: str = ""
+    session: str = ""
+    ok: bool = false
+    error: str = ""
+    code: str = ""
+    data: str = ""
+    reset: bool = false
+    path: str = ""
+    text: str = ""
+    revision: str = ""
+    truncated: bool = false
+    paths: Vec<str> = []
+    messages: Vec<Line> = []
+    approvals: Vec<Approval> = []
+    status: str = ""
+    diff: str = ""
+    chats: Vec<Resource> = []
+    terminals: Vec<Resource> = []
+}
+
+struct Pending { id: u64, view: u64, window: u64, op: str, sent: str = "" }
+
+fn App.issue(mut a: App, view: u64, move r: Request) {
+    if !a.connected { a.warning = "The host is offline. Reconnect before sending changes."; return }
+    a.seq += 1
+    r.id = a.seq
+    if r.op == "file.search" { a.find_seq = r.id }
+    if r.op != "terminal.input" && r.op != "terminal.resize" {
+        a.pending.push(Pending { id: r.id, view, window: a.window, op: r.op.clone(), sent: if r.op == "chat.send" { r.text.clone() } else { "" } })
+    }
+    a.out.push(std.json.encode(r))
+}
+
+fn App.disconnect(mut a: App, why: str) {
+    control_reset(mut a)
+    a.warning = if why.is_empty() { "Connection lost. Reconnect to refresh this workspace." } else { why.clone() }
+    a.connected = false
+    a.host_fd = -1
+    for p in a.pending { if p.op == "chat.send" && a.chat(p.view) is .Some(i) { a.chats[i].status = "failed" } }
+    a.pending = []
+    a.out = []
+    for i in 0..a.files.len() {
+        desktop.editor.revoke(mut a.files[i].buffer)
+        desktop.editor.save_failed(mut a.files[i].buffer)
+        a.files[i].close_on_save = false
+    }
+}
+
+fn App.read_path(mut a: App, path: str) {
+    if path == "" { return }
+    for i in 0..a.files.len() {
+        if a.files[i].buffer.path == path && a.window_of(a.files[i].id) == a.window {
+            let id = a.files[i].id
+            a.visit(id)
+            return
+        }
+    }
+    a.issue(0, Request { op: "file.read", path: path.clone() })
+}
+
+fn App.write(mut a: App, id: u64, closing: bool) {
+    let i = a.file(id) ?? return
+    if !a.connected {
+        desktop.editor.save_failed(mut a.files[i].buffer)
+        a.warning = "Offline. Your draft is still here."
+        return
+    }
+    a.files[i].close_on_save = closing
+    let r = Request { op: "file.write", path: a.files[i].buffer.path.clone(), revision: a.files[i].buffer.revision.clone(), text: desktop.editor.text(a.files[i].buffer) }
+    a.issue(id, move r)
+}
+
+priv fn App.open_file(mut a: App, id: u64, r: Reply) {
+    if id != 0 && a.file(id) is .None { return }
+    for i in 0..a.files.len() {
+        if a.files[i].buffer.path != r.path || (id != 0 && id != a.files[i].id) || (id == 0 && a.window_of(a.files[i].id) != a.window) { continue }
+        if id == 0 { let existing = a.files[i].id; a.visit(existing); return }
+        if a.files[i].buffer.dirty {
+            if a.files[i].buffer.revision != r.revision && !r.truncated { desktop.editor.conflict(mut a.files[i].buffer, r.text, r.revision) }
+        } else if a.files[i].buffer.revision != r.revision {
+            a.files[i].buffer = desktop.editor.open(r.path, r.text, r.revision)
+            a.files[i].buffer.truncated = r.truncated
+        }
+        return
+    }
+    let fresh = desktop.sessions.add(mut a.sessions, .Editor, leaf(r.path), false)
+    let buffer = desktop.editor.open(r.path, r.text, r.revision)
+    buffer.truncated = r.truncated
+    a.files.push(File { id: fresh, buffer })
+    a.want_focus = true
+}
+
+fn App.term_action(mut a: App, id: u64, move action: desktop.terminal.Action) {
+    let i = a.term(id) ?? return
+    match action {
+        .None => {}
+        .Send { data } => {
+            let key = a.terms[i].key.clone()
+            if !a.terms[i].ended { a.issue(id, Request { op: "terminal.input", session: key, data }) }
+        }
+        .Resize { cols, rows } => {
+            let key = a.terms[i].key.clone()
+            if a.connected && !a.terms[i].ended { a.issue(id, Request { op: "terminal.resize", session: key, cols, rows }) }
+        }
+        .Copy { data } => a.effects.push(.Copy(data))
+        .Paste => a.effects.push(.Paste { id, terminal: true })
+        .Link { url } => { if a.remote { a.warning = "Open remote links explicitly in a new tab." } else { a.new_page(url) } }
+    }
+}
+
+fn App.paste_term(mut a: App, id: u64, text: str) {
+    let i = a.term(id) ?? return
+    let action = desktop.terminal.paste(mut a.terms[i].pane, text)
+    a.term_action(id, move action)
+}
+
+priv fn App.restore_resources(mut a: App, r: Reply) {
+    for h in r.chats {
+        if a.chats.find_index(|c| c.key == h.session) is .Some(_) { continue }
+        let title = if h.title == "" { "Saved chat" } else { h.title.clone() }
+        let id = desktop.sessions.add(mut a.sessions, .Chat, title, true)
+        a.chats.push(Chat { id, started: true, key: h.session.clone() })
+        let _ = desktop.sessions.close(mut a.sessions, id, true)
+    }
+    for h in r.terminals {
+        if a.terms.find_index(|t| t.key == h.session) is .Some(_) { continue }
+        let id = desktop.sessions.add(mut a.sessions, .Terminal, "Terminal", true)
+        desktop.sessions.rename(mut a.sessions, id, "Terminal $id")
+        a.terms.push(Term { id, started: true, key: h.session.clone(), pane: desktop.terminal.open() })
+        let _ = desktop.sessions.close(mut a.sessions, id, true)
+    }
+}
+
+fn App.receive(mut a: App, raw: str) {
+    if process_agent(mut a, raw) { return }
+    let r: Reply = std.json.decode(raw) catch { std.json.Bad { .. } => { a.warning = "The host returned an unreadable response."; return } }
+    match r.event {
+        "ready" => {
+            a.connected = true
+            a.warning = ""
+            a.issue(0, Request { op: "sessions.list" })
+            for i in 0..a.sessions.rows.len() {
+                if a.sessions.rows[i].open { let id = a.sessions.rows[i].id; a.attach(id) }
+            }
+        }
+        "disconnected" => a.disconnect(r.error)
+        "terminal.output" | "terminal.exit" => {
+            let i = a.terms.find_index(|t| t.key == r.session) ?? return
+            if r.event == "terminal.exit" { a.terms[i].ended = true; return }
+            desktop.terminal.feed(mut a.terms[i].pane, r.data, r.reset)
+            let reply = desktop.terminal.take_reply(mut a.terms[i].pane)
+            if !r.reset && !reply.is_empty() {
+                let id = a.terms[i].id
+                a.term_action(id, .Send { data: reply })
+            }
+        }
+        "chat.error" => {
+            let i = a.chats.find_index(|c| c.key == r.session) ?? return
+            a.chats[i].status = "failed"
+            a.warning = r.error.clone()
+        }
+        "chat.state" => {
+            let i = a.chats.find_index(|c| c.key == r.session) ?? return
+            a.chats[i].status = r.status.clone()
+            a.chats[i].messages = r.messages.clone()
+            a.chats[i].approvals = r.approvals.clone()
+            let id = a.chats[i].id
+            a.detach_idle(id)
+        }
+        "" => a.reply(r)
+        _ => {}
+    }
+}
+
+priv fn App.reply(mut a: App, r: Reply) {
+    let index = a.pending.find_index(|p| p.id == r.id) ?? {
+        if !r.ok && r.error != "" { a.warning = r.error.clone() }
+        return
+    }
+    let p = a.pending.remove(index) ?? return
+    let id = p.view
+    if !r.ok {
+        if (p.op == "terminal.open" || p.op == "terminal.attach") && a.term(id) is .Some(i) { a.terms[i].ended = true }
+        if p.op == "file.write" && a.file(id) is .Some(i) {
+            desktop.editor.save_failed(mut a.files[i].buffer)
+            a.files[i].close_on_save = false
+            if r.code == "changed_on_disk" {
+                let path = a.files[i].buffer.path.clone()
+                a.issue(id, Request { op: "file.read", path })
+            }
+        }
+        if p.op == "chat.send" && a.chat(id) is .Some(i) { a.chats[i].status = "failed" }
+        a.warning = if r.error != "" { r.error.clone() } else { "Could not complete ${p.op}" }
+        return
+    }
+    match p.op {
+        "terminal.close" => { if a.term(id) is .Some(i) { a.terms[i].ended = true } }
+        "chat.send" => { if a.chat(id) is .Some(i) && a.chats[i].draft.value == p.sent { a.chats[i].draft.set("") } }
+        "file.read" => {
+            // A late response cannot open a view in another workspace.
+            if id != 0 || p.window == a.window { a.open_file(id, r); return }
+            if a.profile(p.window).id == 0 { return }
+            let active = a.window
+            let focus = a.want_focus
+            a.enter(p.window)
+            a.open_file(id, r)
+            a.enter(active)
+            a.want_focus = focus
+        }
+        "file.search" => { if r.id == a.find_seq && a.modal == .File { a.paths = r.paths.clone(); a.cursor = 0 } }
+        "file.write" => {
+            let i = a.file(id) ?? return
+            desktop.editor.saved(mut a.files[i].buffer, r.revision)
+            let dirty = a.files[i].buffer.dirty
+            desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+            if !dirty && a.files[i].close_on_save {
+                let active = a.window
+                let focus = a.want_focus
+                let destination = a.window_of(id)
+                a.enter(destination)
+                a.close(id, true)
+                if active != destination { a.enter(active); a.want_focus = focus }
+            }
+        }
+        "chat.diff" => { if a.chat(id) is .Some(i) { a.chats[i].diff = r.diff.clone(); a.chats[i].diff_open = true } }
+        "sessions.list" => a.restore_resources(r)
+        _ => {}
+    }
+}

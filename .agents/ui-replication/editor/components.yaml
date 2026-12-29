@@ -1,0 +1,6 @@
+schema: ui-components/1
+components:
+  header: {properties: {height: 44, padding: [0,12,0,20], gap: 12, background: '#151515'}}
+  action: {properties: {width: 28, height: 28, radius: 6, icon: 16, color: '#808080'}}
+  row: {properties: {height: 24, tabSize: 2, numberColumns: 'max(3,digits) + 3'}}
+  find: {properties: {width: 240, height: 28, radius: 6, top: 8, right: 8, padding: [0,4,0,8], gap: 8, focusWidth: 1, focusColor: '#a2bcff', actionSize: 20}}

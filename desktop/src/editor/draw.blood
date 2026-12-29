@@ -1,0 +1,286 @@
+namespace desktop.editor
+
+const LINE: f32 = 24.0
+const MONO: u8 = 17u8
+const INTER: u8 = 16u8
+
+fn gutter(count: u64, cell: f32) -> f32 {
+    let digits = "$count".len()
+    (larger(3, digits) + 4).to_f32() * cell
+}
+
+priv struct Colors {
+    dark: bool
+    faint: ui.Color
+    found: ui.Color
+    fg: ui.Color
+    muted: ui.Color
+    canvas: ui.Color
+    surface: ui.Color
+    button: ui.Color
+    selection: ui.Color
+    cursor: ui.Color
+}
+
+priv fn tone(dark: bool, day: u32, night: u32) -> ui.Color {
+    ui.Color.from_rgb(if dark { night } else { day }, 1.0)
+}
+
+priv fn colors(dark: bool) -> Colors {
+    Colors {
+        dark
+        faint: ui.Color.from_rgb(0x808080, 1.0)
+        found: if dark { ui.Color.from_rgb(0xf2cf76, 0.48) } else { ui.Color.from_rgb(0xcb9f34, 0.38) }
+        fg: tone(dark, 0x161616, 0xfafafa)
+        muted: tone(dark, 0x5c5c5c, 0xaeaeae)
+        canvas: tone(dark, 0xfcfcfc, 0x151515)
+        surface: tone(dark, 0xfafafa, 0x242424)
+        button: tone(dark, 0xf2f2f2, 0x2e2e2e)
+        selection: if dark { ui.Color.from_rgb(0xa2bcff, 0.25) } else { ui.Color.from_rgb(0x22388f, 0.1) }
+        cursor: tone(dark, 0x3b5cf6, 0xa2bcff)
+    }
+}
+
+priv fn button(mut v: ui.View<Msg>, p: Colors, key: str, label: str, w: f32, move msg: Msg, primary: bool) {
+    let style = v.style(ui.Style {
+        color: .Some(if primary { ui.Color.from_rgb(0xffffff, 1.0) } else { p.fg })
+        bg: .Some(if primary { ui.Color.from_rgb(0x3b5cf6, 1.0) } else { p.button })
+        font: ui.Font.aligned(13.0, INTER, .Center), radius: 6.0
+    })
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 28.0 }, style, move msg)
+}
+
+priv fn icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    v.canvas_static("icon", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let stroke = ui.canvas.StrokeStyle { width: 1.35, ink: color }
+        if key == "search" {
+            c.arc(ui.canvas.Pt.new(6.7, 6.7), 4.8, 0.0, 6.2832, stroke)
+            c.line(ui.canvas.Pt.new(10.1, 10.1), ui.canvas.Pt.new(14.0, 14.0), stroke)
+        } else if key == "hide" {
+            c.line(ui.canvas.Pt.new(4.0, 4.0), ui.canvas.Pt.new(12.0, 12.0), stroke)
+            c.line(ui.canvas.Pt.new(4.0, 12.0), ui.canvas.Pt.new(12.0, 4.0), stroke)
+        } else if key == "prev" || key == "next" {
+            let top = if key == "prev" { 10.0f32 } else { 6.0f32 }
+            let tip = ui.canvas.Pt.new(8.0, 16.0 - top)
+            c.line(ui.canvas.Pt.new(4.0, top), tip, stroke)
+            c.line(tip, ui.canvas.Pt.new(12.0, top), stroke)
+        } else {
+            c.arc(ui.canvas.Pt.new(8.0, 8.0), 5.8, -1.1, 4.1, stroke)
+            c.line(ui.canvas.Pt.new(10.0, 1.0), ui.canvas.Pt.new(10.0, 5.0), stroke)
+            c.line(ui.canvas.Pt.new(10.0, 5.0), ui.canvas.Pt.new(14.0, 5.0), stroke)
+        }
+    }
+}
+
+priv fn tool(mut v: ui.View<Msg>, key: str, name: str, p: Colors, move msg: Msg, compact: bool = false) {
+    let size = if compact { 20.0f32 } else { 28.0f32 }
+    v.stack(key, ui.Box.fixed(size, size)) { mut v =>
+        let hit = v.style(ui.Style {
+            focus_for: v.scope_id().child("hit"), font: ui.Font.sized(0.0, 0u8)
+            radius: if compact { 4.0 } else { 6.0 }, hover_bg: .Some(p.button), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero()
+        })
+        v.button_box("hit", name, .Fill, .Fill, hit, move msg)
+        v.col("ink", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            icon(mut v, key, p.faint)
+        }
+    }
+}
+
+priv fn file_bar(b: Buffer, mut v: ui.View<Msg>, p: Colors, width: f32, root: ui.Id) {
+    let font = ui.Font.sized(13.0, INTER)
+    let label = v.style(ui.Style { font, color: .Some(p.fg) })
+    let faint = v.style(ui.Style { font, color: .Some(p.faint) })
+    let meta = v.style(ui.Style { font: ui.Font.sized(12.0, INTER), color: .Some(p.faint) })
+    let pad = ui.Insets { left: 20.0, right: 12.0, top: 0.0, bottom: 0.0 }
+    let status = if b.truncated { "Read only · truncated" } else if b.pending is .Some(_) { "Saving…" }
+        else if b.dirty { if width < 400.0 { "●" } else { "Modified" } } else { "" }
+    let split: u64 = 0
+    for i in 0..b.path.len() { if b.path.byte(i) == '/' { split = i + 1 } }
+    let used = 108.0 + (if can_save(b) { 62.0 } else { 0.0 }) + (if status != "" { 12.0 + v.measure_text(status, ui.Font.sized(12.0, INTER)) } else { 0.0 })
+    let room = width - used - v.measure_text(b.path[split..b.path.len()], font)
+    let style = v.style(ui.Style { pad, clip_children: true })
+    v.row("file", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center, style }) { mut v =>
+        v.row("path", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            if split > 0 && room > 20.0 {
+                if v.measure_text(b.path[0..split], font) <= room {
+                    v.text("folder", b.path[0..split], faint)
+                } else {
+                    v.text("folder", "…/", faint)
+                }
+            }
+            v.text_box("name", b.path[split..b.path.len()], .Fill, .Hug, label)
+        }
+        if status != "" { v.text("state", status, meta) }
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if !b.compare { tool(mut v, "search", "Find", p, .ShowFind { root }) }
+            if b.pending is .None { tool(mut v, "reload", "Reload", p, .Reload) }
+            if can_save(b) { button(mut v, p, "save", "Save", 54.0, .Save, true) }
+        }
+    }
+}
+
+priv fn bar(mut v: ui.View<Msg>, p: Colors) -> ui.Box {
+    ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 6.0, align: .Center,
+        style: v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.xy(10.0, 0.0), clip_children: true }) }
+}
+
+pub fn draw(b: Buffer, mut v: ui.View<Msg>, dark: bool) {
+    let w = v.width()
+    let h = v.height()
+    draw_in(b, mut v, dark, w, h)
+}
+
+pub fn draw_in(b: Buffer, mut v: ui.View<Msg>, dark: bool, width: f32, height: f32) {
+    let root = v.scope_id()
+    let p = colors(dark)
+    let measure = v.measure_text("00000000", ui.Font.sized(13.0, MONO)) / 8.0
+    let cell = if measure > 1.0 { measure } else { 7.8 }
+    let panel = bar(mut v, p)
+    let label = v.style(ui.Style { font: ui.Font.sized(13.0, INTER), color: .Some(p.fg) })
+    v.col("editor", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(p.canvas), clip_children: true }) }) { mut v =>
+        file_bar(b, mut v, p, width, root)
+        if b.confirm {
+            v.row("confirm", panel) { mut v =>
+                v.text_box("note", "Discard unsaved changes?", .Fill, .Hug, label)
+                button(mut v, p, "cancel", "Keep draft", 86.0, .Cancel, false)
+                button(mut v, p, "discard", "Discard", 70.0, .Discard, false)
+            }
+        } else if b.disk is .Some(_) {
+            v.row("conflict", panel) { mut v =>
+                v.text_box("note", if b.compare { "Disk version · read only" } else { "Changed on disk · draft kept" }, .Fill, .Hug, label)
+                button(mut v, p, "compare", if b.compare { "View draft" } else { "View disk" }, 86.0, .Compare, false)
+            }
+        }
+        if b.access.scope is .Some(scope) {
+            v.row("access", panel) { mut v =>
+                let status = if b.access.paused { "Find paused" } else { "Find active" }
+                v.text_box("status", "$status · ${scope.agent}", .Fill, .Hug, label)
+                if b.access.paused { button(mut v, p, "resume", "Resume", 76.0, .Resume, false) }
+                else { button(mut v, p, "pause", "Take over", 84.0, .TakeOver, false) }
+                button(mut v, p, "revoke", "Revoke", 70.0, .Revoke, false)
+            }
+        }
+        v.stack("viewer", ui.Box.fill()) { mut v =>
+            v.stack("code", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.describe(0u8, b.path)
+                if b.compare && b.disk is .Some(disk) {
+                    paint(b, mut v, p, disk.value, disk.lines, width, height, cell)
+                } else {
+                    paint(b, mut v, p, b.value, b.lines, width, height, cell)
+                }
+            }
+            v.on_input { move e => route(b, move e, root, cell) }
+            if b.finding && !b.compare { find_bar(b, mut v, p, root, width) }
+        }
+    }
+}
+
+/// Keep the code pane mounted and at the same origin when opening Find.
+priv fn find_bar(b: Buffer, mut v: ui.View<Msg>, p: Colors, root: ui.Id, width: f32) {
+    let margin = ui.Insets { left: 0.0, top: 8.0, right: 8.0, bottom: 0.0 }
+    let w = std.num.max(1.0, std.num.min(240.0, width - 16.0))
+    let pad = ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 0.0 }
+    let edge = if b.query_focused { tone(p.dark, 0x7698fd, 0xa2bcff) } else { tone(p.dark, 0xdbdbdb, 0x3a3a3a) }
+    let style = v.style(ui.Style {
+        bg: .Some(tone(p.dark, 0xffffff, 0x161616)), radius: 6.0, pad
+        border_w: 1.0, border: .Some(edge)
+    })
+    v.row("float", ui.Box { w: .Fill, h: .Hug, pad: margin, justify: .End }) { mut v =>
+        v.row("find", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, style }) { mut v =>
+            v.row("value", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                icon(mut v, "search", p.faint)
+                let spec = ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: v.style(ui.Style {
+                    color: .Some(p.fg), bg: .Some(ui.Color.clear()), font: ui.Font.sized(13.0, INTER), pad: ui.Insets.zero()
+                }) }
+                v.text_field("query", "Find", b.query, spec, { move c => .Query { change: move c } })
+                v.on_input { move e => match e.kind {
+                    .Focus => .Send(.QueryFocus(true))
+                    .Blur => .Send(.QueryFocus(false))
+                    _ => .Pass
+                } }
+                v.on_key(.Enter, ui.Mods {}, .FindStep { root, back: false })
+                v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { root, back: true })
+                v.on_key(.Escape, ui.Mods {}, .HideFind { root })
+            }
+            if !b.query.value.is_empty() {
+                let count = if b.match_line > 0 { "Line ${b.match_line}" } else { "No match" }
+                v.text("count", count, v.style(ui.Style { font: ui.Font.sized(11.0, INTER), color: .Some(p.faint) }))
+            }
+            v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                tool(mut v, "prev", "Previous", p, .FindStep { root, back: true }, true)
+                tool(mut v, "next", "Next", p, .FindStep { root, back: false }, true)
+                tool(mut v, "hide", "Done", p, .HideFind { root }, true)
+            }
+        }
+    }
+}
+
+/// Return the clipped text, first drawn column, and the column and byte
+/// just past the visible slice. Those last two also bound selection painting.
+fn visible(value: str, start: u64, end: u64, left: u64, right: u64) -> (str, u64, u64, u64) {
+    let pos = start
+    let col: u64 = 0
+    let content = ""
+    let first = left
+    while pos < end && col < right {
+        let next = std.text.next_grapheme(value, pos)
+        let advance = span(value, pos, next, col)
+        if col >= left {
+            if content.is_empty() { first = col }
+            if value.byte(pos) == '\t' { content.push(if advance == 2 { "  " } else { " " }) }
+            else { content.push(value[pos..next]) }
+        }
+        col += advance
+        pos = next
+    }
+    (move content, first, col, pos)
+}
+
+/// Only materialize glyphs for visible rows and columns. A minified file
+/// should not send a multi-megabyte line to the font shaper.
+priv fn paint(b: Buffer, mut v: ui.View<Msg>, p: Colors, value: str, lines: Vec<u64>, width: f32, height: f32, cell: f32) {
+    let rows = cells((height - 44.0) / LINE) + 1
+    let right = b.left + cells(width / cell) + 1
+    let current = line_at(b, b.caret)
+    let selection = b.access.highlight ?? ui.doc.Selection { anchor: b.anchor, caret: b.caret }
+    let lo = smaller(selection.anchor, selection.caret)
+    let hi = larger(selection.anchor, selection.caret)
+    let lang = if b.left == 0 { language(b.path) } else { Language.Plain }
+    let inset = gutter(lines.len(), cell)
+    let nums = ui.Font.aligned(13.0, MONO, .Right)
+    for row in b.first..smaller(b.first + rows, lines.len()) {
+        let start = lines[row]
+        let end = row_end(value, lines, row)
+        let y = (row - b.first).to_f32() * LINE
+        let active = !b.compare && row == current
+        if active && b.focused {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: width, h: LINE }, fill: p.surface })
+        }
+        let _ = v.paint_text("${row + 1}", ui.PaintText {
+            at: ui.Rect { x: 0.0, y, w: inset - 2.0 * cell, h: LINE }, color: if active && b.focused { p.cursor } else { p.faint }, font: nums
+        })
+        let (content, first, col, pos) = visible(value, start, end, b.left, right)
+        if !b.compare && lo < hi && hi > start && lo <= pos {
+            let from = if lo <= start { 0u64 } else { column(value, start, lo) }
+            let to = if hi > pos { col + 1 } else { column(value, start, hi) }
+            if to > b.left && from < right {
+                let left = larger(from, b.left)
+                let x = inset + (left - b.left).to_f32() * cell
+                let w = (smaller(to, right) - left).to_f32() * cell
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h: LINE }, fill: if b.finding && b.match_line > 0 { p.found } else { p.selection } })
+            }
+        }
+        if !content.is_empty() {
+            let x = inset + (first - b.left).to_f32() * cell
+            paint_code(mut v, content, lang, p.dark, ui.Rect { x, y, w: width + 32.0, h: LINE }, cell)
+        }
+        if active && b.focused && b.caret <= pos {
+            let index = column(value, start, b.caret)
+            if index >= b.left && index <= right {
+                let x = inset + (index - b.left).to_f32() * cell
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: y + 1.0, w: 1.5, h: LINE - 2.0 }, fill: p.cursor })
+            }
+        }
+    }
+}

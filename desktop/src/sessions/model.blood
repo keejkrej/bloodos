@@ -1,0 +1,201 @@
+/// Device-local session placements for one workspace. Content, view state and host
+/// handles are keyed by id in their respective adapters, never by row position.
+namespace desktop.sessions
+
+@derive(Copy, Eq)
+pub enum Kind { Chat, Editor, Terminal, Browser }
+
+pub struct Row {
+    pub id: u64
+    pub kind: Kind
+    pub title: str
+    pub window: u64 = 1
+    pub open: bool = true
+    pub dirty: bool = false
+    pub last_seen: u64 = 0
+}
+
+pub struct Model {
+    pub rows: Vec<Row> = []
+    pub next_id: u64 = 1
+    pub clock: u64 = 0
+    pub window: u64 = 1
+    pub grouped: bool = true
+    pub collapsed: Vec<Kind> = []
+    /// Zero means no selection. A pair stays parked when another tab fills the window.
+    pub active: u64 = 0
+    pub primary: u64 = 0
+    pub secondary: u64 = 0
+    pub stacked: bool = false
+    pub ratio: f64 = 0.5
+    pub focused: bool = false
+    pub fullscreen: bool = false
+}
+
+pub fn row_index(m: Model, id: u64) -> Option<u64> {
+    m.rows.find_index(|r| r.id == id)
+}
+
+pub fn collapsed_group(m: Model, kind: Kind) -> bool { m.collapsed.contains(kind) }
+
+pub fn toggle_group(mut m: Model, kind: Kind) {
+    if collapsed_group(m, kind) {
+        m.collapsed.retain(|k| k != kind)
+    } else {
+        m.collapsed.push(kind)
+    }
+}
+
+pub fn select(mut m: Model, id: u64) {
+    let at = row_index(m, id) ?? return
+    if !m.rows[at].open { return }
+    m.clock += 1
+    m.rows[at].last_seen = m.clock
+    if m.active != id { m.focused = false }
+    m.active = id
+    m.window = m.rows[at].window
+    if m.secondary == 0 { m.primary = id }
+}
+
+pub fn add(mut m: Model, kind: Kind, title: str, background: bool) -> u64 {
+    let id = m.next_id
+    m.next_id += 1
+    m.rows.push(Row { id, kind, title: title.clone(), window: m.window })
+    if !background {
+        m.collapsed.retain(|k| k != kind)
+        select(mut m, id)
+    }
+    id
+}
+
+pub fn rename(mut m: Model, id: u64, title: str) {
+    if row_index(m, id) is .Some(i) { m.rows[i].title = title.clone() }
+}
+
+pub fn set_dirty(mut m: Model, id: u64, dirty: bool) {
+    if row_index(m, id) is .Some(i) && m.rows[i].open { m.rows[i].dirty = dirty }
+}
+
+pub fn reopen(mut m: Model, id: u64) {
+    let i = row_index(m, id) ?? return
+    m.rows[i].open = true
+    let kind = m.rows[i].kind
+    m.collapsed.retain(|k| k != kind)
+    select(mut m, id)
+}
+
+priv fn paired(m: Model, id: u64) -> bool {
+    m.secondary != 0 && (m.primary == id || m.secondary == id)
+}
+
+pub fn is_split(m: Model) -> bool {
+    paired(m, m.active) && !m.focused && !m.fullscreen
+}
+
+/// An explicit user action is the only way to create or replace a pair.
+pub fn tile(mut m: Model, id: u64, stacked: bool) {
+    if id == m.active { return }
+    let a = row_index(m, m.active) ?? return
+    let b = row_index(m, id) ?? return
+    if !m.rows[b].open || m.rows[a].window != m.rows[b].window { return }
+    m.primary = m.active
+    m.secondary = id
+    m.stacked = stacked
+    m.ratio = 0.5
+    select(mut m, id)
+}
+
+pub fn untile(mut m: Model) {
+    m.primary = m.active
+    m.secondary = 0
+    m.focused = false
+    m.ratio = 0.5
+}
+
+pub fn resize(mut m: Model, ratio: f64) {
+    if !is_split(m) { return }
+    m.ratio = std.num.clamp(ratio, 0.1, 0.9)
+}
+
+pub fn toggle_focus(mut m: Model) {
+    if paired(m, m.active) { m.focused = !m.focused }
+}
+
+pub fn toggle_fullscreen(mut m: Model) { m.fullscreen = !m.fullscreen }
+
+pub fn move_to_window(mut m: Model, id: u64, window: u64) {
+    let i = row_index(m, id) ?? return
+    if !m.rows[i].open || m.rows[i].window == window { return }
+    if paired(m, id) { untile(mut m) }
+    m.rows[i].window = window
+    if m.active == id { m.window = window }
+}
+
+/// Move one placement, leaving the old window on its surviving tile or most
+/// recently used tab. The caller saves that layout before entering the target.
+pub fn transfer(mut m: Model, id: u64, window: u64) {
+    let i = row_index(m, id) ?? return
+    let source = m.window
+    if source == window || m.rows[i].window != source || !m.rows[i].open { return }
+    let peer = if m.primary == id { m.secondary } else { m.primary }
+    let in_pair = paired(m, id)
+    let occupied = m.rows.find_index(|r| r.open && r.window == window) is .Some(_)
+    move_to_window(mut m, id, window)
+    // New arrivals follow the destination window's other tabs.
+    if occupied { move_before(mut m, id, 0) }
+    if m.active != id { return }
+    let next = if in_pair { peer } else { previous(m, source) }
+    m.window = source
+    m.active = 0
+    if m.secondary == 0 { m.primary = 0 }
+    if next != 0 { select(mut m, next) }
+}
+
+/// Reorder without allocating or moving any app data. A zero destination means the end.
+pub fn move_before(mut m: Model, id: u64, before: u64) {
+    let from = row_index(m, id) ?? return
+    let to = if before == 0 { m.rows.len() } else { row_index(m, before) ?? return }
+    let at = from
+    while at > to { m.rows.swap(at, at - 1); at -= 1 }
+    while at + 1 < to { m.rows.swap(at, at + 1); at += 1 }
+}
+
+priv fn previous(m: Model, window: u64) -> u64 {
+    let id: u64 = 0
+    let last: u64 = 0
+    for r in m.rows {
+        if r.open && r.window == window && (id == 0 || r.last_seen > last) {
+            id = r.id
+            last = r.last_seen
+        }
+    }
+    id
+}
+
+/// Closing a chat or terminal detaches it. A file or browser has no host session
+/// to reopen once its client state is gone. Never reuse their IDs.
+pub fn close(mut m: Model, id: u64, discard: bool) -> bool {
+    let i = row_index(m, id) ?? return false
+    if !m.rows[i].open || (m.rows[i].dirty && !discard) { return false }
+    let window = m.rows[i].window
+    let peer = if m.primary == id { m.secondary } else { m.primary }
+    let in_pair = paired(m, id)
+    if m.rows[i].kind == .Chat || m.rows[i].kind == .Terminal {
+        m.rows[i].open = false
+        m.rows[i].dirty = false
+    } else {
+        let _ = m.rows.remove(i) ?? return false
+    }
+    if in_pair { untile(mut m) }
+    if m.active == id {
+        let next = if in_pair { peer } else { previous(m, window) }
+        m.active = 0
+        if next == 0 {
+            if m.secondary == 0 { m.primary = 0 }
+            m.focused = false
+        } else {
+            select(mut m, next)
+        }
+    }
+    true
+}

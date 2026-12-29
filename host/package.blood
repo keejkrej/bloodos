@@ -1,0 +1,10 @@
+/// Nonblocking connection to the independent BloodCode host.
+Package {
+    name: "boshost"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bos_host_*"]
+        linux: Link { c_sources: ["src/connection.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
+}

@@ -1,0 +1,192 @@
+namespace desktop
+
+fn control_fixture() -> App {
+    let a = App { project: "/repo", host: "devbox", prefix: "window", connected: true, now_ms: 100 }
+    let id = desktop.sessions.add(mut a.sessions, .Chat, "Fix test", false)
+    a.chats.push(Chat { id, key: "chat-1", status: "running" })
+    let view = desktop.sessions.add(mut a.sessions, .Editor, "a.txt", true)
+    a.files.push(File { id: view, buffer: desktop.editor.open("a.txt", "one\ntwo\nthree\n", "r1") })
+    a
+}
+
+fn control_call(mut a: App, tool: str, move args: AgentArgs) {
+    let req = AgentCall { event: "agent.request", session: "chat-1", run: "x", requestId: "id-${a.control.seq}", tool: tool.clone(),
+        data: std.json.encode(args), deadline: 200 }
+    assert process_agent(mut a, std.json.encode(req))
+}
+
+test "agent control allows Find only after approval and invalidates each reference" {
+    let a = control_fixture()
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    assert a.modal == .Control && control_details(a).len() > 0
+    a.modal = .None
+    control_answer(mut a, true)
+    control_apply(mut a)
+    assert a.control.rights.len() == 1
+    control_call(mut a, "computer.observe", AgentArgs { target: 2 })
+    control_call(mut a, "computer.act", AgentArgs { target: 2, ref: "1-1-1", action: "open" })
+    control_call(mut a, "computer.act", AgentArgs { target: 2, ref: "1-1-1", action: "next" })
+    assert a.out[3].contains("stale")
+    control_call(mut a, "computer.act", AgentArgs { target: 2, ref: "1-1-2", action: "fill", text: "two" })
+    control_call(mut a, "computer.act", AgentArgs { target: 2, ref: "1-1-3", action: "next" })
+    control_call(mut a, "computer.observe", AgentArgs { target: 2 })
+    let reply: AgentResult = std.json.decode(a.out[6])?
+    let answer: FindReply = std.json.decode(reply.data)?
+    assert answer.result.line == 2 && answer.result.opened
+    assert desktop.editor.text(a.files[0].buffer) == "one\ntwo\nthree\n"
+    assert a.sessions.active == 1
+    control_stop(mut a, 1)
+    control_call(mut a, "computer.observe", AgentArgs { target: 2 })
+    assert a.out[7].contains("access_denied")
+}
+
+test "agent control refuses expired approval and opens a background page without changing panes" {
+    let a = control_fixture()
+    desktop.sessions.tile(mut a.sessions, 2, false)
+    let active = a.sessions.active
+    control_call(mut a, "browser.open", AgentArgs { url: "http://127.0.0.1:8000/" })
+    control_answer(mut a, true)
+    a.now_ms = 201
+    control_apply(mut a)
+    assert a.pages.is_empty()
+    a.now_ms = 100
+    control_call(mut a, "browser.open", AgentArgs { url: "https://example.org/a" })
+    a.modal = .None
+    control_answer(mut a, false)
+    assert a.pages.is_empty()
+    control_call(mut a, "browser.open", AgentArgs { url: "https://example.org/a" })
+    a.modal = .None
+    control_answer(mut a, true)
+    control_apply(mut a)
+    assert a.pages.len() == 1 && a.sessions.active == active && a.sessions.secondary == 2
+    a.control.pending.step = .Loading
+    let _ = process_browser(mut a, browser.Event { id: 3, kind: "loaded", data: "https://other.invalid" })
+    assert a.control.rights.is_empty() && a.out[2].contains("origin_changed")
+    provide { browser.Native } { control_effects(mut a) }
+}
+
+fn simulated_open(mut a: App, level: str) {
+    control_call(mut a, "browser.open", AgentArgs { url: "https://example.org/a" })
+    assert control_opening(a)
+    a.modal = .None
+    control_level(mut a, level)
+    control_apply(mut a)
+    let id = a.control.pending.args.target
+    a.control.pending.step = .Loading
+    let _ = process_browser(mut a, browser.Event { id, kind: "loaded", data: "https://example.org" })
+    if level != "open" {
+        assert a.control.pending.step == .Grant
+        a.control.pending.step = .Granting
+        assert process_browser(mut a, browser.Event { id, kind: "granted", data: "generation" })
+    }
+}
+
+test "agent control read-only cannot mutate, pause discards stale replies, closing chat preserves grants" {
+    let a = control_fixture()
+    simulated_open(mut a, "open")
+    control_call(mut a, "browser.observe", AgentArgs { target: 3 })
+    assert a.out[1].contains("access_denied")
+    simulated_open(mut a, "read")
+    control_call(mut a, "browser.click", AgentArgs { target: 4, ref: "foo" })
+    assert a.out[3].contains("access_denied")
+    assert desktop.sessions.close(mut a.sessions, 1, false)
+    control_call(mut a, "browser.observe", AgentArgs { target: 4 })
+    assert a.control.pending.step == .Send
+    a.control.pending.step = .Reply
+    control_pause(mut a, 4)
+    assert control_label(a, 4) == "Paused"
+    let before = a.out.len()
+    let _ = process_browser(mut a, browser.Event { id: 4, kind: "reply", data: "{\"request\":\"1-5\",\"ok\":true}" })
+    assert a.out.len() == before
+    control_call(mut a, "browser.observe", AgentArgs { target: 4 })
+    assert a.out[before].contains("paused")
+    control_toggle(mut a, 4)
+    a.control.rights[0].generation = "pending"
+    let _ = process_browser(mut a, browser.Event { id: 4, kind: "granted", data: "fresh" })
+    assert control_label(a, 4) == "Read only"
+    assert process_agent(mut a, "{\"event\":\"agent.end\",\"session\":\"chat-1\",\"run\":\"x\"}")
+    assert a.control.rights.is_empty()
+}
+
+test "agent control maps only a confirmed remote loopback forward and revokes when lost" {
+    let a = control_fixture()
+    a.remote = true
+    let url = "http://localhost:3000/import?x=y"
+    control_call(mut a, "browser.open", AgentArgs { url: url.clone() })
+    assert a.out[0].contains("forward_required") && a.pages.is_empty()
+    assert process_agent(mut a, "{\"event\":\"agent.forward\",\"remotePort\":3000,\"localPort\":51234}")
+    control_call(mut a, "browser.open", AgentArgs { url: "http://127.0.0.1:8080/" })
+    assert a.out[1].contains("forward_required")
+    control_call(mut a, "browser.open", AgentArgs { url: url.clone() })
+    assert a.control.pending.args.url == "http://127.0.0.1:51234/import?x=y"
+    assert a.control.pending.source == "http://localhost:3000"
+    assert process_agent(mut a, "{\"event\":\"agent.forward\",\"remotePort\":0,\"localPort\":0}")
+    assert a.control.pending.step == .Idle && a.modal == .None
+    assert a.out[2].contains("forward_lost")
+    assert approved_origin("http://evil.example/") == ""
+    assert approved_origin("https://example.org@127.0.0.1/") == ""
+    assert approved_origin("https://example.org:443/") == "https://example.org"
+    assert approved_origin("https://example.org\\@another.test") == ""
+}
+
+test "agent control rejects stale scope, user takeover, unknown methods and cancelled approvals" {
+    let a = control_fixture()
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    assert process_agent(mut a, "{\"event\":\"agent.cancel\",\"requestId\":\"id-0\",\"session\":\"chat-1\",\"run\":\"x\"}")
+    control_answer(mut a, true)
+    control_apply(mut a)
+    assert a.control.rights.is_empty()
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    a.modal = .None
+    control_answer(mut a, true)
+    control_apply(mut a)
+    a.project = "/other"
+    control_call(mut a, "computer.observe", AgentArgs { target: 2 })
+    assert a.out[2].contains("access_denied")
+    a.project = "/repo"
+    desktop.editor.pause(mut a.files[0].buffer)
+    control_call(mut a, "computer.observe", AgentArgs { target: 2 })
+    assert a.out[3].contains("stale")
+    control_call(mut a, "device.clipboard", AgentArgs {})
+    assert a.out[4].contains("unsupported")
+    control_reset(mut a)
+    assert a.control.rights.is_empty()
+    assert a.control.epoch == 2
+}
+
+test "agent control targets the clean editor in the current workspace when another has the same path" {
+    let a = control_fixture()
+    a.windows.push(Profile { id: 2, workspace: 2 })
+    a.sessions.rows[1].window = 2
+    let here = desktop.sessions.add(mut a.sessions, .Editor, "a.txt", true)
+    a.files.push(File { id: here, buffer: desktop.editor.open("a.txt", "here", "r2") })
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    assert a.control.pending.args.target == here
+    a.modal = .None
+    control_answer(mut a, true)
+    control_apply(mut a)
+    assert a.control.rights.len() == 1 && a.control.rights[0].id == here
+}
+
+test "agent control clears Find indicators on takeover, revocation and editing without losing Browser" {
+    let a = control_fixture()
+    simulated_open(mut a, "read")
+    let cmds = ui.Cmds.new<desktop.editor.Msg>()
+    for edit in [false, true] {
+        control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+        a.modal = .None
+        control_answer(mut a, true)
+        control_apply(mut a)
+        assert control_label(a, 2) == "BloodCode"
+        desktop.editor.pause(mut a.files[0].buffer)
+        assert control_label(a, 2) == ""
+        provide { browser.Native } { control_effects(mut a) }
+        let _ = desktop.editor.on(mut a.files[0].buffer, .Resume, mut cmds)
+        assert control_label(a, 2) == "BloodCode"
+        if edit { desktop.editor.paste(mut a.files[0].buffer, "new text") }
+        else { let _ = desktop.editor.on(mut a.files[0].buffer, .Revoke, mut cmds) }
+        assert control_label(a, 2) == ""
+        provide { browser.Native } { control_effects(mut a) }
+        assert a.control.rights.len() == 1 && control_label(a, 3) == "Read only"
+    }
+}

@@ -1,0 +1,4 @@
+composer: {surfaceRadius: 10, outerShadowBlur: 4, outerShadowDy: 2, top: 16, afterPrompt: 8, focusInset: 2.5}
+prompt: {radius: 10, paddingX: 12, paddingY: 8}
+activity: {textFace: IBM Plex Mono, size: 13, line: 20}
+reply: {textFace: Inter, size: 14, line: 22.4, copyButton: 28}

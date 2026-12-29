@@ -1,0 +1,287 @@
+/// Device-owned state. A row is only a placement. Data lives with the session
+/// and is never indexed by the order of the sidebar.
+namespace desktop
+
+@derive(std.Json)
+struct Line { role: str = "", text: str = "" }
+
+@derive(std.Json)
+struct Approval { requestId: str = "", title: str = "" }
+
+struct Chat {
+    id: u64
+    key: str
+    started: bool = false
+    detached: bool = false
+    draft: ui.TextField = ui.TextField {}
+    messages: Vec<Line> = []
+    approvals: Vec<Approval> = []
+    status: str = "idle"
+    diff: str = ""
+    scroll: u64 = 0
+    diff_open: bool = false
+}
+
+struct Web {
+    id: u64
+    location: ui.TextField = ui.TextField {}
+    committed: str = ""
+    live: bool = false
+    loading: bool = false
+    error: str = ""
+}
+
+struct File {
+    id: u64
+    buffer: desktop.editor.Buffer
+    close_on_save: bool = false
+}
+
+struct Term {
+    id: u64
+    key: str
+    pane: desktop.terminal.Pane
+    started: bool = false
+    ended: bool = false
+}
+
+@derive(Copy, Eq)
+enum Panel { None, New, Commands, File, Row, Dirty, Paste, History, Project, SavePng, Control }
+
+@derive(Copy, Eq)
+enum Job {
+    Start(desktop.sessions.Kind)
+    MoveWindow(u64)
+    Workspace(u64)
+    Visit(u64)
+    Restore(u64)
+    Tile { id: u64, stacked: bool }
+    Close(u64)
+    End(u64)
+    Group
+    Quit
+    Sidebar
+    Focus
+    Untile
+    Full
+    Theme
+    Show(Panel)
+    Reconnect
+    Cancel
+}
+
+struct Choice { title: str, hint: str = "", icon: str = "", job: Job }
+
+struct Snapshot { window: u64, path: str }
+
+enum Fx {
+    Copy(str)
+    Paste { id: u64, terminal: bool }
+    Capture(Snapshot)
+    WebOpen { id: u64, url: str }
+    WebReload(u64)
+    WebClose(u64)
+    Reconnect
+    SavePreferences
+}
+
+enum Msg {
+    CloseWindow
+    Size { w: f32, h: f32 }
+    News
+    WebNews
+    Do(Job)
+    Group(desktop.sessions.Kind)
+    Menu(u64)
+    Choose(u64)
+    Query(ui.FieldChange)
+    Submit
+    Dismiss
+    Step(i32)
+    Cycle(i32)
+    Resize { x: f32, y: f32 }
+    Drag { id: u64, x: f32, y: f32 }
+    SideWidth(f32)
+    ApproveClose(bool)
+    ConfirmPaste
+    InvokeControl { allow: bool }
+    ControlLevel(str)
+    ToggleControl(u64)
+    CopyChat { id: u64, index: u64 }
+    ChatScroll { id: u64, offset: u64 }
+    Send(u64)
+    Stop(u64)
+    Diff(u64)
+    EditPath(str)
+    Approval { id: u64, request: str, allow: bool }
+    ChatInput { id: u64, change: ui.FieldChange }
+    WebInput { id: u64, change: ui.FieldChange }
+    WebFocus(u64)
+    WebGo(u64)
+    Revoke(u64)
+    Fullscreen(u64)
+    WebReload(u64)
+    Editor { id: u64, msg: desktop.editor.Msg }
+    Terminal { id: u64, msg: desktop.terminal.Msg }
+    FocusInput(u64)
+    Clear
+}
+
+struct App {
+    sync_window: u64 = 0
+    window: u64 = 1
+    workspace: u64 = 1
+    next_window: u64 = 2
+    next_workspace: u64 = 2
+    windows: Vec<Profile> = []
+    parking: Vec<Parking> = []
+    now_ms: u64 = 0
+    control: Control = Control {}
+    sessions: desktop.sessions.Model = desktop.sessions.Model {}
+    chats: Vec<Chat> = []
+    files: Vec<File> = []
+    terms: Vec<Term> = []
+    pages: Vec<Web> = []
+    project: str
+    host: str
+    prefix: str
+    remote: bool = false
+    dark: bool = true
+    connected: bool = false
+    hairline: f32 = 1.0
+    width: f32 = 1200.0
+    height: f32 = 780.0
+    sidebar: bool = true
+    side_w: f32 = 240.0
+    warning: str = ""
+    query: ui.TextField = ui.TextField {}
+    modal: Panel = .None
+    target: u64 = 0
+    cursor: u64 = 0
+    capture_due: Option<Snapshot> = .None
+    paste: str = ""
+    paths: Vec<str> = []
+    seq: u64 = 0
+    find_seq: u64 = 0
+    pending: Vec<Pending> = []
+    effects: Vec<Fx> = []
+    out: Vec<str> = []
+    host_fd: i32 = -1
+    web_fd: i32 = -1
+    web_focused: u64 = 0
+    news: bool = false
+    web_news: bool = false
+    want_focus: bool = false
+}
+
+fn app_name(kind: desktop.sessions.Kind) -> str {
+    match kind { .Chat => "BloodCode", .Editor => "BloodEdit", .Terminal => "Terminal", .Browser => "Browser" }
+}
+
+fn app_icon(kind: desktop.sessions.Kind) -> str {
+    match kind { .Chat => "chat", .Editor => "file", .Terminal => "terminal", .Browser => "globe" }
+}
+
+fn app_label(kind: desktop.sessions.Kind) -> str {
+    match kind { .Chat => "New chat", .Editor => "Open file", .Terminal => "New terminal", .Browser => "New web tab" }
+}
+
+const KINDS: [desktop.sessions.Kind; 4] = [.Chat, .Editor, .Terminal, .Browser]
+
+fn App.modal_visible(a: App, win: u64) -> bool { a.modal != .None && win == a.window }
+
+fn App.chat(a: App, id: u64) -> Option<u64> { a.chats.find_index(|t| t.id == id) }
+fn App.file(a: App, id: u64) -> Option<u64> { a.files.find_index(|t| t.id == id) }
+fn App.term(a: App, id: u64) -> Option<u64> { a.terms.find_index(|t| t.id == id) }
+fn App.page(a: App, id: u64) -> Option<u64> { a.pages.find_index(|t| t.id == id) }
+
+fn short(s: str, len: u64) -> str {
+    if s.len() > len { "${s[0..s.floor_char_boundary(len)]}…" } else { s.clone() }
+}
+
+fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let p = parts[parts.len() - 1 - i]
+        if p != "" { return p.clone() }
+    }
+    path.clone()
+}
+
+fn App.title(a: App, id: u64) -> str {
+    let i = desktop.sessions.row_index(a.sessions, id) ?? return ""
+    a.sessions.rows[i].title.clone()
+}
+
+fn App.is_busy(a: App, id: u64) -> bool {
+    let i = a.chat(id) ?? return false
+    a.chats[i].status == "running"
+}
+
+fn App.pending_approval(a: App, id: u64) -> bool {
+    let i = a.chat(id) ?? return false
+    !a.chats[i].approvals.is_empty()
+}
+
+/// Layout geometry is also the placement contract for PTY grids and the
+/// platform WebView. An untiled selection only parks the current pair.
+@derive(Copy)
+struct Placement {
+    id: u64
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+@derive(Copy)
+struct Layout {
+    side: f32
+    top: f32
+    first: Placement
+    second: Placement
+}
+
+fn layout(a: App) -> Layout { geometry(a.profile(a.window)) }
+
+// Keep platform child bounds, header geometry and retained Blood layout in
+// one coordinate system. Placement refers to the content below each header.
+const INSET: f32 = 8.0
+const HEADER: f32 = 48.0
+const DIVIDER: f32 = 8.0
+
+fn frame_inset(p: Profile) -> f32 {
+    if p.fullscreen { 0.0 } else if p.width < 768.0 { 1.0 } else { INSET }
+}
+
+fn geometry(p: Profile) -> Layout {
+    let edge = frame_inset(p)
+    let header: f32 = if p.fullscreen { 0.0 } else { HEADER }
+    let top = edge + header
+    let h = p.height - top - edge
+    let side = if p.sidebar && !p.fullscreen { p.side_w } else { 0.0 }
+    let split = p.secondary != 0 && (p.active == p.primary || p.active == p.secondary) && !p.focused && !p.fullscreen
+    let width = p.width - 2.0 * edge
+    if split && width - side < 848.0 && !p.stacked { side = 0.0 }
+    if width - side < 400.0 { side = 0.0 }
+    let w = width - side
+    let first = Placement { id: p.active, x: side + edge, y: top, w, h }
+    let second = Placement { id: 0, x: side + edge, y: top, w, h }
+    if split && ((p.stacked && h >= 536.0) || (!p.stacked && w >= 848.0)) {
+        first.id = p.primary
+        second.id = p.secondary
+        let ratio = p.ratio.to_f32()
+        if p.stacked {
+            let usable = h - DIVIDER - header
+            first.h = std.num.clamp(usable * ratio, 240.0, usable - 240.0)
+            second.h = usable - first.h
+            second.y += first.h + DIVIDER + header
+        } else {
+            let usable = w - DIVIDER
+            first.w = std.num.clamp(usable * ratio, 420.0, usable - 420.0)
+            second.w = usable - first.w
+            second.x += first.w + DIVIDER
+        }
+    }
+    Layout { side, top, first, second }
+}

@@ -1,0 +1,235 @@
+/// Port of OpenCode desktop's vertical shell dimensions. The action list
+/// operates on peer sessions. See desktop/licenses/OpenCode.txt.
+namespace desktop
+
+const NAV_H: f32 = 44.0
+
+priv fn keys(a: App, mut v: ui.View<Msg>, p: Profile) {
+    v.key(.F { n: 11u8 }, ui.Mods {}, .Do(.Full))
+    v.key(.F { n: 6u8 }, ui.Mods {}, .Cycle(1))
+    v.key(.F { n: 6u8 }, ui.Mods { shift: true }, .Cycle(-1))
+    v.key(.Tab, ui.Mods { ctrl: true }, .Cycle(1))
+    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Cycle(-1))
+    for primary in [true, false] {
+        let m = ui.Mods { cmd: primary, ctrl: !primary }
+        let shift = ui.Mods { cmd: primary, ctrl: !primary, shift: true }
+        v.key(.Char { ch: 'q' }, shift, .Do(.Quit))
+        v.key(.Char { ch: 'p' }, shift, .Do(.Show(.Commands)))
+        v.key(.Char { ch: 'n' }, m, .Do(.Start(.Chat)))
+        v.key(.Char { ch: 'o' }, m, .Do(.Start(.Editor)))
+        v.key(.Char { ch: 't' }, m, .Do(.Start(.Browser)))
+        v.key(.Char { ch: 't' }, shift, .Do(.Start(.Terminal)))
+        v.key(.Char { ch: 'b' }, shift, .Do(.Sidebar))
+        if a.file(p.active) is .Some(_) { v.key(.Char { ch: 's' }, m, .Editor { id: p.active, msg: .Save }) }
+        if p.active != 0 { v.key(.Char { ch: 'w' }, m, .Do(.Close(p.active))) }
+    }
+}
+
+fn draw_window(a: App, p: Profile, mut v: ui.View<Msg>) {
+    let t = theme(a.dark)
+    let geo = geometry(p)
+    let floating = a.modal_visible(p.id)
+    let base = v.style(ui.Style { bg: .Some(t.deep), clip_children: true })
+    v.stack("root", ui.Box.fill().with_style(base)) { mut v =>
+        if !floating { keys(a, mut v, p) }
+        v.row("desktop", ui.Box.fill()) { mut v =>
+            if geo.side > 0.0 { sidebar(a, p, geo.side, t, mut v) }
+            v.col("body", ui.Box.fill().with_pad_all(frame_inset(p))) { mut v =>
+                if geo.second.id == 0 { pane(a, p, geo.first, t, mut v) }
+                else if p.stacked {
+                    v.col("tiles", ui.Box.fill()) { mut v => tiles(a, p, geo, true, t, mut v) }
+                } else {
+                    v.row("tiles", ui.Box.fill()) { mut v => tiles(a, p, geo, false, t, mut v) }
+                }
+            }
+        }
+        if a.warning != "" && a.window == p.id {
+            v.col("alerts", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(14.0) }) }) { mut v =>
+                v.row("alert", ui.Box { w: .Fixed { pt: std.num.min(p.width - 30.0, 480.0) }, h: .Fixed { pt: 42.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(t.selected), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), border: .Some(t.edge), border_w: 1.0 }) }) { mut v =>
+                    label(mut v, "warning", a.warning, t.fg, 13.0, true)
+                    icon_button(mut v, "dismiss", "x", "Dismiss", t, .Clear)
+                }
+            }
+        }
+        if floating { dialog(a, t, mut v) }
+    }
+}
+
+priv fn tiles(a: App, p: Profile, l: Layout, stacked: bool, t: Palette, mut v: ui.View<Msg>) {
+    pane(a, p, l.first, t, mut v)
+    v.rect("divider", ui.Box {
+        w: if stacked { .Fill } else { .Fixed { pt: DIVIDER } }
+        h: if !stacked { .Fill } else { .Fixed { pt: DIVIDER } }
+        style: v.style(ui.Style { bg: .Some(t.deep), hover_bg: .Some(t.accent) })
+    })
+    v.on_drag { ev => if ev.kind == .Move { .Some(Msg.Resize { x: ev.x, y: ev.y }) } else { .None } }
+    pane(a, p, l.second, t, mut v)
+}
+
+priv fn project_badge(a: App, t: Palette, mut v: ui.View<Msg>) {
+    let name = leaf(a.project)
+    let initial = if name == "" { "•" } else { name[0..std.text.next_grapheme(name, 0)].clone() }
+    let bg = ui.Color.from_rgb(if a.dark { 0x5c5c5c } else { 0xdbdbdb }, 1.0)
+    v.col("project", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center,
+        style: v.style(ui.Style { bg: .Some(bg), radius: 4.0, border: .Some(t.ring), border_w: a.hairline }) }) { mut v =>
+        label(mut v, "name", initial, t.fg, 11.0)
+    }
+}
+
+fn header(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
+    let id = b.id
+    let l = geometry(p)
+    let name = if id == 0 { leaf(a.project) } else { a.title(id) }
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER }, align: .Center, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) }) }) { mut v =>
+        if l.side == 0.0 && b.id == l.first.id { icon_button(mut v, "side", "sidebar", "Show sidebar", t, .Do(.Sidebar)) }
+        project_badge(a, t, mut v)
+        label(mut v, "slash", "/", t.faint, 13.0)
+        let max = std.num.max(50.0, b.w - 255.0)
+        v.row("crumbs", ui.Box { w: .Hug, max_w: max, h: .Fixed { pt: 28.0 }, align: .Center, gap: 4.0 }) { mut v =>
+            label(mut v, "name", short(name, (max / 8.0).to_u64()), if id == p.active { t.fg } else { t.muted }, 13.0, false, 18u8)
+            if id != 0 { icon_button(mut v, "menu", "more", "Session options", t, .Menu(id)) }
+        }
+        v.spacer("spring", .Fill, .Fixed { pt: 1.0 })
+        if l.side == 0.0 { icon_button(mut v, "new", "plus", "New session", t, .Do(.Show(.New))) }
+        if p.secondary != 0 { icon_button(mut v, "unsplit", "sidebar", "Remove split", t, .Do(.Untile)) }
+        if id == 0 { icon_button(mut v, "new-space", "group", "New workspace", t, .Do(.Workspace(0))) }
+        else { icon_button(mut v, "focus", "full", "Full screen", t, .Fullscreen(id)) }
+    }
+}
+
+priv fn sidebar(a: App, p: Profile, side: f32, t: Palette, mut v: ui.View<Msg>) {
+    let inset = ui.Insets { left: 11.0, right: 0.0, top: 0.0, bottom: 10.0 }
+    v.col("sidebar", ui.Box { w: .Fixed { pt: side - 3.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.deep), clip_children: true, pad: inset }) }) { mut v =>
+        v.row("workspace", ui.Box { w: .Fill, h: .Fixed { pt: HEADER }, align: .Center, gap: 8.0 }) { mut v =>
+            icon_button(mut v, "menu", "menu", "Workspace menu", t, .Do(.Show(.Project)))
+            label(mut v, "workspace-name", "Workspace ${p.workspace}", t.muted, 13.0, true)
+            icon_button(mut v, "toggle", "sidebar", "Toggle sidebar", t, .Do(.Sidebar))
+        }
+        pad(mut v, "after-header", 2.0)
+        item(mut v, "new", "edit", "New session", "", t, false, .Do(.Show(.New)), 28.0, 0, true)
+        pad(mut v, "after-new", 3.0)
+        item(mut v, "history", "history", "Recent sessions", "", t, false, .Do(.Show(.History)), 28.0, 0, true)
+        pad(mut v, "after-recent", 3.0)
+        item(mut v, "commands", "search", "Search", if side >= 212.0 { "Ctrl Shift P" } else { "" }, t, false, .Do(.Show(.Commands)), 28.0, 0, true)
+        pad(mut v, "gap", 20.0)
+        v.row("grouping", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 2.0, top: 0.0, bottom: 0.0 } }) }) { mut v =>
+            label(mut v, "title", if a.sessions.grouped { "Apps" } else { "Sessions" }, if a.dark { t.faint } else { ui.Color.from_rgb(0x737373, 1.0) }, 13.0, true)
+            icon_button(mut v, "group", if a.sessions.grouped { "list" } else { "group" }, "Toggle grouping by app", t, .Do(.Group))
+        }
+        pad(mut v, "list-gap", 3.0)
+        v.scroll("sessions", ui.Box.fill()) { mut v =>
+            if a.sessions.grouped {
+                for kind in KINDS {
+                    let collapsed = desktop.sessions.collapsed_group(a.sessions, kind)
+                    let n: u64 = 0
+                    let selected = false
+                    let attention = false
+                    for r in a.sessions.rows {
+                        if !r.open || r.kind != kind || r.window != p.id { continue }
+                        n += 1
+                        if r.id == p.active { selected = true }
+                        if a.pending_approval(r.id) || control_label(a, r.id) != "" { attention = true }
+                    }
+                    v.row(app_name(kind), ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+                        let hint = if n == 0 { "" } else { "$n" }
+                        let icon = if collapsed && attention { "dot" } else if collapsed { "right" } else { app_icon(kind) }
+                        item(mut v, "kind", icon, app_name(kind), hint, t, collapsed && selected, .Group(kind), 28.0)
+                        icon_button(mut v, "add", "plus", app_label(kind), t, .Do(.Start(kind)))
+                    }
+                    if !collapsed {
+                        for r in a.sessions.rows {
+                            if r.kind == kind && r.window == p.id && r.open { tab(a, p, r, t, mut v) }
+                        }
+                    }
+                    pad(mut v, "gap-${app_name(kind)}", if n != 0 && !collapsed { 18.0 } else { 3.0 })
+                }
+            } else {
+                for r in a.sessions.rows { if r.window == p.id && r.open { tab(a, p, r, t, mut v) } }
+            }
+        }
+        v.row("device", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+            item(mut v, "status", if a.connected { "online" } else { "dot" }, if a.connected { a.host.clone() } else if a.host_fd >= 0 { "Connecting" } else { "Offline" }, "", t, false, .Do(.Show(.Project)), 28.0, 0, true)
+            icon_button(mut v, "theme", "sun", "Switch appearance", t, .Do(.Theme))
+        }
+    }
+    v.rect("edge", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.deep), hover_bg: .Some(t.accent) }) })
+    v.on_drag { ev => if ev.kind == .Move { .Some(Msg.SideWidth(ev.x)) } else { .None } }
+}
+
+priv fn tab(a: App, p: Profile, r: desktop.sessions.Row, t: Palette, mut v: ui.View<Msg>) {
+    let active = r.id == p.active
+    let icon = if a.pending_approval(r.id) || r.dirty { "dot" } else if a.is_busy(r.id) || control_label(a, r.id) != "" { "online" } else if a.sessions.grouped { "" } else { app_icon(r.kind) }
+    let indent: f32 = if a.sessions.grouped { 24.0 } else { 0.0 }
+    pad(mut v, "gap-${r.id}", 3.0)
+    v.row("row-${r.id}", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+        let over = v.hover_within(v.scope_id())
+        item(mut v, "tab", icon, r.title, "", t, active, .Do(.Visit(r.id)), 28.0, r.id)
+        if over || active { icon_button(mut v, "menu", "more", "Session options", t, .Menu(r.id)) }
+    }
+}
+
+fn welcome(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
+    let wide = p.width >= 1024.0 && b.w >= 700.0
+    let width = std.num.min(b.w, if wide { 1056.0 } else { 768.0 })
+    v.col("home", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.row("grid", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 32.0, style: v.style(ui.Style { pad: ui.Insets.xy(if wide { 24.0 } else { 12.0 }, 0.0) }) }) { mut v =>
+            if wide {
+                v.col("projects", ui.Box { w: .Fixed { pt: 256.0 }, h: .Fill, gap: 4.0 }) { mut v =>
+                    v.row("header", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v =>
+                        label(mut v, "title", "Projects", t.muted, 13.0, true)
+                    }
+                    item(mut v, "project", "folder", leaf(a.project), "", t, true, .Do(.Show(.Project)), 36.0)
+                    pad(mut v, "gap", 16.0)
+                    v.row("title", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v =>
+                        label(mut v, "title", "Workspaces", t.muted, 13.0, true)
+                        icon_button(mut v, "add", "plus", "New workspace", t, .Do(.Workspace(0)))
+                    }
+                    v.scroll("spaces", ui.Box.fill()) { mut v =>
+                        for win in a.workspace_ids() {
+                            item(mut v, "space-$win", "group", "Workspace $win", "", t, win == p.workspace, .Do(.Workspace(win)), 32.0)
+                        }
+                    }
+                }
+            }
+            v.col("session-list", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                v.col("search-panel", ui.Box { h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.edge), border_w: a.hairline, radius: 7.0 }) }) { mut v =>
+                    item(mut v, "search", "search", "Search sessions and commands", "Ctrl Shift P", t, false, .Do(.Show(.Commands)), 36.0, 0, true)
+                }
+                pad(mut v, "top", 12.0)
+                v.scroll("launch", ui.Box.fill()) { mut v =>
+                    v.row("title", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+                        label(mut v, "start", "New session", t.muted, 13.0, true)
+                    }
+                    pad(mut v, "before", 8.0)
+                    for k in KINDS { item(mut v, app_name(k), app_icon(k), app_label(k), shortcut(k), t, false, .Do(.Start(k)), 40.0) }
+                    let recent = false
+                    for r in a.sessions.rows {
+                        if r.open || r.window != p.id { continue }
+                        if !recent {
+                            pad(mut v, "between", 23.0)
+                            v.row("recent", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+                                label(mut v, "title", "Recent sessions", t.muted, 13.0, true)
+                            }
+                            pad(mut v, "after", 8.0)
+                            recent = true
+                        }
+                        item(mut v, "recent-${r.id}", app_icon(r.kind), r.title, app_name(r.kind), t, false, .Do(.Restore(r.id)), 40.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn mark(mut v: ui.View<Msg>, t: Palette) {
+    v.canvas_static("mark", ui.Size { w: 38.0, h: 40.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 6.0, ink: t.fg }
+        let mid = ui.canvas.StrokeStyle { width: 6.0, ink: t.muted }
+        c.line(ui.canvas.Pt.new(5.0, 1.0), ui.canvas.Pt.new(5.0, 38.0), st)
+        c.line(ui.canvas.Pt.new(5.0, 4.0), ui.canvas.Pt.new(28.0, 4.0), st)
+        c.line(ui.canvas.Pt.new(25.0, 4.0), ui.canvas.Pt.new(25.0, 19.0), st)
+        c.line(ui.canvas.Pt.new(5.0, 19.0), ui.canvas.Pt.new(33.0, 19.0), mid)
+        c.line(ui.canvas.Pt.new(30.0, 19.0), ui.canvas.Pt.new(30.0, 35.0), st)
+        c.line(ui.canvas.Pt.new(5.0, 35.0), ui.canvas.Pt.new(33.0, 35.0), st)
+    }
+}
