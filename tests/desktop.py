@@ -1,9 +1,10 @@
 """Integration smoke for scripts/test-desktop. All keyboard input goes to its private X server."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess as sp
@@ -321,18 +322,44 @@ def scenario(pid, start, port):
 
 
 def stop_service():
-    # The host intentionally outlives the client. Only stop a process belonging
-    # to this test's private workspace and verified binary.
+    # The host outlives the client. Pin process identities before signalling
+    # the verified server, then let its PTYs and providers finish exiting.
     for path in STATE.glob("workspaces/*/userdata/server-runtime.json"):
-        pid = json.loads(path.read_text())["pid"]
-        try:
-            binary = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
-            if binary == str((ROOT / "out/bloodcode").resolve()):
+        with ExitStack() as handles:
+            def track(pid):
+                fd = os.pidfd_open(pid)
+                handles.callback(os.close, fd)
+                return fd
+
+            try:
+                pid = json.loads(path.read_text())["pid"]
+                server = track(pid)
+                binary = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
                 args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-                if os.fsencode(path.parent.parent) in args:
-                    os.kill(pid, signal.SIGTERM)
-        except (ProcessLookupError, FileNotFoundError):
-            pass
+            except (ProcessLookupError, FileNotFoundError):
+                continue
+            if binary != str((ROOT / "out/bloodcode").resolve()) or args[1:2] != [b"serve"]:
+                continue
+            if (b"--base-dir", os.fsencode(path.parent.parent)) not in zip(args, args[1:]):
+                continue
+            pending = {server}
+            for child in family(pid):
+                if child == pid:
+                    continue
+                try:
+                    pending.add(track(child))
+                except ProcessLookupError:
+                    pass
+            try:
+                signal.pidfd_send_signal(server, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 8
+            while pending:
+                exited, _, _ = select.select(pending, [], [], max(0, deadline - time.monotonic()))
+                if not exited:
+                    raise AssertionError(f"{len(pending)} private host processes failed to exit")
+                pending.difference_update(exited)
 
 
 @contextmanager
@@ -352,9 +379,11 @@ def workspace(preview=Preview):
             time.sleep(0.4)
             yield log, web.server_port
         finally:
-            stop_service()
-            wm.terminate()
-            wm.wait(timeout=5)
+            try:
+                stop_service()
+            finally:
+                wm.terminate()
+                wm.wait(timeout=5)
 
 
 @contextmanager

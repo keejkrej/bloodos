@@ -22,13 +22,24 @@ drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
 [[ -r "${drivers[0]}" ]] || { echo "Install the Mesa lavapipe Vulkan driver" >&2; exit 1; }
 [[ -x out/bloodos && -x out/bloodcode && -f out/host/revision ]] || { echo "Run scripts/build first" >&2; exit 1; }
 lab=$(mktemp -d /tmp/bloodos-test.XXXXXXXX)
-trap 'rm -rf -- "$lab"' EXIT
+cleanup_desktop() {
+    local status=$?
+    if ! rm -rf -- "$lab" 2>/dev/null; then
+        # A late writer can race the first directory scan. Report a persistent
+        # failure without replacing an earlier test failure's exit status.
+        echo "Retrying private desktop cleanup" >&2
+        sleep .2
+        if ! rm -rf -- "$lab" && (( status == 0 )); then status=1; fi
+    fi
+    exit "$status"
+}
+trap cleanup_desktop EXIT
 proof=$(mktemp -d /tmp/bloodos-evidence.XXXXXXXX)
 echo "Evidence saved to $proof"
 mkdir -p "$lab"/{home,run,bin,project,state}
 chmod 700 "$lab/run"
-# Keep the real login and machine name out of terminal screenshots.
-echo 'PS1="importer $ "' > "$lab/home/.bashrc"
+# Keep the prompt deterministic and prevent exiting test PTYs writing history.
+printf '%s\n' 'unset HISTFILE' 'PS1="importer $ "' > "$lab/home/.bashrc"
 ln -s "$(command -v node)" "$lab/bin/node"
 [[ -f out/test-only/stand-in.mjs ]] || { echo "Run scripts/build to prepare the offline provider." >&2; exit 1; }
 cp out/test-only/stand-in.mjs "$lab/bin/"
@@ -51,4 +62,8 @@ env -i HOME="$lab/home" PATH="$lab/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$lab/run"
     VK_DRIVER_FILES="${drivers[0]}" LIBGL_ALWAYS_SOFTWARE=1 \
     xvfb-run -a -s '-screen 0 1700x1060x24 -nolisten tcp -noreset' \
     dbus-run-session -- python3 -I -B -u "$entry" "$lab/project" "$proof" \
-        2>"$proof/diagnostics" | tee "$proof/results" || { tail -n 16 "$proof/diagnostics" >&2; exit 1; }
+        2>"$proof/diagnostics" | tee "$proof/results" || {
+            status=$?
+            tail -n 16 "$proof/diagnostics" >&2 || true
+            exit "$status"
+        }
