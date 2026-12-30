@@ -56,9 +56,14 @@ def report(groups):
 
 def open_page(w, color, port, *, cold):
     label = "Cold" if cold else "Warm"
+    # Open exactly once. Wait for the new tab before typing and require a
+    # fresh copy of the complete address before timing a single submission.
+    expected = ["browser"] * (1 if cold else 2)
     ui.key("ctrl+t")
-    time.sleep(.25)
-    ui.type_text(f"http://127.0.0.1:{port}/")
+    recovery.checkpoint("new Browser tab", lambda tabs: [tab["app"] for tab in tabs] == expected)
+    url = f"http://127.0.0.1:{port}/"
+    ui.type_text(url)
+    recovery.copy_all(url)
     assert color() != READY, "Already looking at a fresh page"
     start = time.monotonic()
     ui.x("key", "--delay", "1", "Return")
@@ -118,6 +123,7 @@ def exercise(pid, w, port, cycles, idle):
         ui.wait("last page hidden", lambda: color() != IMPORTED)
         retired(both)
         print(f"Last close to exit of observed WebView processes: {time.monotonic() - start:.3f} s")
+        recovery.checkpoint("all tabs closed", lambda tabs: not tabs)
         closed, fds = report(sample("After retirement"))
         assert fds <= baseline_fds, f"Desktop FDs grew from {baseline_fds} to {fds} after close"
         print(f"  Client PSS vs before first open: {closed - initial:+.1f} MiB")

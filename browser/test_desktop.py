@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess as sp
 import sys
@@ -12,6 +13,8 @@ import threading
 import time
 
 from PIL import ImageGrab
+
+BLOCKED = "http://example.invalid/"
 
 
 # The relay test covers SSH setup separately. Listen on the logical port as
@@ -92,20 +95,41 @@ def check_address(url):
 
 
 def local_lifecycle(folder, app, w, color, server, helper):
+    observed = set()
+
     def owned_helper():
-        # Only the main shell thread launches WebKit. Match the private
-        # fixture, interpreter and parent before using the pinned process.
-        for pid in Path(f"/proc/{app.pid}/task/{app.pid}/children").read_text().split():
+        # Linux lists direct children per thread. Keep the same strict
+        # identity checks regardless of which shell thread launched GTK.
+        children = set()
+        for task in Path(f"/proc/{app.pid}/task").glob("*/children"):
+            try:
+                children.update(task.read_text().split())
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        for pid in children:
             proc = Path("/proc") / pid
             try:
                 args = (proc / "cmdline").read_bytes().split(b"\0")
-                if (args[:3] == [b"/usr/bin/python3", b"-I", os.fsencode(helper)]
-                        and (proc / "exe").samefile("/usr/bin/python3")
-                        and (proc / "cwd").samefile(folder)
-                        and (proc / "stat").read_text().rsplit(")", 1)[1].split()[1] == str(app.pid)):
+                if not (proc / "exe").samefile("/usr/bin/python3"):
+                    observed.add("non-Python child")
+                elif args[:3] != [b"/usr/bin/python3", b"-I", os.fsencode(helper)]:
+                    observed.add("Python child with different arguments")
+                elif not (proc / "cwd").samefile(folder):
+                    observed.add("helper outside fixture")
+                elif (proc / "stat").read_text().rsplit(")", 1)[1].split()[1] != str(app.pid):
+                    observed.add("helper with different parent")
+                else:
                     return int(pid)
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
+
+    def wait_helper():
+        observed.clear()
+        try:
+            return wait("owned WebKit helper", owned_helper)
+        except AssertionError as error:
+            details = ", ".join(sorted(observed)) or "no direct children"
+            raise AssertionError(f"{error}. Observed {details}. Desktop exit status {app.poll()}") from error
 
     def detach():
         # Grouped sidebar with one chat and one page.
@@ -120,11 +144,7 @@ def local_lifecycle(folder, app, w, color, server, helper):
     def retired(child):
         return child not in x("search", "--name", "^BloodOS ").splitlines()
 
-    key("ctrl+n")
-    key("ctrl+t")
-    blocked = "http://example.invalid/"
-    open_page(blocked)
-    wait("helper startup", owned_helper)
+    wait_helper()
     wait("idle after refused open", lambda: not owned_helper())
     child = detach()
     key("alt+F4")
@@ -135,7 +155,7 @@ def local_lifecycle(folder, app, w, color, server, helper):
     open_page(url + "/next")
     painted = (17, 34, 68)
     wait("retry in same tab", lambda: color() == painted)
-    open_page(blocked)
+    open_page(BLOCKED)
     check_address(url + "/next")
     key("ctrl+l")
     sp.run(["xclip", "-selection", "clipboard", "-i"], input=(url + "/" + "x" * 65536).encode(),
@@ -150,7 +170,7 @@ def local_lifecycle(folder, app, w, color, server, helper):
     wait("resume after rejected replacement", lambda: color() == painted)
 
     child = detach()
-    pid = wait("live helper", owned_helper)
+    pid = wait_helper()
     fd = os.pidfd_open(pid)
     try:
         assert owned_helper() == pid and app.poll() is None
@@ -187,20 +207,38 @@ def scenario(folder, binary, decoy, first, second, local=False):
     try:
         w = wait("BloodOS", lambda: x("search", "--onlyvisible", "--name", "^BloodOS$"))
         x("windowactivate", "--sync", w)
-        time.sleep(.7)
-        x0, y0 = (int(s.split("=")[1]) for s in x("getwindowgeometry", "--shell", w).splitlines() if s.startswith(("X=", "Y=")))
+        # Mapping precedes the first frame and Openbox can reposition the
+        # client. Wait for the connected dot before sending any shortcuts.
+        def connected():
+            info = sp.check_output(["xwininfo", "-id", w], text=True, timeout=4)
+            left, top = (int(re.search(rf"Absolute upper-left {axis}:\s+(-?\d+)", info)[1]) for axis in "XY")
+            r, g, b = ImageGrab.grab(bbox=(left+27, top+756, left+28, top+757)).getpixel((0, 0))
+            return (left, top) if g > max(r, b) + 32 else None
+
+        x0, y0 = wait("connected desktop", connected)
 
         def color():
             return ImageGrab.grab(bbox=(x0+360, y0+350, x0+361, y0+351)).getpixel((0, 0))
 
+        # A cold renderer can still be presenting the chat when Ctrl+T
+        # returns. Check both edges of the focused address field, then
+        # prove the complete URL reached it before submitting exactly once.
+        def address_ready():
+            strip = ImageGrab.grab(bbox=(x0+840, y0+58, x0+841, y0+98))
+            return all(strip.crop((0, y, 1, y+10)).getextrema()[0][1] > 80 for y in (0, 30))
+
+        key("ctrl+n")
+        key("ctrl+t")
+        wait("focused address field", address_ready)
+        logical = f"http://localhost:{decoy.server_port}"
+        initial = BLOCKED if local else logical + "/"
+        type_address(initial)
+        check_address(initial)
+        key("Return")
         if local:
             return local_lifecycle(folder, app, w, color, first, env["BLOODOS_WEB_HELPER"])
 
         home, next_page = (68, 34, 17), (17, 34, 68)
-        logical = f"http://localhost:{decoy.server_port}"
-        key("ctrl+n")
-        key("ctrl+t")
-        open_page(logical + "/")
         wait("mapped preview", lambda: color() == home)
         # Keep the pointer over the WebView while the URL is selected.
         # With ancestor focus alone X11 can still send typing into the page.
