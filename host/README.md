@@ -41,7 +41,9 @@ Use a dedicated alias without additional SSH config forwards. The tunnel covers 
 
 Open the workspace menu to check the error, resolved checkout and access level. The relay allows 12 seconds to connect over SSH and 60 seconds for the initial host handshake. Check the installed host version and SSH login, then choose **Reconnect workspace**. A changed canonical checkout requires a new launch.
 
-The desktop refreshes the session list and each attached resource before allowing changes. A missing shell stays stopped. Verify the last command, prompt or approval with the host before retrying. A lost reply can mean the host already acted. If a save was interrupted, the editor compares your draft with the reloaded file. See [conflicts and recovery](../README.md#troubleshooting).
+The desktop refreshes the session list and each attached resource before allowing changes. A missing shell stays stopped. Verify the last command, prompt or approval with the host before retrying. A lost reply can mean the host already acted.
+
+An interrupted save or an `operation_failed` error can leave the file changed on disk. The editor rereads the file before allowing another save. If the host saved your submitted text, later edits stay in your draft. If another writer changed the file, review both versions before saving. See [conflicts and recovery](../README.md#troubleshooting).
 
 ## State and trust
 
@@ -65,7 +67,8 @@ printf '%s\n' '{"id":1,"op":"sessions.list"}' \
 The initial `ready` event names the canonical `workspace` and effective `readOnly` status. Send one JSON object per line. Each request carries an `id`, `op` and a `session` handle when applicable. Replies echo those fields and include `ok`, plus `code` and `error` on failure. Asynchronous events use `event`. Never replay an unacknowledged mutation automatically.
 
 - `file.search` looks up paths. `file.searchContents` finds case-insensitive literal text in saved files. Both accept a single-line `query` of up to 512 UTF-8 bytes. The [search adapter](search.mjs) checks at most 100 results and filters symlinks, private state and common credential filenames. A content hit includes a path, line number, byte offset, match and snippet. Treat results as potentially sensitive.
-- `file.read` takes `path`. `file.write` also requires `text` and its base `revision`. Truncated reads have no usable revision.
+- `file.read` takes `path`. A successful reply must include `text`, even for an empty file (`""`). A complete read returns an opaque `revision` of 1–256 bytes without ASCII spaces or control characters. A truncated preview has an empty revision and cannot authorize a save.
+- `file.write` requires `path`, `text` and the base `revision`. A successful reply must match the path and carry the saved revision without truncation. Changed text requires a revision distinct from the base. An invalid success reply disconnects the desktop and cancels any pending close or quit. Reconnect to check the file.
 - `terminal.open` launches a new handle. Use `terminal.attach` for reconnects. A fresh snapshot replaces prior history with at most the newest 1 MiB, leaving room for JSON escaping. `terminal.detach` ends a subscription. Only `terminal.close` explicitly terminates the shell.
 - `chat.send` starts a turn in approval-required mode. `chat.attach` subscribes to an existing conversation and `chat.detach` ends that subscription and its device grants. `chat.state` carries recent messages, tool summaries, the selected model when available and pending approvals. Use `chat.approve` with the pending `requestId` and boolean `allow`. `chat.diff` reads completed checkpoints. `chat.stop` interrupts the current turn. If stopped during provider discovery, the pending send returns `send_cancelled` and the draft stays editable.
 

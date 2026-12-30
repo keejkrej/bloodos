@@ -15,6 +15,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 import desktop as ui
+import recovery
 from project_search import find, selected
 
 LAB = Path.home().parent
@@ -110,16 +111,29 @@ def devbox(log, preview, keys):
     requested = base64.urlsafe_b64encode(os.fsencode(ui.PROJECT)).decode().rstrip("=")
     encoded = base64.urlsafe_b64encode(os.fsencode(CHECKOUT)).decode().rstrip("=")
     command = f"exec node ~/.local/share/bloodos/host/client.mjs --remote-root {requested}"
-    # Observe the real relay's input without retaining any request contents.
+    # Count attempted writes across connections, including rejected replays.
+    # The relay emits each complete JSON reply in one stdout.write call.
     (DEV / "observe.mjs").write_text("""
-import { writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, renameSync, writeFileSync } from "node:fs"
 import { createInterface } from "node:readline"
 
 createInterface({ input: process.stdin }).on("line", line => {
     const { op, query, path } = JSON.parse(line)
     if (op === "file.searchContents" && query === "oregano") writeFileSync("searched", "")
     if (op === "file.read" && path === "remote.txt") writeFileSync("read", "")
+    if (op === "file.write") appendFileSync("writes", "w")
 })
+const send = process.stdout.write.bind(process.stdout)
+process.stdout.write = (line, ...args) => {
+    if (existsSync("hold")) {
+        const { op, path, ok } = JSON.parse(line)
+        if (op === "file.write" && path === "remote.txt" && ok) {
+            renameSync("hold", "held")
+            return true
+        }
+    }
+    return send(line, ...args)
+}
 """)
     executable(LAB / "relay", f'''cd {DEV}
 [ "$HOME" = "{DEV}" ]
@@ -200,6 +214,84 @@ def transport(pid):
             pass
 
 
+def disconnect(app, w, connection):
+    fd = os.pidfd_open(connection[0])
+    try:
+        if transport(app.pid) != connection:
+            raise RuntimeError("Fixture SSH transport changed")
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+    finally:
+        os.close(fd)
+    ui.wait("disconnection", lambda: not recovery.online(w))
+
+
+def interrupted_saves(app, w, connection):
+    file = CHECKOUT / "remote.txt"
+    first, draft, outside = "Submitted", "Submitted and edited", "Another client"
+
+    def save_without_reply(text, count):
+        (DEV / "hold").touch()
+        ui.key("ctrl+s")
+        ui.wait("withheld successful write reply", (DEV / "held").exists)
+        (DEV / "held").unlink()
+        assert file.read_text() == text and (DEV / "writes").read_text() == "w" * count
+
+    def reconnect():
+        (DEV / "read").unlink()
+        ui.command("Reconnect workspace")
+        ui.wait("remote file reread", lambda: (DEV / "read").exists() and recovery.online(w))
+        recovery.copy_all(draft)
+        return ui.wait("replacement SSH connection", lambda: transport(app.pid))
+
+    ui.key("ctrl+a")
+    ui.type_text(first)
+    save_without_reply(first, 1)
+    ui.type_text(" and edited")
+    recovery.copy_all(draft)
+    disconnect(app, w, connection)
+    path = recovery.checkpoint("newer offline draft", lambda tabs: recovery.draft(tabs, draft))
+    recovery.copy_all(draft)
+    ui.key("ctrl+s")  # Offline Save must not be queued for reconnect.
+
+    def editor():
+        return next(t for t in recovery.snapshot(path) if t.get("path") == file.name)
+
+    def button(x):
+        # Compare the button's inset edge with the surrounding conflict bar.
+        image = ui.screen(w)
+        return image.getpixel((x, 119)) != image.getpixel((1189, 119))
+
+    original = editor()["revision"]
+    connection = reconnect()
+    ui.wait("submitted text becomes new baseline", lambda: editor()["revision"] != original)
+    assert editor()["draft"] == draft and file.read_text() == first
+    assert (DEV / "writes").read_text() == "w", "Uncertain save replayed"
+    ui.evidence(w, "00-reconciled")
+
+    # Lose another acknowledgement, then let a different writer win before
+    # reconnect. This time the reread must require explicit conflict review.
+    baseline = editor()["revision"]
+    save_without_reply(draft, 2)
+    disconnect(app, w, connection)
+    file.write_text(outside)
+    connection = reconnect()
+    ui.wait("View disk button", lambda: button(1174))
+    ui.key("ctrl+s")
+    ui.evidence(w, "00-conflict")
+    ui.x("mousemove", "--window", w, 1140, 118, "click", 1)  # View disk
+    ui.wait("View draft button", lambda: button(1003))
+    ui.evidence(w, "00-disk")
+    ui.x("mousemove", "--window", w, 1140, 118, "click", 1)  # Keep draft
+    ui.wait("reviewed revision adopted", lambda: editor()["revision"] != baseline)
+    assert editor()["draft"] == draft and file.read_text() == outside
+    assert (DEV / "writes").read_text() == "ww", "Unreviewed conflict write"
+    ui.key("ctrl+s")
+    ui.wait("explicit save acknowledged", lambda: not editor()["dirty"])
+    assert file.read_text() == draft and (DEV / "writes").read_text() == "www"
+    print("PASS lost SSH save replies, later edits, no replay, explicit conflict resolution")
+    return connection
+
+
 def desktop(app):
     w = ui.wait("BloodOS", lambda: next(iter(ui.windows()), None))
     ui.focus(w)
@@ -213,6 +305,7 @@ def desktop(app):
     ui.check_clipboard((CHECKOUT / "remote.txt").read_bytes())
     assert (DEV / "searched").exists() and (DEV / "read").exists(), "Search or read bypassed the SSH relay"
     print("PASS fixture SSH relay received native search and read for devbox-only file")
+    pid, local = interrupted_saves(app, w, (pid, local))
     ui.key("ctrl+n")
     time.sleep(.35)
     ui.type_text("Verify the workspace service")
@@ -233,8 +326,7 @@ def desktop(app):
     ui.key("ctrl+l")
     time.sleep(.25)
     ui.check_clipboard((DEV / "ssh-preview").read_bytes())
-    assert transport(app.pid) == (pid, local)
-    os.kill(pid, signal.SIGTERM)
+    disconnect(app, w, (pid, local))
     ui.wait("forward loss removes WebKit page", lambda: not visible())
     time.sleep(.4)
     lost = ui.evidence(w, "03-disconnected")
@@ -270,4 +362,5 @@ with ui.workspace(Preview) as (log, port), authorization_dir() as keys, devbox(l
         client = desktop(app)
     ui.wait("desktop SSH teardown", lambda: not Path(f"/proc/{client}/exe").exists(), timeout=5)
     check_persistence(log)
+    assert (DEV / "writes").read_text() == "www", "Unexpected write after conflict resolution"
 print("PASS private SSH daemon, desktop transport, remote service and public key cleaned up")

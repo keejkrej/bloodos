@@ -10,11 +10,13 @@ The [loopback OpenSSH test](../host/README.md#build-and-check) passed on one Lin
 
 The preview includes [device checkpoints](../README.md#recovery-and-privacy), read-only connections and [host reconciliation](../host/README.md#reconnect-after-a-failure). Run [the recovery suite](../scripts/test-recovery) with the offline provider for local coverage. It simulates a dropped relay. Repeat these checks in a disposable checkout on a real devbox before release.
 
+The loopback SSH test withheld two successful save replies. Reconnecting preserved later edits in the first case and kept both versions for review after a competing write in the second. Neither save was replayed.
+
 | Outcome | Acceptance check |
 | --- | --- |
 | Recover the last device checkpoint | Put a draft and a dirty file in separate windows. Hide one workspace, kill the client and reopen the same checkout. Check the original session IDs, layout and drafts. Repeat with another host, a second launch and a damaged checkpoint. Keep recovery data private to the device and isolate each host and checkout. |
 | Quit deliberately | Edit files in two workspaces. Save one, cancel the next prompt and check the remaining draft. Repeat with Discard. Block the final checkpoint and verify Cancel keeps BloodOS open. Restore local storage and use Retry. Reopen the checkout and confirm the discarded edit stays gone. Repeat with a cleared chat draft and check that Quit anyway leaves the previous checkpoint intact. |
-| Reconnect safely | Drop SSH during a prompt, approval, terminal command and save. Verify each effect occurs at most once. Reattach to the surviving shell and thread. A stopped shell stays stopped. Retain both versions when the file changed on disk. |
+| Reconnect safely | Drop SSH during a prompt, approval, terminal command and save. Verify each effect occurs at most once. Reattach to the surviving shell and thread. A stopped shell stays stopped. Repeat the lost save reply checks on a real devbox with newer local edits and a competing writer. |
 | Respect effective access | Reconnect read-only. Show the host, checkout and access level. Retain drafts and block writes in the desktop and host. Never restore an agent grant or automatically load a previous page. |
 | Build from a fresh clone | Run [Linux CI](../.github/workflows/linux.yml) with an empty cache, no sibling checkout and no provider credentials. Build the pinned sources, run the [offline checks](../README.md#development) and reject a damaged download. |
 | Keep typing responsive | Profile the expanded, collapsed and hidden sidebar with the same sessions. Measure input handling separately from display and test-driver costs. Verify that optimizing hidden rows preserves focus, selection and tear-off. |

@@ -9,7 +9,7 @@ priv fn relay_fixture() -> App {
 }
 
 priv fn refreshed(mut a: App, value: str, rev: str) {
-    a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", path: "hello", text: value.clone(),
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", path: "hello", text: .Some(value.clone()),
         revision: rev.clone(), ok: true }))
 }
 
@@ -91,7 +91,7 @@ test "missing terminal handles stay ended, known PTYs and chats wait for fresh s
     assert a.out.len() == 5 && a.out[3].contains("terminal.input") && a.out[4].contains("chat.send")
 }
 
-test "an uncertain save reconciles the submitted version and preserves a later edit without replay" {
+priv fn check_uncertain_save(contradictory: bool) {
     let a = relay_fixture()
     a.read_path("hello")
     refreshed(mut a, "world", "r1")
@@ -100,7 +100,12 @@ test "an uncertain save reconciles the submitted version and preserves a later e
     a.write(1, .Quit)
     desktop.editor.paste(mut a.files[0].buffer, "new ")
     a.recovery.quitting = true
-    a.disconnect("lost")
+    if contradictory {
+        a.receive(std.json.encode(Reply {
+            id: a.seq, op: "file.write", path: "hello", ok: true, code: "operation_failed", revision: "wrong"
+        }))
+    } else { a.disconnect("lost") }
+    assert !a.connected && a.files[0].buffer.revision == "r1" && !desktop.editor.can_save(a.files[0].buffer)
     assert !a.recovery.quitting && a.files[0].after_save == .Stay && a.files[0].buffer.dirty
     a.connection_error = ""
     a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: false }))
@@ -115,6 +120,27 @@ test "an uncertain save reconciles the submitted version and preserves a later e
     assert !a.files[0].buffer.dirty && !a.sessions.rows[0].dirty && a.files[0].buffer.revision == "r3"
 }
 
+test "an uncertain save reconciles the submitted version and preserves a later edit without replay" {
+    check_uncertain_save(false)
+    check_uncertain_save(true)
+}
+
+test "a missing read payload cannot confirm a recovered deletion as an empty file" {
+    let a = relay_fixture()
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "hello", false)
+    let buffer = desktop.editor.recover("hello", "r1", true, "", ui.FieldSelection {})
+    a.files.push(File { id, buffer })
+    a.attach(id)
+    a.receive("{\"id\":2,\"op\":\"file.read\",\"path\":\"hello\",\"ok\":true,\"revision\":\"r2\"}")
+    assert !a.connected && a.files[0].buffer.dirty && a.files[0].buffer.revision == "r1"
+    a.connection_error = ""
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: false }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))
+    refreshed(mut a, "", "r2")
+    assert a.connected && !a.files[0].buffer.dirty && a.files[0].buffer.revision == "r2"
+    assert a.out.len() == 2 && a.out[1].contains("file.read")
+}
+
 test "failed or truncated refresh never unlocks a stale draft" {
     let a = relay_fixture()
     a.read_path("hello")
@@ -124,7 +150,7 @@ test "failed or truncated refresh never unlocks a stale draft" {
     a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", ok: false, error: "File missing" }))
     assert !a.can_write(1) && a.files[0].unavailable
     a.attach(1)
-    a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", path: "hello", ok: true, truncated: true, text: "partial" }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", path: "hello", ok: true, truncated: true, text: .Some("partial") }))
     assert !a.can_write(1) && a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "draft world"
     a.attach(1)
     refreshed(mut a, "world", "r1")

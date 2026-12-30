@@ -61,7 +61,7 @@ test "late search reads cannot open into a different tab or supersede a newer qu
         a.search_submit()
         let read = a.seq
         if switch { a.visit(first) } else { a.show(.File) }
-        a.receive(std.json.encode(Reply { id: read, op: "file.read", path: "path", text: "hello\nword", revision: "a", ok: true }))
+        a.receive(std.json.encode(Reply { id: read, op: "file.read", path: "path", text: .Some("hello\nword"), revision: "a", ok: true }))
         assert a.files.is_empty() && a.sessions.active == first
     }
 }

@@ -122,7 +122,7 @@ test "recovery reattaches confirmed keys without opening shells or replaying wri
     assert b.out[1].contains("terminal.attach") && b.out[2].contains("chat.attach") && b.out[3].contains("file.read")
     assert b.title(3) == "Known chat" && b.chats[0].draft.value == "Do not send"
     assert b.files[0].refreshing && !b.can_write(file)
-    b.receive(std.json.encode(Reply { id: b.seq, op: "file.read", path: "a.txt", ok: true, revision: "base" }))
+    b.receive(std.json.encode(Reply { id: b.seq, op: "file.read", path: "a.txt", ok: true, text: .Some(""), revision: "base" }))
     assert b.can_write(file) && b.files[0].buffer.dirty && desktop.editor.can_save(b.files[0].buffer)
     assert b.out.len() == 4
 }
@@ -277,7 +277,32 @@ test "a concurrent save blocks quit without turning a later tab close into a qui
     assert a.files.len() == 2 && !a.recovery.finishing && cmds.is_empty()
 }
 
-test "recovery keeps an undo back to the original text while a save is in flight" {
+test "an invalid save receipt cannot close a tab, advance quit or prevent recovery" {
+    let bytes: Vec<u8> = Vec.filled(257, 97u8)
+    for scenario in [(true, ""), (true, "saved"), (false, ""), (false, " "), (false, "base"), (false, str.from_utf8_lossy(bytes))] {
+        let (truncated, revision) = scenario
+        for quit in [true, false] {
+            let a = recovery_fixture()
+            let id = draft_file(mut a, "a.txt", "draft")
+            let cmds = ui.Cmds.new<Msg>()
+            if quit { a.quit(mut cmds) } else { update(mut a, .Do(.Close(id)), mut cmds) }
+            update(mut a, .ApproveClose(true), mut cmds)
+            assert a.pending.len() == 1 && a.pending[0].op == "file.write"
+            a.receive(std.json.encode(Reply {
+                id: a.seq, op: "file.write", path: "a.txt", ok: true, truncated, revision: revision.clone()
+            }))
+            assert !a.recovery.advance && !a.recovery.quitting && cmds.is_empty()
+            assert a.files.len() == 1 && a.sessions.rows[0].open && a.sessions.rows[0].dirty
+            assert !a.connected && a.files[0].after_save == .Stay && !desktop.editor.can_save(a.files[0].buffer)
+            let .Some(s) = a.snapshot() else { assert false; return }
+            let b = recovery_fixture()
+            assert b.restore_checkpoint(std.json.encode(s))
+            assert b.files[0].buffer.revision == "base" && desktop.editor.text(b.files[0].buffer) == "draft"
+        }
+    }
+}
+
+priv fn undo_during_save() -> App {
     let a = recovery_fixture()
     let cmds = ui.Cmds.new<Msg>()
     let id = desktop.sessions.add(mut a.sessions, .Editor, "a.txt", false)
@@ -293,6 +318,28 @@ test "recovery keeps an undo back to the original text while a save is in flight
     }
     update(mut a, .Editor { id, msg: .Input { event, root: ui.key("root"), cell: 8.0 } }, mut cmds)
     assert a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "original" && a.sessions.rows[0].dirty
+    a
+}
+
+test "a failed in-place save reconciles a possible partial write before dropping an undo" {
+    let a = undo_during_save()
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", code: "operation_failed", error: "Write failed" }))
+    assert a.connected && !a.can_write(1) && a.sessions.rows[0].dirty
+    assert a.out.len() == 2 && a.pending.len() == 1 && a.pending[0].op == "file.read"
+    a.receive(std.json.encode(Reply {
+        id: a.seq, op: "file.read", path: "a.txt", ok: true, text: .Some("chiginal"), revision: "partial"
+    }))
+    assert a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "original"
+    assert !desktop.editor.can_save(a.files[0].buffer) && a.out.len() == 2
+    let b = undo_during_save()
+    b.receive(std.json.encode(Reply { id: b.seq, op: "file.write", code: "too_large" }))
+    assert b.connected && !b.sessions.rows[0].dirty && b.out.len() == 1 && b.pending.is_empty()
+}
+
+test "recovery keeps an undo back to the original text while a save is in flight" {
+    let a = undo_during_save()
+    let id = a.files[0].id
+    let cmds = ui.Cmds.new<Msg>()
     a.close(id, false)
     assert a.files.len() == 1 && a.sessions.rows[0].open
     a.quit(mut cmds)

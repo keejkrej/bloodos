@@ -34,7 +34,7 @@ struct Reply {
     data: str = ""
     reset: bool = false
     path: str = ""
-    text: str = ""
+    text: Option<str> = .None
     revision: str = ""
     truncated: bool = false
     paths: Vec<str> = []
@@ -56,6 +56,32 @@ struct Reply {
 }
 
 struct Pending { id: u64, view: u64, window: u64, op: str, path: str = "", sent: str = "", jump: Option<SearchHit> = .None }
+
+// A preview has no usable revision. Every complete read and save needs an
+// opaque token that fits in a recovery checkpoint, even for an empty file.
+priv fn valid_file_reply(p: Pending, r: Reply) -> bool {
+    if r.path != p.path || r.error != "" || r.code != "" { return false }
+    if p.op == "file.read" && r.text is .None { return false }
+    if r.truncated { return p.op == "file.read" && r.revision == "" }
+    // The editor only submits changed text, so its content revision must change.
+    if p.op == "file.write" && r.revision == p.sent { return false }
+    if r.revision == "" || r.revision.len() > 256 { return false }
+    for i in 0..r.revision.len() {
+        let b = r.revision.byte(i)
+        if b <= 32 || b == 127 { return false }
+    }
+    true
+}
+
+// Only these refusals precede any write. In particular, operation_failed
+// can follow a partial in-place write or a failure to truncate the file.
+priv fn refused_before_write(code: str) -> bool {
+    match code {
+        "read_only" | "wrong_project" | "invalid_text" | "too_large" | "missing_file" | "binary_file"
+        | "path_not_file" | "workspace_path_outside_root" | "resolved_path_outside_root" => true
+        _ => false
+    }
+}
 
 /// Keep the originally requested path for reconnects. A symlink retargeted to
 /// another checkout must not silently take a draft or command there.
@@ -156,8 +182,12 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
     a.seq += 1
     r.id = a.seq
     if r.op != "terminal.input" && r.op != "terminal.resize" {
-        a.pending.push(Pending { id: r.id, view, window: a.window, jump: move jump, op: r.op.clone(), path: r.path.clone(),
-            sent: if r.op == "chat.send" { r.text.clone() } else { "" } })
+        let sent = match r.op {
+            "chat.send" => r.text.clone()
+            "file.write" => r.revision.clone()
+            _ => ""
+        }
+        a.pending.push(Pending { id: r.id, view, window: a.window, jump: move jump, op: r.op.clone(), path: r.path.clone(), sent })
     }
     a.out.push(std.json.encode(r))
 }
@@ -227,6 +257,7 @@ fn App.write(mut a: App, id: u64, after: AfterSave) {
 }
 
 priv fn App.open_file(mut a: App, id: u64, r: Reply, jump: Option<SearchHit>) {
+    let .Some(text) = r.text else { return }
     if id != 0 && a.file(id) is .None { return }
     for i in 0..a.files.len() {
         if a.files[i].buffer.path != r.path || (id != 0 && id != a.files[i].id) || (id == 0 && a.window_of(a.files[i].id) != a.window) { continue }
@@ -238,8 +269,8 @@ priv fn App.open_file(mut a: App, id: u64, r: Reply, jump: Option<SearchHit>) {
         }
         a.files[i].refreshing = false
         a.files[i].unavailable = a.files[i].buffer.dirty && r.truncated
-        if !desktop.editor.refresh_recovery(mut a.files[i].buffer, r.text, r.revision, r.truncated) {
-            desktop.editor.refresh(mut a.files[i].buffer, r.text, r.revision, r.truncated)
+        if !desktop.editor.refresh_recovery(mut a.files[i].buffer, text, r.revision, r.truncated) {
+            desktop.editor.refresh(mut a.files[i].buffer, text, r.revision, r.truncated)
         }
         let dirty = a.files[i].buffer.dirty
         desktop.sessions.set_dirty(mut a.sessions, id, dirty)
@@ -247,7 +278,7 @@ priv fn App.open_file(mut a: App, id: u64, r: Reply, jump: Option<SearchHit>) {
         return
     }
     let fresh = desktop.sessions.add(mut a.sessions, .Editor, leaf(r.path), false)
-    let buffer = desktop.editor.open(r.path, r.text, r.revision)
+    let buffer = desktop.editor.open(r.path, text, r.revision)
     buffer.truncated = r.truncated
     a.files.push(File { id: fresh, buffer })
     if jump is .Some(hit) { let index = a.files.len() - 1; a.jump(index, hit) }
@@ -391,9 +422,12 @@ priv fn App.reply(mut a: App, r: Reply) {
     }
     let p = a.pending.remove(index) ?? return
     let id = p.view
-    if r.op != p.op || (r.ok && (p.op == "file.read" || p.op == "file.write") &&
-        (r.path != p.path || (!r.truncated && r.revision == ""))) {
+    if r.op != p.op {
         a.disconnect("The host replied for a different operation. Reconnect to refresh.")
+        return
+    }
+    if r.ok && (p.op == "file.read" || p.op == "file.write") && !valid_file_reply(p, r) {
+        a.disconnect("Invalid file response from the host. Reconnect to refresh.")
         return
     }
     if search_op(p.op) { a.search_reply(p, r); return }
@@ -416,7 +450,7 @@ priv fn App.reply(mut a: App, r: Reply) {
         if p.op == "file.write" && a.file(id) is .Some(i) {
             a.recovery.quitting = false
             a.files[i].after_save = .Stay
-            if r.code == "changed_on_disk" || r.code == "timeout" {
+            if !refused_before_write(r.code) {
                 desktop.editor.interrupted(mut a.files[i].buffer)
                 let path = a.files[i].buffer.path.clone()
                 a.issue(id, Request { op: "file.read", path })
