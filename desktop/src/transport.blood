@@ -11,6 +11,7 @@ struct Request {
     path: str = ""
     text: str = ""
     data: str = ""
+    reply: bool = false
     query: str = ""
     revision: str = ""
     requestId: str = ""
@@ -52,7 +53,7 @@ struct Reply {
     readOnly: bool = true
     diff: str = ""
     chats: Option<Vec<Resource>> = .None
-    terminals: Vec<Resource> = []
+    terminals: Option<Vec<Resource>> = .None
 }
 
 struct Pending { id: u64, view: u64, window: u64, op: str, path: str = "", sent: str = "", jump: Option<SearchHit> = .None }
@@ -290,7 +291,7 @@ priv fn App.open_file(mut a: App, id: u64, r: Reply, jump: Option<SearchHit>) {
     a.want_focus = true
 }
 
-fn App.term_action(mut a: App, id: u64, move action: desktop.terminal.Action) {
+fn App.term_action(mut a: App, id: u64, move action: desktop.terminal.Action, reply: bool = false) {
     let i = a.term(id) ?? return
     let active = a.connected && !a.loading_resources && !a.read_only && a.terms[i].started
         && !a.terms[i].refreshing && !a.terms[i].ended
@@ -298,7 +299,7 @@ fn App.term_action(mut a: App, id: u64, move action: desktop.terminal.Action) {
         .None => {}
         .Send { data } => {
             let key = a.terms[i].key.clone()
-            if active { a.issue(id, Request { op: "terminal.input", session: key, data }) }
+            if active { a.issue(id, Request { op: "terminal.input", session: key, data, reply }) }
         }
         .Resize { cols, rows } => {
             let key = a.terms[i].key.clone()
@@ -326,8 +327,8 @@ fn App.paste_term(mut a: App, id: u64, text: str) {
 }
 
 priv fn App.restore_resources(mut a: App, view: u64, r: Reply) {
-    // A missing list is not proof that the host never received a turn.
-    if !r.ok || r.error != "" || r.code != "" || r.chats is .None {
+    // Missing lists cannot prove a turn was never received or a shell stopped.
+    if !r.ok || r.error != "" || r.code != "" || r.chats is .None || (view == 0 && r.terminals is .None) {
         let why = if !r.ok && r.error != "" { r.error.clone() } else { "Invalid session list. Reconnect to refresh." }
         if view == 0 { a.disconnect(why) }
         else if a.chat(view) is .Some(i) { a.stream_error(i, why) }
@@ -343,6 +344,7 @@ priv fn App.restore_resources(mut a: App, view: u64, r: Reply) {
         if a.chats[i].started { a.attach(view) }
         return
     }
+    let terminals = r.terminals ?? return
     a.loading_resources = false
     // Reconcile by host handle before issuing any attach. Missing resources
     // stay visible with their previous draft or scrollback, never recreated.
@@ -350,7 +352,7 @@ priv fn App.restore_resources(mut a: App, view: u64, r: Reply) {
         chat.unavailable = chat.started && chats.find_index(|h| h.session == chat.key) is .None
     }
     for term in mut a.terms {
-        if (term.started && r.terminals.find_index(|h| h.session == term.key) is .None)
+        if (term.started && terminals.find_index(|h| h.session == term.key) is .None)
             || (!term.started && a.read_only) { term.ended = true }
     }
     for h in chats {
@@ -365,7 +367,7 @@ priv fn App.restore_resources(mut a: App, view: u64, r: Reply) {
         a.chats.push(Chat { id, started: true, key: h.session.clone() })
         let _ = desktop.sessions.close(mut a.sessions, id, true)
     }
-    for h in r.terminals {
+    for h in terminals {
         if a.read_only { continue }
         if a.terms.find_index(|t| t.key == h.session) is .Some(_) { continue }
         let id = desktop.sessions.add(mut a.sessions, .Terminal, "Terminal", true)
@@ -424,7 +426,9 @@ fn App.receive(mut a: App, raw: str) {
             let reply = desktop.terminal.take_reply(mut a.terms[i].pane)
             if !r.reset && !reply.is_empty() {
                 let id = a.terms[i].id
-                a.term_action(id, .Send { data: reply })
+                // The host chooses one viewer to answer VT queries. User input
+                // from every viewer must reach the shell, even for identical bytes.
+                a.term_action(id, .Send { data: reply }, true)
             }
         }
         "chat.error" => {

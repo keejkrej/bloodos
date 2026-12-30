@@ -273,8 +273,9 @@ async function serve(workspace) {
             case "terminal.resize":
             case "terminal.input":
                 if (!terms.has(session)) throw fault("detached", "Attach to this terminal first.")
+                // BloodCode elects one viewer to answer terminal queries. User input stays independent.
                 if (op === "terminal.resize") await call("terminal.resize", { ...at, ...size })
-                else await call("terminal.write", { ...at, data: r.data })
+                else await call("terminal.write", { ...at, data: r.data, reply: r.reply === true })
                 return
             case "terminal.close":
                 await call("terminal.close", at)

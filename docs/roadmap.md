@@ -14,7 +14,11 @@ The loopback SSH test withheld two successful save replies. Reconnecting preserv
 
 The test also withheld the acknowledgements for a new chat's first prompt and the user's **Deny** decision. Both reconnects restored the same thread and preserved the draft. The first showed the pending approval and the second showed the completed turn. The relay and offline provider each recorded one prompt and one decision for this turn.
 
-Terminal still needs a lost command reply test over SSH. Also attach two clients to one shell and check that each cursor position query gets exactly one answer, including after the first responder detaches. Code inspection found that the relay forwards generated answers as ordinary input. The pinned host uses `reply: true` to select one responder.
+With the acknowledgement for the terminal's Return key withheld, the command finished while SSH was down. The desktop reattached to the same shell PID, displayed the offline output and accepted a second command. Neither the original command nor keystrokes typed offline were replayed. A shell that exited during another disconnect stayed stopped.
+
+In the [host test](../host/test/run.mjs), two clients answered a cursor position query from the same PTY. The shell received one generated answer and ordinary input from both clients, including pasted bytes identical to the answer. After the first responder detached, the remaining client answered the next query.
+
+The [relay](../host/client.mjs) still reports a terminal subscription error as an exit, and the desktop marks a failed attach as stopped. Inject these failures with a live shell and distinguish a lost subscription from a confirmed exit before retrying attachment.
 
 | Outcome | Acceptance check |
 | --- | --- |

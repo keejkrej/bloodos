@@ -77,6 +77,32 @@ def devbox(log, preview, keys):
         raise SystemExit("Expected a private test directory owned by this user.")
     DEV.mkdir(mode=0o700)
     CHECKOUT.mkdir()
+    # Keep both commands in the interactive shell. Gate their completion on
+    # the test disconnecting, so only a new snapshot can show the result.
+    (DEV / ".bashrc").write_text(r"""
+[[ $- == *i* ]] || return
+unset HISTFILE
+PS1='devbox $ '
+gate() {
+    local until=$((SECONDS + 30))
+    while [[ ! -e $1 ]]; do
+        (( SECONDS < until )) || exit 1
+        sleep .05
+    done
+}
+printf '\e[48;2;40;84;67m  Ready  \e[0m\n'
+probe() {
+    echo $$ >> first
+    gate release-probe
+    printf '\e[48;2;70;90;160m  Completed offline  \e[0m\n'
+    touch completed
+}
+finish() {
+    echo $$ >> second
+    gate release-finish
+    exit
+}
+""")
     (CHECKOUT / "remote.txt").write_text("Devbox only\nOregano fixture\n")
     sp.run(["git", "init", "-q"], cwd=CHECKOUT, check=True)
     sp.run(["git", "add", "remote.txt"], cwd=CHECKOUT, check=True)
@@ -117,12 +143,24 @@ def devbox(log, preview, keys):
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { createInterface } from "node:readline"
 
-let muted
+let muted, heldInput
 createInterface({ input: process.stdin }).on("line", line => {
-    const { op, query, path, session } = JSON.parse(line)
+    const { op, query, path, session, id, data, reply } = JSON.parse(line)
     if (op === "file.searchContents" && query === "oregano") writeFileSync("searched", "")
     if (op === "file.read" && path === "remote.txt") writeFileSync("read", "")
     if (op === "file.write") appendFileSync("writes", "w")
+    if (op === "terminal.open" || op === "terminal.attach") {
+        appendFileSync("shell-attempts", op === "terminal.open" ? "o" : "a")
+        if (!existsSync("shell")) writeFileSync("shell", session)
+    }
+    if (op === "terminal.input" && !reply) {
+        // Count all user bytes, including any replay before validation.
+        appendFileSync("keys", "i".repeat(Buffer.byteLength(data)))
+        if (data === "\\r") {
+            appendFileSync("submissions", "s")
+            if (existsSync("hold-input")) heldInput = id
+        }
+    }
     if (op === "chat.send" || op === "chat.approve") {
         appendFileSync("chat-attempts", op === "chat.send" ? "s" : "a")
         if (existsSync("hold-" + op)) {
@@ -133,7 +171,15 @@ createInterface({ input: process.stdin }).on("line", line => {
 })
 const send = process.stdout.write.bind(process.stdout)
 process.stdout.write = (line, ...args) => {
-    const { op, path, ok, session, event, approvals, messages, status } = JSON.parse(line)
+    const { op, path, ok, session, event, approvals, messages, status, id, reset, terminals } = JSON.parse(line)
+    if (op === "terminal.input" && ok && id === heldInput) {
+        renameSync("hold-input", "held-input")
+        return true
+    }
+    if (event === "terminal.output" && reset && session === readFileSync("shell", "utf8"))
+        appendFileSync("snapshots", "s")
+    if (op === "sessions.list" && ok && existsSync("shell") && !terminals.length)
+        writeFileSync("stopped", "")
     if (op === "file.write" && path === "remote.txt" && ok && existsSync("hold")) {
         renameSync("hold", "held")
         return true
@@ -220,6 +266,7 @@ def check_persistence(log):
     assert rows[1]["event"] == "agent.forward" and rows[1]["localPort"] != rows[1]["remotePort"]
     assert rows[1]["remotePort"] == int(os.environ["BLOODOS_FORWARD_PORT"])
     assert len(rows[2]["chats"]) == 2
+    assert rows[2]["terminals"] == [], "Stopped terminal restarted"
     assert (DEV / "thread").read_text() in {c["session"] for c in rows[2]["chats"]}
     assert any((DEV / "state").glob("workspaces/*/userdata/server-runtime.json"))
     assert not any(ui.STATE.glob("workspaces/*/userdata/server-runtime.json"))
@@ -355,6 +402,56 @@ def interrupted_chat(app, w, connection):
     assert not approval_visible(), "Resolved approval shown again"
     ui.evidence(w, "08-resolved")
     print("PASS lost SSH prompt and approval replies, reattached same chat, draft retained")
+    return connection
+
+
+def interrupted_terminal(app, w, connection):
+    def reconnect():
+        ui.command("Reconnect workspace")
+        ui.wait("restored SSH workspace", lambda: recovery.online(w))
+        return ui.wait("replacement SSH connection", lambda: transport(app.pid))
+
+    def painted(color):
+        return color in ui.screen(w).crop((260, 56, 485, 210)).getdata()
+
+    ui.command("new terminal")
+    ui.wait("ready remote PTY", lambda: (DEV / "snapshots").exists() and painted(COLOR))
+    (DEV / "hold-input").touch()
+    ui.type_text("probe")
+    ui.key("Return")
+    ui.wait("withheld Return receipt", (DEV / "held-input").exists)
+    first = CHECKOUT / "first"
+    ui.wait("command started on host", lambda: first.exists() and first.read_text().endswith("\n"))
+    shell = int(first.read_text())
+    disconnect(app, w, connection)
+    ui.type_text("probe")
+    ui.key("Return")  # Offline keystrokes must not be queued.
+    (CHECKOUT / "release-probe").touch()
+    ui.wait("command completed offline", (CHECKOUT / "completed").exists)
+    connection = reconnect()
+    ui.wait("same PTY restored with offline output", lambda:
+            (DEV / "snapshots").read_text() == "ss" and painted((70, 90, 160)))
+    assert (DEV / "submissions").read_text() == "s"
+    ui.evidence(w, "09-reattached")
+
+    ui.type_text("finish")
+    ui.key("Return")
+    second = CHECKOUT / "second"
+    ui.wait("resumed shell accepts input", lambda: second.exists() and second.read_text().endswith("\n"))
+    assert first.read_text() == second.read_text() == f"{shell}\n"
+    disconnect(app, w, connection)
+    (CHECKOUT / "release-finish").touch()
+    ui.wait("shell exited offline", lambda: not Path(f"/proc/{shell}").exists())
+    connection = reconnect()
+    ui.wait("stopped shell absent on host", (DEV / "stopped").exists)
+    key = (DEV / "shell").read_text()
+    recovery.checkpoint("stopped shell in desktop", lambda tabs:
+                        any(t.get("key") == key and t["ended"] for t in tabs))
+    ui.type_text("probe")
+    ui.key("Return")
+    ui.evidence(w, "10-stopped")
+    assert recovery.online(w) and transport(app.pid) == connection, "Stopped shell lost its SSH connection"
+    print("PASS lost SSH command reply, same PTY and PID, no replay, stopped shell stays stopped")
     return connection[0]
 
 
@@ -420,7 +517,8 @@ def desktop(app):
     ui.wait("offline provider finished on devbox", lambda: "The stand-in ran its command (one two)." in
             (DEV / "stand-in.log").read_text())
     print("PASS granted WebKit preview via OpenSSH, disconnect, no replay, explicit reopen")
-    return interrupted_chat(app, w, (other, mapped))
+    connection = interrupted_chat(app, w, (other, mapped))
+    return interrupted_terminal(app, w, connection)
 
 
 with ui.workspace(Preview) as (log, port), authorization_dir() as keys, devbox(log, port, keys):
@@ -428,6 +526,8 @@ with ui.workspace(Preview) as (log, port), authorization_dir() as keys, devbox(l
         client = desktop(app)
     ui.wait("desktop SSH teardown", lambda: not Path(f"/proc/{client}/exe").exists(), timeout=5)
     check_persistence(log)
+    assert (DEV / "shell-attempts").read_text() == "oa" and (DEV / "snapshots").read_text() == "ss"
+    assert (DEV / "submissions").read_text() == "ss" and (DEV / "keys").stat().st_size == len("probe\rfinish\r")
     assert (DEV / "writes").read_text() == "www", "Unexpected write after conflict resolution"
     assert (DEV / "chat-attempts").read_text() == "ssa", "Unexpected prompt or decision replay"
     assert (DEV / "turns").read_text() == "t" and (DEV / "decisions").read_text() == "d"

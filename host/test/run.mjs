@@ -61,6 +61,49 @@ function client(readOnly = false) {
     return { rpc, take, async close() { child.stdin.end(); await once(child, "exit") } }
 }
 
+async function checkTerminalReplies(first) {
+    const second = client()
+    await second.take(m => m.event === "ready")
+    const term = { session: "answers" }
+    await first.rpc("terminal.open", term)
+    await second.rpc("terminal.attach", term)
+    // The attach RPC returns before the server starts streaming to that viewer.
+    for (const c of [first, second])
+        await c.take(m => m.event === "terminal.output" && m.session === term.session && m.reset)
+    const input = (c, data, reply) => c.rpc("terminal.input", { ...term, data, reply })
+    async function query(c) {
+        let output = ""
+        while (!output.includes("\x1b[6n")) {
+            const chunk = await c.take(m => m.event === "terminal.output" && m.session === term.session && !m.reset)
+            output += chunk.data
+        }
+    }
+
+    // Ask twice in raw mode. A newline from a viewer ends each capture, so
+    // checking the entire input stream needs no timeout for a second answer.
+    await input(first, 'stty raw -echo; for n in 1 2; do printf "\\033[6n"; ' +
+        'IFS= read -r bytes; printf %s "$bytes" > "$HOME/answers$n"; done; exit\r')
+    await Promise.all([query(first), query(second)])
+    const answer = "\x1b[2;3R", other = "\x1b[4;5R"
+    await input(first, answer, true)
+    await input(second, other, true)
+    await input(first, "A")
+    await input(second, "B", false)
+    await input(second, "C", "false") // Only a boolean true selects a responder.
+    await input(second, answer) // Pasted bytes can look exactly like a reply.
+    await first.rpc("terminal.detach", term)
+    await first.rpc("sessions.list") // Flush the detach before the next query.
+    await input(second, "\n")
+    await query(second)
+    assert.equal(readFileSync(join(user, "answers1"), "utf8"), answer + "ABC" + answer)
+    await input(second, other, true)
+    await input(second, "\n")
+    await second.take(m => m.event === "terminal.exit" && m.session === term.session)
+    assert.equal(readFileSync(join(user, "answers2"), "utf8"), other)
+    await second.close()
+    console.log("ok   one PTY query response, ordinary input from both viewers and responder handoff on detach")
+}
+
 async function checkPendingProvider(c, term) {
     const gate = join(user, "hold-provider")
     const started = join(user, "provider-started")
@@ -195,6 +238,7 @@ exec node "$(dirname "$0")/fixture.mjs" ${name} "$@"
     await c.take(m => m.event === "terminal.exit" && m.session === "two")
     assert.deepEqual((await c.rpc("sessions.list")).terminals, [])
     console.log("ok   live PTY, disconnect, history, resume, exit and explicit close")
+    await checkTerminalReplies(c)
 
     const chat = { session: "fixture" }
     await c.rpc("chat.send", { ...chat, text: "Offline test" })
@@ -217,6 +261,7 @@ exec node "$(dirname "$0")/fixture.mjs" ${name} "$@"
     await reader.rpc("chat.approve", answer, "read_only")
     await reader.rpc("file.write", { path, text: "lost", revision: saved.revision }, "read_only")
     await reader.rpc("terminal.input", term, "read_only")
+    await reader.rpc("terminal.input", { ...term, data: "\x1b[2;3R", reply: true }, "read_only")
     const streaming = { ...chat, chatDeltas: true }
     await reader.rpc("chat.attach", streaming)
     let transcript = await reader.take(m => m.event === "chat.state")

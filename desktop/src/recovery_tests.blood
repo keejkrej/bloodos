@@ -115,7 +115,7 @@ test "recovery reattaches confirmed keys without opening shells or replaying wri
     assert b.restore_checkpoint(raw)
     b.receive(std.json.encode(Reply {
         id: b.seq, ok: true, op: "sessions.list"
-        terminals: [Resource { session: "dev-1" }]
+        terminals: .Some([Resource { session: "dev-1" }])
         chats: .Some([Resource { session: "dev-3", title: "Known chat" }])
     }))
     assert b.out.len() == 4 && b.terms[1].ended && !b.terms[0].ended
@@ -484,7 +484,7 @@ test "restart during provider discovery reconciles by handle without a replay or
         b.issue(0, Request { op: "sessions.list" })
         let rows: Vec<Resource> = []
         if accepted { rows.push(Resource { session: "dev-1" }) }
-        b.receive(std.json.encode(Reply { id: b.seq, op: "sessions.list", ok: true, chats: .Some(rows) }))
+        b.receive(std.json.encode(Reply { id: b.seq, op: "sessions.list", ok: true, terminals: .Some([]), chats: .Some(rows) }))
         assert b.chats.len() == 1 && b.chats[0].started == accepted && !b.chats[0].unavailable
         for line in b.out { assert !line.contains("chat.send") }
         if accepted {
