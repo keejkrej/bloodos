@@ -43,6 +43,19 @@ BLOODOS_SCENE_PROFILE=1 BLOOD_NO_VERDICT_CACHE=1 \
   scripts/blood test desktop --release --show-output -k 'typing workload' --timeout 120
 ```
 
+## Checkpoint writes
+
+The [desktop](../desktop/src/recovery.blood) schedules an autosave 500 ms after an edit, with a two-second limit on deferral during continuous typing. The [recovery store](../desktop/src/device/recovery.c) keeps one copy of the last checkpoint in memory, up to 16 MiB. A change in size can temporarily require space for both copies. Before replacing an unchanged file, the UI thread reads it in full and compares it byte for byte with the saved copy.
+
+On 2026-12-31, a local test on a Ryzen 5 5600GT with ext4 compared two versions of the C store. Both builds used GCC 15.2 with `-O2`. For each size, the test alternated between two buffers of equal length and interleaved the two builds. After four warm-up writes per build, it timed 30 calls each to `bos_device_recovery_write`, including file and directory sync.
+
+| Checkpoint size | Median at `0190c34` | Median with byte comparison |
+| --- | ---: | ---: |
+| 1 MiB | 1.78 ms | 1.95 ms |
+| 16 MiB | 11.27 ms | 15.36 ms |
+
+These are warm storage timings. Measure input latency separately during autosave with large drafts, including on slower storage. The test excludes JSON encoding, rendering and input handling.
+
 ## Chat stream recovery
 
 Run `scripts/test-desktop --chat-stream` on a release build. The private X11 desktop reopens a populated thread and streams an offline reply. The fixture repeats one append and withholds the last until after the [fallback snapshot](../host/README.md#state-and-trust). Check that the approval and run status recover, the composer retains its draft and the completed answer matches the provider's text exactly. Count prompts and decisions separately from subscription requests.

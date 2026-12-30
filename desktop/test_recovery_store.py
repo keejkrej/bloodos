@@ -137,6 +137,46 @@ class RecoveryStore(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"other")
         self.assertFalse(path.with_suffix(".tmp").exists())
 
+    def check_in_place_conflict(self, path, original):
+        state = path.stat()
+        edited = original[:-1] + b"!"
+
+        def replace_contents(data):
+            with path.open("r+b") as file:
+                file.seek(-1, os.SEEK_END)
+                file.write(data[-1:])
+            os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns))
+            self.assertEqual(path.stat().st_ino, state.st_ino)
+            self.assertEqual(path.stat().st_mtime_ns, state.st_mtime_ns)
+
+        replace_contents(edited)
+        for attempt in (b"new", b"retry with a longer draft"):
+            self.assertEqual(self.write_result(attempt), -1)
+            self.assertEqual(path.read_bytes(), edited)
+            self.assertFalse(path.with_suffix(".tmp").exists())
+        replace_contents(original)
+        self.assertTrue(self.write(b"retry"))
+        self.assertEqual(path.read_bytes(), b"retry")
+
+    def test_in_place_edit_with_restored_mtime_after_load(self):
+        path = self.seed()
+        self.assertEqual(self.acquire(), 5)
+        buf = ctypes.create_string_buffer(5)
+        self.assertEqual(self.store.bos_device_recovery_read(buf, 5), 1)
+        # A caller can reuse its buffer as soon as the store returns.
+        buf.raw = b"draf!"
+        self.check_in_place_conflict(path, b"draft")
+
+    def test_in_place_edit_with_restored_mtime_after_save(self):
+        path = self.seed()
+        self.assertEqual(self.acquire(), 5)
+        self.assertEqual(self.read(5), b"draft")
+        original = b"x" * (128 * 1024) + b"y"
+        buf = ctypes.create_string_buffer(original, len(original))
+        self.assertTrue(self.write(buf))
+        buf[-1] = b"!"
+        self.check_in_place_conflict(path, original)
+
     def test_reject_unsafe_paths_and_non_regular_files(self):
         path = self.seed()
         self.directory.chmod(0o755)

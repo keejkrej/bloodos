@@ -16,9 +16,9 @@ The same suite quit with two files named `notes.txt` in different workspaces. Ea
 
 The [checkpoint tests](../desktop/src/recovery_tests.blood) distinguish missing tab lists and draft fields from intentional empty values. BloodOS rejects an incomplete checkpoint and leaves it untouched.
 
-Before replacing a [device checkpoint](../desktop/src/device/recovery.c), BloodOS checks whether the file still exists and compares its device, inode, size and modification time with the last known state. A detected change blocks the write, including on **Retry**. This check can miss edits that preserve those attributes and changes between the check and the final rename.
+Before saving a [device checkpoint](../desktop/src/device/recovery.c), BloodOS checks whether the file appeared or disappeared. For an existing file, it compares the device, inode, size, modification time and [exact bytes](performance.md#checkpoint-writes) with the last version it read or saved. A detected change blocks the write, including on **Retry**. The lock coordinates BloodOS desktops. Another program can still create or change the file between the final check and rename.
 
-The restart test swapped in another checkout's checkpoint while the desktop was open. Autosave and Quit preserved the replacement. **Cancel** kept the unsent draft available. After the test moved the original file back, **Retry** saved the draft to the correct checkpoint.
+The restart test swapped in another checkout's checkpoint, then separately edited a draft in place while preserving the inode, size and exact modification time. In both cases, autosave and Quit left the external changes intact. **Cancel** kept the unsent draft available. Once the test restored the original file and contents, **Retry** saved the draft to the correct checkpoint.
 
 Two SSH aliases for the same loopback checkout opened the same host chat. Each alias restored its own unsent draft and layout after restart. One used a split and the other a single pane. Neither launch changed the other alias's checkpoint. Repeat this check on a real devbox.
 

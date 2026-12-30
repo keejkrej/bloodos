@@ -6,6 +6,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -14,7 +15,9 @@
 #define MAX_CHECKPOINT (16 * 1024 * 1024)
 static int directory = -1, owner = -1, source = -1;
 static char checkpoint[32], temporary[32];
-static int present;
+// The caller's buffers expire on return. Keep only the last read or saved bytes.
+static uint8_t *baseline;
+static size_t baseline_size;
 static struct stat expected;
 
 void bos_device_recovery_close(void) {
@@ -22,7 +25,9 @@ void bos_device_recovery_close(void) {
     if (owner >= 0) close(owner);
     if (directory >= 0) close(directory);
     source = owner = directory = -1;
-    present = 0;
+    free(baseline);
+    baseline = NULL;
+    baseline_size = 0;
 }
 
 static int state_dir(const uint8_t *base, size_t n) {
@@ -56,11 +61,14 @@ static int private_file(const struct stat *st) {
         st->st_nlink == 1 && !(st->st_mode & 0077);
 }
 
-static int same_checkpoint(const struct stat *st) {
-    // A rename away and back changes ctime even when the file is unchanged.
-    return private_file(st) && st->st_dev == expected.st_dev && st->st_ino == expected.st_ino &&
-        st->st_size == expected.st_size && st->st_mtim.tv_sec == expected.st_mtim.tv_sec &&
-        st->st_mtim.tv_nsec == expected.st_mtim.tv_nsec;
+static int same_file(const struct stat *st, const struct stat *ref, int check_ctime) {
+    // Compare ctime only during a scan. Moving the original away and back
+    // between attempts changes ctime even when the file is unchanged.
+    return private_file(st) && st->st_dev == ref->st_dev && st->st_ino == ref->st_ino &&
+        st->st_size == ref->st_size && st->st_mtim.tv_sec == ref->st_mtim.tv_sec &&
+        st->st_mtim.tv_nsec == ref->st_mtim.tv_nsec &&
+        (!check_ctime || (st->st_ctim.tv_sec == ref->st_ctim.tv_sec &&
+                          st->st_ctim.tv_nsec == ref->st_ctim.tv_nsec));
 }
 
 // Returns saved bytes, 0 for a new workspace, -2 for a concurrent desktop,
@@ -92,7 +100,6 @@ int32_t bos_device_recovery_open(const uint8_t *base, size_t n, const uint8_t *k
     status = -3;
     if (source < 0 || fstat(source, &expected) || !private_file(&expected) ||
         expected.st_size <= 0 || expected.st_size > MAX_CHECKPOINT) goto fail;
-    present = 1;
     return (int32_t)expected.st_size;
 fail:
     bos_device_recovery_close();
@@ -109,10 +116,55 @@ int32_t bos_device_recovery_read(uint8_t *dst, size_t n) {
         off += (size_t)got;
     }
     struct stat st;
-    if (off != n || fstat(source, &st) || !same_checkpoint(&st)) return 0;
+    if (off != n || fstat(source, &st) || !same_file(&st, &expected, 1)) return 0;
+    baseline = malloc(n);
+    if (!baseline) return 0;
+    memcpy(baseline, dst, n);
+    baseline_size = n;
     close(source);
     source = -1;
     return 1;
+}
+
+static int compare_contents(int fd, const struct stat *scan) {
+    struct stat st;
+    if (fstat(fd, &st)) return 0;
+    if (!same_file(&st, scan, 1)) return -1;
+    uint8_t chunk[16 * 1024];
+    size_t off = 0;
+    while (off < baseline_size) {
+        size_t remaining = baseline_size - off;
+        ssize_t got = read(fd, chunk, remaining < sizeof(chunk) ? remaining : sizeof(chunk));
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) return 0;
+        if (!got || memcmp(chunk, baseline + off, (size_t)got)) return -1;
+        off += (size_t)got;
+    }
+    if (fstat(fd, &st)) return 0;
+    return same_file(&st, scan, 1) ? 1 : -1;
+}
+
+// The lock coordinates desktops. Recheck both names after the scan, but
+// concurrent changes by other programs can still escape detection.
+static int check_replacement(const struct stat *staged) {
+    struct stat scan, current;
+    if (baseline) {
+        if (fstatat(directory, checkpoint, &scan, AT_SYMLINK_NOFOLLOW))
+            return errno == ENOENT ? -1 : 0;
+        if (!same_file(&scan, &expected, 0)) return -1;
+        int fd = openat(directory, checkpoint, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) return errno == ENOENT || errno == ELOOP ? -1 : 0;
+        int result = compare_contents(fd, &scan);
+        if (close(fd) && result == 1) return 0;
+        if (result != 1) return result;
+    }
+    if (fstatat(directory, temporary, &current, AT_SYMLINK_NOFOLLOW) ||
+        !same_file(&current, staged, 1)) return 0;
+    if (fstatat(directory, checkpoint, &current, AT_SYMLINK_NOFOLLOW)) {
+        if (errno != ENOENT) return 0;
+        return baseline ? -1 : 1;
+    }
+    return baseline && same_file(&current, &scan, 1) ? 1 : -1;
 }
 
 // Returns 1 for success, -1 if the destination changed and 0 for I/O errors.
@@ -127,27 +179,24 @@ int32_t bos_device_recovery_write(const uint8_t *data, size_t n) {
         if (put <= 0) break;
         off += (size_t)put;
     }
-    struct stat staged, current;
-    int ok = off == n && fsync(fd) == 0 && !fstat(fd, &staged);
+    struct stat staged;
+    int ok = off == n && fsync(fd) == 0 && !fstat(fd, &staged) &&
+        private_file(&staged) && staged.st_size == (off_t)n;
     if (close(fd)) ok = 0;
-    // The lock coordinates desktops. Other programs may restore a backup
-    // while we are open. Check just before rename, without following links.
-    int conflict = 0;
-    if (ok) {
-        if (!fstatat(directory, checkpoint, &current, AT_SYMLINK_NOFOLLOW)) {
-            conflict = !present || !same_checkpoint(&current);
-        } else if (errno == ENOENT) {
-            conflict = present;
-        } else {
-            ok = 0;
-        }
-    }
-    if (!ok || conflict || renameat(directory, temporary, directory, checkpoint)) {
+    // Reserve space before committing so allocation failure remains retryable.
+    uint8_t *next = baseline;
+    if (ok && n != baseline_size) next = malloc(n);
+    int result = ok && next ? check_replacement(&staged) : 0;
+    if (result != 1 || renameat(directory, temporary, directory, checkpoint)) {
+        if (next != baseline) free(next);
         unlinkat(directory, temporary, 0);
-        return conflict ? -1 : 0;
+        return result == -1 ? -1 : 0;
     }
     // The name has already changed even if directory sync needs a retry.
+    if (next != baseline) free(baseline);
+    baseline = next;
+    baseline_size = n;
+    memcpy(baseline, data, n);
     expected = staged;
-    present = 1;
     return fsync(directory) == 0;
 }

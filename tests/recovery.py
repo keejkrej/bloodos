@@ -516,8 +516,32 @@ def failed_quit(log, blank):
     assert path.read_bytes() == previous, "Quit anyway replaced the last good checkpoint"
 
 
+@contextmanager
+def blocked_quit(app, w, path, external, text, name):
+    def failed_autosave():
+        assert path.read_bytes() == external, "Autosave replaced an external checkpoint edit"
+        # Amber recovery warning directly above the green connection dot.
+        red, green, blue = ui.screen(w).getpixel((27, 728))
+        return red > blue + 64 and green > blue + 32
+
+    new_draft(text)
+    ui.wait("autosave conflict", failed_autosave)
+    ui.key("ctrl+shift+q")
+    ui.wait("quit blocked by external change", lambda: primary(w))
+    ui.evidence(w, name)
+    ui.key("Escape")
+    ui.wait("cancel blocked quit", lambda: not primary(w))
+    copy_all(text)
+    ui.key("ctrl+shift+q")
+    ui.wait("retry after external change", lambda: primary(w))
+    assert path.read_bytes() == external
+    yield  # Restore the original checkpoint before choosing Retry.
+    ui.x("mousemove", "--window", w, 825, 221, "click", 1)  # Retry
+    assert app.wait(timeout=5) == 0
+    assert draft(snapshot(path), text)
+
+
 def replaced_checkpoint(log, project, path, foreign):
-    text = "Keep this local draft"
     scope = json.loads(path.read_bytes())["scope"]
     assert scope != json.loads(foreign)["scope"]
     original = path.with_suffix(".original")
@@ -528,25 +552,32 @@ def replaced_checkpoint(log, project, path, foreign):
         # Simulate a backup restore while the client holds the workspace lock.
         path.rename(original)
         incoming.replace(path)
-        new_draft(text)
-        time.sleep(2.2)  # Allow the coalesced autosave to run before forcing Quit.
-        assert path.read_bytes() == foreign, "Autosave replaced another workspace's checkpoint"
-        ui.key("ctrl+shift+q")
-        ui.wait("quit blocked by external replacement", lambda: primary(w))
-        ui.evidence(w, "11-replaced-checkpoint")
-        ui.key("Escape")
-        ui.wait("cancel blocked quit", lambda: not primary(w))
-        copy_all(text)
-        ui.key("ctrl+shift+q")
-        ui.wait("retry after external replacement", lambda: primary(w))
-        assert path.read_bytes() == foreign
-        path.rename(incoming)
-        original.replace(path)
-        ui.x("mousemove", "--window", w, 825, 221, "click", 1)  # Retry
-        assert app.wait(timeout=5) == 0
-    restored = json.loads(path.read_bytes())
-    assert restored["scope"] == scope and draft(restored["tabs"], text)
+        with blocked_quit(app, w, path, foreign, "Keep this local draft", "11-replaced-checkpoint"):
+            path.rename(incoming)
+            original.replace(path)
+    assert json.loads(path.read_bytes())["scope"] == scope
     assert incoming.read_bytes() == foreign
+
+
+def edited_checkpoint(log, project, path):
+    with launch(log, project) as (app, w):
+        original = path.read_bytes()
+        prior = path.stat()
+
+        def overwrite(data):
+            path.write_bytes(data)
+            os.utime(path, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+            current = path.stat()
+            assert os.path.samestat(prior, current) and current.st_size == prior.st_size
+            assert current.st_mtime_ns == prior.st_mtime_ns
+
+        # Substitute a valid draft without changing file identity, size or mtime.
+        external = original.replace(b"Other checkout", b"External draft")
+        assert draft(json.loads(external)["tabs"], "External draft")
+        overwrite(external)
+        with blocked_quit(app, w, path, external, "Keep my newer draft", "11-edited-checkpoint"):
+            overwrite(original)
+    assert draft(snapshot(path), "Other checkout")
 
 
 def other_checkout(log, path, blank):
@@ -574,6 +605,7 @@ def other_checkout(log, path, blank):
         assert app.wait(timeout=5) == 0
         assert second.read_text() == "Second"
     replaced_checkpoint(log, project, other, original)
+    edited_checkpoint(log, project, other)
     other.write_text('{"version":')
     with launch(log, project) as (app, w):
         new_draft("Recovered from broken state")
