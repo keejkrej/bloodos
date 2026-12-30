@@ -50,6 +50,12 @@ struct Web {
 @derive(Copy, Eq)
 enum AfterSave { Stay, Close, Quit }
 
+@derive(Copy, Eq)
+enum CloseChoice { Cancel, Discard, Save }
+
+@derive(Copy, Eq)
+struct ClosePrompt { id: u64, serial: u64, edit: u64 }
+
 struct File {
     id: u64
     buffer: desktop.editor.Buffer
@@ -138,7 +144,7 @@ enum Msg {
     StepRow { id: u64, step: i32 }
     FocusRow(u64)
     SideWidth(f32)
-    ApproveClose(bool)
+    DecideClose { prompt: ClosePrompt, choice: CloseChoice }
     ConfirmPaste
     AllowFind { nonce: str }
     ControlLevel { level: str, nonce: str }
@@ -209,6 +215,7 @@ struct App {
     warning: str = ""
     query: ui.TextField = ui.TextField {}
     modal: Panel = .None
+    close_serial: u64 = 0
     target: u64 = 0
     cursor: u64 = 0
     capture_due: Option<Snapshot> = .None

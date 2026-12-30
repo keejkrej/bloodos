@@ -72,6 +72,7 @@ BloodOS keeps **plain-text, owner-only checkpoints** in `${XDG_STATE_HOME:-$HOME
 
 - Reopen the same checkout to restore the last checkpoint. For remote work, use the same SSH alias. Two aliases for the same canonical checkout share [host chat history](host/README.md#state-and-trust) but keep separate drafts and window layouts on this device.
 - Use `Ctrl+Shift+K` to return to sessions in other windows and hidden workspaces. Browser tabs start blank. Web profiles, navigation history and agent permissions stay out of checkpoints.
+- **Quit BloodOS** brings each unsaved file forward, including files in hidden workspaces. Check the workspace and file path before choosing **Save** or **Discard**. **Cancel** stops quitting and keeps the current draft. Earlier saves and discards still apply.
 - If the final checkpoint fails, choose **Cancel** to stay open or fix the storage issue and choose **Retry** to save local recovery data and quit. **Quit anyway** can lose recent changes or bring back older drafts on restart.
 - Run `scripts/run --fresh --workspace "$PWD"` to skip reading and writing checkpoints for one launch. Existing checkpoints, host chat history and running terminals remain in place.
 - Use `BLOODOS_READ_ONLY=1 scripts/run --workspace "$PWD"` to inspect files and chats. You can draft locally. This connection cannot save, send prompts, approve actions or use terminals. Add `--fresh` to skip local recovery as well.

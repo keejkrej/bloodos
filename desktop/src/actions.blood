@@ -132,12 +132,24 @@ fn App.start(mut a: App, kind: desktop.sessions.Kind) {
 }
 
 fn App.show(mut a: App, modal: Panel) {
+    if modal == .Dirty { a.close_serial += 1 }
     a.modal = modal
     a.cursor = 0
     a.query.set("")
     if search_panel(modal) { a.lookup() }
     if modal == .SavePng { a.query.set("bloodos-${a.prefix}.png") }
     a.want_focus = true
+}
+
+// Capture the editor and draft revision when presenting the buttons. Quit
+// can advance to another editor before a queued decision is delivered.
+fn App.close_prompt(a: App) -> ClosePrompt {
+    let edit = if a.file(a.target) is .Some(i) { desktop.editor.edit_version(a.files[i].buffer) } else { 0 }
+    ClosePrompt { id: a.target, serial: a.close_serial, edit }
+}
+
+fn App.decide_close(a: App, choice: CloseChoice) -> Msg {
+    .DecideClose { prompt: a.close_prompt(), choice }
 }
 
 fn App.act(mut a: App, job: Job, mut cmds: ui.Cmds<Msg>) {
@@ -328,12 +340,14 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Drag { id, event } => a.drag_row(id, event)
         .StepRow { id, step } => a.step_row(id, step, false, mut cmds)
         .FocusRow(id) => cmds.focus(row_key(id))
-        .ApproveClose(save) => {
-            if a.modal != .Dirty { return }
-            let id = a.target
+        .DecideClose { prompt, choice } => {
+            let id = prompt.id
+            if a.modal != .Dirty || a.window_of(id) != a.window || a.close_prompt() != prompt { return }
             a.modal = .None
             a.want_focus = true
-            if !save {
+            if choice == .Cancel {
+                a.recovery.quitting = false
+            } else if choice == .Discard {
                 a.close(id, true)
                 if a.recovery.quitting { a.quit(mut cmds) }
             } else if a.can_write(id) && a.file(id) is .Some(i) && desktop.editor.begin_save(mut a.files[i].buffer) {

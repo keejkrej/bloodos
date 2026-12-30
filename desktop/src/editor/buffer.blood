@@ -45,6 +45,8 @@ pub fn open(path: str, text: str, revision: str) -> Buffer {
 
 pub fn text(b: Buffer) -> str { b.value.clone() }
 
+pub fn edit_version(b: Buffer) -> u64 { b.doc.rev() }
+
 pub fn can_save(b: Buffer) -> bool {
     b.dirty && !b.recovering && !b.truncated && b.pending is .None && b.uncertain is .None && b.disk is .None
 }

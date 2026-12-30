@@ -21,6 +21,7 @@ EXTERNAL = "Change from another client"
 STAND_IN = Path.home() / "stand-in.log"
 ANSWER = "The stand-in ran its command (one two)."
 APP_ROWS = (0, 170, 230, 570)
+DIALOG_TITLE = (335, 140, 860, 178)
 
 
 class Preview(ui.Preview):
@@ -202,6 +203,16 @@ def check_private_launch(log, path, blank):
         time.sleep(.5)
         assert ui.SOURCE.read_text() == "Hello\n"
         ui.evidence(w, "05-read-only")
+        # If saving becomes unavailable, its hit area must not turn into Discard.
+        ui.key("ctrl+w")
+        ui.wait("read-only close prompt", lambda: ui.screen(w).crop(DIALOG_TITLE).getextrema()[0][1] > 170)
+        prompt = ui.evidence(w, "05-read-only-close").crop(DIALOG_TITLE)
+        ui.x("mousemove", "--window", w, 825, 221, "click", 1)
+        time.sleep(.3)
+        assert ui.screen(w).crop(DIALOG_TITLE) == prompt, "Clicking unavailable Save dismissed the prompt"
+        ui.key("Escape")
+        time.sleep(.2)
+        copy_all("Read only local changes")
         crash(app)
     assert path.read_bytes() == previous
 
@@ -356,6 +367,98 @@ def window_crash(log, blank):
     assert path.read_bytes() == malformed
 
 
+def quit_workspaces(log):
+    project = ui.PROJECT.parent / "quit-workspaces"
+    project.mkdir()
+    sp.run(["git", "init", "-q"], cwd=project, check=True)
+    first, second = project / "one/notes.txt", project / "two/notes.txt"
+    for file in (first, second):
+        file.parent.mkdir()
+        file.write_text("Original")
+    saved, remaining = "Save in workspace one", "Keep until discarded"
+
+    def foreground(w):
+        return ui.windows() == [w] and ui.x("getactivewindow") == w
+
+    def copied_after_cancel():
+        if ui.bounds(two)[2:] != (ui.WIDTH, ui.HEIGHT) or not foreground(two) or not online(two) or primary(two):
+            return False
+        # Editor focus may arrive a frame after the resized dialog is gone.
+        ui.key("ctrl+a")
+        ui.key("ctrl+c")
+        return sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3) == remaining.encode()
+
+    with launch(log, project) as (app, one):
+        edit("one/notes.txt", saved)
+        ui.command("new workspace")
+        two = ui.wait("second workspace", lambda: next((w for w in ui.windows() if w != one), None))
+        ui.wait("second workspace active", lambda: foreground(two))
+        edit("two/notes.txt", remaining)
+        ui.command("rename session")
+        ui.key("ctrl+a")
+        ui.type_text("Unrelated title")
+        ui.key("Return")
+        path = checkpoint("dirty editors in both workspaces", lambda tabs:
+                          len(tabs) == 2 and draft(tabs, saved) and draft(tabs, remaining)
+                          and tabs[1]["alias"] == "Unrelated title")
+        before = snapshot(path)
+        assert [(t["window"], t["path"]) for t in before] == [(1, "one/notes.txt"), (2, "two/notes.txt")]
+        ui.command("quit bloodos")
+        ui.wait("first workspace save prompt", lambda: foreground(one) and primary(one))
+        ui.evidence(one, "16-first-save")
+        ui.key("alt+F4")
+        time.sleep(.4)
+        assert foreground(one) and primary(one), "Window close moved the pending decision to another workspace"
+        assert first.read_text() == second.read_text() == "Original"
+        ui.x("mousemove", "--window", one, 825, 221, "click", 1)  # Save
+        ui.wait("first workspace saved", lambda: first.read_text() == saved)
+        ui.wait("second workspace save prompt", lambda: foreground(two) and primary(two))
+        saved_time = first.stat().st_mtime_ns
+        ui.evidence(two, "17-second-save")
+        ui.x("windowsize", two, 420, 320)
+        ui.wait("narrow prompt", lambda: ui.bounds(two)[2:] == (420, 320))
+        time.sleep(.3)
+        ui.evidence(two, "18-narrow-save")
+        ui.key("Escape")
+        ui.x("windowsize", two, ui.WIDTH, ui.HEIGHT)
+        reset_clipboard()
+        ui.wait("second draft retained after Cancel", copied_after_cancel)
+        assert second.read_text() == "Original"
+        ui.wait("only the second draft remains", lambda: [t["draft"] for t in snapshot(path)] == ["", remaining])
+
+        ui.command("quit bloodos")
+        ui.wait("second prompt again", lambda: foreground(two) and primary(two))
+        blocker = path.with_suffix(".tmp")
+        blocker.mkdir()
+        previous = path.read_bytes()
+        prompt = ui.screen(two).crop(DIALOG_TITLE)
+        ui.x("mousemove", "--window", two, 746, 221, "click", 1)  # Discard
+        ui.wait("blocked checkpoint after discard", lambda: primary(two) and ui.screen(two).crop(DIALOG_TITLE) != prompt)
+        ui.evidence(two, "19-retry")
+        assert path.read_bytes() == previous
+        blocker.rmdir()
+        ui.x("mousemove", "--window", two, 825, 221, "click", 1)  # Retry
+        assert app.wait(timeout=5) == 0
+
+    assert first.read_text() == saved and second.read_text() == "Original"
+    assert first.stat().st_mtime_ns == saved_time, "Retry repeated the first save"
+    assert json.loads(path.read_text())["window"] == 2
+    clean, = snapshot(path)
+    assert not clean["dirty"] and not clean["draft"]
+    assert (clean["id"], clean["window"], clean["path"]) == (before[0]["id"], 1, "one/notes.txt")
+    with ui.client(log, project) as app:
+        two = ui.wait("restored second workspace", lambda: ui.x(
+            "search", "--onlyvisible", "--name", "^BloodOS .*Window 2$", search=True))
+        ui.wait("connected second workspace", lambda: foreground(two) and online(two))
+        ui.command("switch to workspace 1")
+        ui.wait("saved editor restored", lambda: json.loads(path.read_text())["window"] == 1)
+        restored, = snapshot(path)
+        assert all(restored[k] == clean[k] for k in ("id", "path", "window", "dirty", "draft", "alias"))
+        copy_all(saved)
+        ui.command("quit bloodos")
+        assert app.wait(timeout=5) == 0
+
+
 def failed_quit(log, blank):
     project = ui.PROJECT.parent / "failed-quit"
     project.mkdir()
@@ -495,6 +598,7 @@ if __name__ == "__main__":
         check_private_launch(log, path, blank)
         restore(log, path)
         window_crash(log, blank)
+        quit_workspaces(log)
         failed_quit(log, blank)
         other_checkout(log, path, blank)
-    print("PASS clean restart, multi-window crash, isolation, read-only, reconnect, conflicts, failed quit, live shell and no replay")
+    print("PASS clean restart, multi-window crash, isolation, read-only, reconnect, conflicts, workspace quit, failed quit, live shell and no replay")

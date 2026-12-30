@@ -251,6 +251,112 @@ test "quit from a detached peer presents the unsaved editor's window" {
     assert a.want_focus && a.recovery.focus_window == 1 && cmds.is_empty()
 }
 
+test "native close cannot move the pending quit decision to a different workspace" {
+    let a = recovery_fixture()
+    a.recovery.writable = true
+    let one = draft_file(mut a, "one/notes.txt", "first")
+    a.switch_workspace(0)
+    let two = draft_file(mut a, "two/notes.txt", "second")
+    let cmds = ui.Cmds.new<Routed>()
+    route(mut a, Routed { id: 2, msg: .Do(.Quit) }, mut cmds)
+    assert a.window == 1 && a.target == one && a.modal == .Dirty
+    route(mut a, Routed { id: 1, msg: .CloseWindow }, mut cmds)
+    assert a.window == 1 && a.target == one && a.modal == .Dirty
+    route(mut a, Routed { id: 1, msg: a.decide_close(.Discard) }, mut cmds)
+    assert a.window == 2 && a.target == two && a.modal == .Dirty
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let b = recovery_fixture()
+    assert b.restore_checkpoint(std.json.encode(s))
+    assert b.files.len() == 1 && desktop.editor.text(b.files[0].buffer) == "second"
+}
+
+test "closing the first workspace during Save still prompts for the next draft" {
+    let a = recovery_fixture()
+    let _ = draft_file(mut a, "one/notes.txt", "first")
+    a.switch_workspace(0)
+    let two = draft_file(mut a, "two/notes.txt", "second")
+    let cmds = ui.Cmds.new<Routed>()
+    route(mut a, Routed { id: 2, msg: .Do(.Quit) }, mut cmds)
+    route(mut a, Routed { id: 1, msg: a.decide_close(.Save) }, mut cmds)
+    route(mut a, Routed { id: 1, msg: .CloseWindow }, mut cmds)
+    assert a.window == 2 && a.pending.len() == 1 && a.recovery.quitting
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "one/notes.txt", revision: "saved", ok: true }))
+    assert a.recovery.advance && a.recovery.quitting
+    route(mut a, Routed { id: 2, msg: .Do(.Quit) }, mut cmds)
+    assert a.modal == .Dirty && a.target == two && a.out.len() == 1 && cmds.is_empty()
+    route(mut a, Routed { id: 2, msg: a.decide_close(.Cancel) }, mut cmds)
+    assert !a.recovery.quitting && !a.files[0].buffer.dirty && a.files[1].buffer.dirty
+}
+
+test "a repeated decision cannot affect the next editor in the same window" {
+    for choice in [CloseChoice.Discard, .Save, .Cancel] {
+        let a = recovery_fixture()
+        a.recovery.writable = true
+        let one = draft_file(mut a, "one/notes.txt", "first")
+        let two = draft_file(mut a, "two/notes.txt", "second")
+        let cmds = ui.Cmds.new<Routed>()
+        route(mut a, Routed { id: 1, msg: .Do(.Quit) }, mut cmds)
+        assert a.target == one
+        let late = a.decide_close(choice)
+        route(mut a, Routed { id: 1, msg: a.decide_close(.Discard) }, mut cmds)
+        assert a.target == two && a.modal == .Dirty
+        route(mut a, Routed { id: 1, msg: move late }, mut cmds)
+        assert a.files.len() == 1 && a.out.is_empty() && a.modal == .Dirty
+        assert desktop.editor.text(a.files[0].buffer) == "second"
+    }
+}
+
+priv fn prompt_view(a: App, mut v: ui.View<Routed>) { draw_main(1, a, mut v) }
+
+priv fn prompt_route(mut a: App, move msg: Routed, move cmds: ui.Cmds<Routed>) -> ui.Cmds<Routed> {
+    route(mut a, move msg, mut cmds)
+    cmds
+}
+
+test "two clicks on the presented Discard cannot reach a prompt not yet drawn" {
+    let a = recovery_fixture()
+    a.recovery.writable = true
+    let _ = draft_file(mut a, "one/notes.txt", "first")
+    let two = draft_file(mut a, "two/notes.txt", "second")
+    a.quit(mut ui.Cmds.new<Msg>())
+    let scene = ui.Scene.open<Routed>(1024, a.width, a.height)
+    let _ = scene.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, prompt_view)
+    let id = ui.key("window").child("root").child("dialog").child("at").child("panel").child("details").child("buttons").child("discard").child("hit")
+    let .Some(box) = scene.rect_of(id) else { assert false; return }
+    for _ in 0..2 {
+        scene.input_with(mut a, .Down { x: box.x + 10.0, y: box.y + 10.0 }, prompt_view, prompt_route)
+        scene.input_with(mut a, .Up { x: box.x + 10.0, y: box.y + 10.0 }, prompt_view, prompt_route)
+        assert a.modal == .Dirty && a.target == two && a.files.len() == 1
+    }
+}
+
+test "a delayed discard cannot close an edited or reopened prompt" {
+    for reopen in [true, false] {
+        let a = recovery_fixture()
+        let file = draft_file(mut a, "notes.txt", "first")
+        let cmds = ui.Cmds.new<Msg>()
+        a.close(file, false)
+        let late = a.decide_close(.Discard)
+        if reopen {
+            update(mut a, a.decide_close(.Cancel), mut cmds)
+            a.close(file, false)
+        } else { desktop.editor.paste(mut a.files[0].buffer, " later") }
+        update(mut a, move late, mut cmds)
+        assert a.modal == .Dirty && a.files.len() == 1
+        assert desktop.editor.text(a.files[0].buffer) == if reopen { "first" } else { "first later" }
+    }
+}
+
+test "dirty prompt uses the actual path and preserves the end of long Unicode names" {
+    let a = recovery_fixture()
+    let file = draft_file(mut a, "one/notes.txt", "first")
+    desktop.sessions.rename(mut a.sessions, file, "two/notes.txt", true)
+    a.close(file, false)
+    assert close_path(a, 390.0) == "one/notes.txt"
+    a.files[0].buffer.path = "one/文件夹/文件夹/文件夹/文件夹/文件夹/文件夹/文件夹/編集.txt"
+    assert close_path(a, 390.0).starts_with("one/文件夹") && close_path(a, 390.0).ends_with("/編集.txt")
+}
+
 test "quit continues across workspaces after save, keeps clean tabs, and never resurrects discarded drafts" {
     let a = recovery_fixture()
     a.recovery.writable = true
@@ -260,16 +366,16 @@ test "quit continues across workspaces after save, keeps clean tabs, and never r
     let cmds = ui.Cmds.new<Msg>()
     a.quit(mut cmds)
     assert a.modal == .Dirty && a.target == one && a.workspace == 1 && a.recovery.quitting
-    update(mut a, .ApproveClose(true), mut cmds)
+    update(mut a, a.decide_close(.Save), mut cmds)
     assert a.out.len() == 1 && !a.recovery.advance && cmds.is_empty()
     a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "a.txt", revision: "saved", ok: true }))
     assert a.recovery.advance && a.files.len() == 2 && !a.files[0].buffer.dirty
     update(mut a, .Do(.Quit), mut cmds)
     assert a.target == two && a.workspace == 2 && a.modal == .Dirty && cmds.is_empty()
-    update(mut a, .Dismiss, mut cmds)
+    update(mut a, a.decide_close(.Cancel), mut cmds)
     assert !a.recovery.quitting && a.files.len() == 2 && cmds.is_empty()
     a.quit(mut cmds)
-    update(mut a, .ApproveClose(false), mut cmds)
+    update(mut a, a.decide_close(.Discard), mut cmds)
     assert a.recovery.finishing && a.recovery.due != 0 && cmds.is_empty()
     // The local checkpoint can fail after the host already saved a.txt.
     provide { desktop.device.Store } { assert a.flush_recovery(true) && a.recovery.failed }
@@ -296,7 +402,7 @@ test "editing during a quit save cancels quit and preserves the newer draft" {
     let _ = draft_file(mut a, "a.txt", "save this")
     let cmds = ui.Cmds.new<Msg>()
     a.quit(mut cmds)
-    update(mut a, .ApproveClose(true), mut cmds)
+    update(mut a, a.decide_close(.Save), mut cmds)
     desktop.editor.paste(mut a.files[0].buffer, " later")
     a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "a.txt", revision: "saved", ok: true }))
     assert !a.recovery.advance && !a.recovery.quitting && cmds.is_empty()
@@ -311,7 +417,7 @@ test "a blocked quit during a save closes the editor only for an explicit tab cl
         let id = draft_file(mut a, "a.txt", "save this")
         let cmds = ui.Cmds.new<Msg>()
         if tab_close { update(mut a, .Do(.Close(id)), mut cmds) } else { a.close_window(mut cmds) }
-        update(mut a, .ApproveClose(true), mut cmds)
+        update(mut a, a.decide_close(.Save), mut cmds)
         a.close_window(mut cmds)
         assert !a.recovery.quitting && a.pending.len() == 1
         a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "a.txt", revision: "saved", ok: true }))
@@ -330,11 +436,11 @@ test "closing a second dirty tab interrupts the pending quit and honors the tab 
         let two = draft_file(mut a, "b.txt", "close this")
         let cmds = ui.Cmds.new<Msg>()
         a.quit(mut cmds)
-        update(mut a, .ApproveClose(true), mut cmds)
+        update(mut a, a.decide_close(.Save), mut cmds)
         let first = a.seq
         update(mut a, .Do(.Close(two)), mut cmds)
         assert a.modal == .Dirty && a.target == two && !a.recovery.quitting
-        update(mut a, .ApproveClose(save), mut cmds)
+        update(mut a, a.decide_close(if save { .Save } else { .Discard }), mut cmds)
         let saved = std.json.encode(Reply { id: first, op: "file.write", path: "a.txt", revision: "saved", ok: true })
         if quit_save_first { a.receive(saved) }
         if save { a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "b.txt", revision: "saved", ok: true })) }
@@ -351,7 +457,7 @@ test "a concurrent save blocks quit without turning a later tab close into a qui
     let two = draft_file(mut a, "b.txt", "second")
     let cmds = ui.Cmds.new<Msg>()
     a.quit(mut cmds)
-    update(mut a, .ApproveClose(true), mut cmds)
+    update(mut a, a.decide_close(.Save), mut cmds)
     let first = a.seq
     update(mut a, .Editor { id: two, msg: .Save }, mut cmds)
     assert a.pending.len() == 2
@@ -363,7 +469,7 @@ test "a concurrent save blocks quit without turning a later tab close into a qui
     assert !a.recovery.advance && !a.recovery.quitting && a.files.len() == 2
     let three = draft_file(mut a, "c.txt", "close just this tab")
     update(mut a, .Do(.Close(three)), mut cmds)
-    update(mut a, .ApproveClose(false), mut cmds)
+    update(mut a, a.decide_close(.Discard), mut cmds)
     assert a.files.len() == 2 && !a.recovery.finishing && cmds.is_empty()
 }
 
@@ -376,7 +482,7 @@ test "an invalid save receipt cannot close a tab, advance quit or prevent recove
             let id = draft_file(mut a, "a.txt", "draft")
             let cmds = ui.Cmds.new<Msg>()
             if quit { a.quit(mut cmds) } else { update(mut a, .Do(.Close(id)), mut cmds) }
-            update(mut a, .ApproveClose(true), mut cmds)
+            update(mut a, a.decide_close(.Save), mut cmds)
             assert a.pending.len() == 1 && a.pending[0].op == "file.write"
             a.receive(std.json.encode(Reply {
                 id: a.seq, op: "file.write", path: "a.txt", ok: true, truncated, revision: revision.clone()
@@ -452,7 +558,7 @@ test "closing the last window waits for a checkpoint after discarding the only e
     let cmds = ui.Cmds.new<Routed>()
     route(mut a, Routed { id: 1, msg: .CloseWindow }, mut cmds)
     assert a.modal == .Dirty && cmds.is_empty()
-    route(mut a, Routed { id: 1, msg: .ApproveClose(false) }, mut cmds)
+    route(mut a, Routed { id: 1, msg: a.decide_close(.Discard) }, mut cmds)
     assert a.files.is_empty() && a.recovery.finishing && a.recovery.due != 0 && cmds.is_empty()
     provide { desktop.device.Store } { assert a.flush_recovery(true) && a.recovery.failed }
     route(mut a, Routed { id: 1, msg: .FinishQuit }, mut cmds)
@@ -474,7 +580,7 @@ test "a late editor change still needs a decision before exit" {
     provide { desktop.device.Store } { assert a.flush_recovery(true) }
     update(mut a, .FinishQuit, mut cmds)
     assert a.modal == .Dirty && a.target == first && cmds.is_empty()
-    update(mut a, .ApproveClose(false), mut cmds)
+    update(mut a, a.decide_close(.Discard), mut cmds)
     provide { desktop.device.Store } { assert a.flush_recovery(true) }
     update(mut a, .FinishQuit, mut cmds)
     assert a.modal == .Unstored && cmds.is_empty()

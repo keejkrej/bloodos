@@ -1,11 +1,15 @@
 namespace desktop
 
+priv fn dismiss(a: App) -> Msg {
+    if a.modal == .Dirty { a.decide_close(.Cancel) } else { .Dismiss }
+}
+
 fn dialog(a: App, t: Palette, mut v: ui.View<Msg>) {
     let veil = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim) })
     v.stack("dialog", ui.Box.fill().with_style(veil)) { mut v =>
         let clear = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
-        v.button_box("dismiss", "Cancel", .Fill, .Fill, clear, .Dismiss)
-        v.key(.Escape, ui.Mods {}, .Dismiss)
+        v.button_box("dismiss", "Cancel", .Fill, .Fill, clear, dismiss(a))
+        v.key(.Escape, ui.Mods {}, dismiss(a))
         let w = std.num.min(560.0, a.width - 30.0)
         let top = if a.modal == .Control && a.height < 500.0 { 8.0 } else { std.num.min(128.0, a.height * 0.16) }
         let box = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: a.hairline, border: .Some(t.edge), radius: 12.0, clip_children: true, shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.35 })
@@ -21,10 +25,22 @@ fn dialog(a: App, t: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+// An editor alias can conceal the actual file. Keep both the leading
+// directory and the filename recognizable when a long path needs clipping.
+fn close_path(a: App, w: f32) -> str {
+    let i = a.file(a.target) ?? return a.title(a.target)
+    let path = ui.field_single_line(a.files[i].buffer.path)
+    let limit = if w < 480.0 { 44u64 } else { 72u64 }
+    if path.len() <= limit { return path.clone() }
+    let start = path.floor_char_boundary(16)
+    let end = path.floor_char_boundary(path.len() - limit + 20)
+    "${path[0..start]}…${path[end..path.len()]}"
+}
+
 priv fn confirm(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
     let save = a.modal == .Dirty && a.can_write(a.target) && a.file(a.target) is .Some(i) && desktop.editor.can_save(a.files[i].buffer)
     let title = match a.modal {
-        .Dirty => if save { "Save changes to ${a.title(a.target)}?" } else { "Unsaved changes to ${a.title(a.target)}" }
+        .Dirty => if save { "Save changes to ${close_path(a, w)}?" } else { "Unsaved changes to ${close_path(a, w)}" }
         .Unstored => if a.recovery.writable { "Could not save local recovery data" } else { "Quit without saving chat drafts?" }
         .Control => "Agent request"
         _ => "Paste into ${a.title(a.target)}?"
@@ -37,8 +53,9 @@ priv fn confirm(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
     v.col("details", ui.Box { gap: if compact { 5.0 } else { 12.0 }, style: v.style(ui.Style { pad: ui.Insets.all(if compact { 12.0 } else { 20.0 }) }) }) { mut v =>
         label(mut v, "title", title, t.fg, 16.0, true)
         if a.modal == .Dirty {
-            let note = if save { "Discarding will lose your unsaved edits." } else { "Save unavailable. Cancel to keep editing." }
-            label(mut v, "note", note, t.muted, 13.0, true)
+            let space = short(a.workspace_name(a.workspace), if w < 480.0 { 24 } else { 40 })
+            let note = if save { "Discarding loses unsaved edits." } else { "Save unavailable. Cancel to keep editing." }
+            label(mut v, "note", "$space · $note", t.muted, 13.0, true)
         } else if a.modal == .Unstored {
             let note = if a.recovery.conflict { a.recovery.detail }
                 else if a.recovery.writable { "Older drafts may return. Recent changes may be lost." }
@@ -57,10 +74,17 @@ priv fn confirm(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
             }
         }
         v.row("buttons", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, justify: .End }) { mut v =>
-            button(mut v, "cancel", if a.modal == .Control { "Deny" } else { "Cancel" }, if open && w < 480.0 { 52.0 } else { 70.0 }, t, .Dismiss)
+            button(mut v, "cancel", if a.modal == .Control { "Deny" } else { "Cancel" }, if open && w < 480.0 { 52.0 } else { 70.0 }, t, dismiss(a))
             if a.modal == .Dirty {
-                button(mut v, "discard", "Discard", 76.0, t, .ApproveClose(false))
-                if save { button(mut v, "save", "Save", 70.0, t, .ApproveClose(true), true) }
+                button(mut v, "discard", "Discard", 76.0, t, a.decide_close(.Discard))
+                if save { button(mut v, "save", "Save", 70.0, t, a.decide_close(.Save), true) }
+                else {
+                    // Losing write access must not move Discard under the pointer.
+                    v.col("disabled-save", ui.Box { w: .Fixed { pt: 70.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center,
+                        style: v.style(ui.Style { bg: .Some(t.selected), radius: 6.0 }) }) { mut v =>
+                        label(mut v, "text", "Save", t.faint, 13.0)
+                    }
+                }
             } else if a.modal == .Unstored && a.recovery.writable {
                 button(mut v, "quit", "Quit anyway", 112.0, t, .QuitAnyway)
                 button(mut v, "retry", "Retry", 70.0, t, .RetryQuit, true)

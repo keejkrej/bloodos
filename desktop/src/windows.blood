@@ -208,7 +208,8 @@ fn App.quit(mut a: App, mut cmds: ui.Cmds<Msg>) {
 }
 
 fn App.close_window(mut a: App, mut cmds: ui.Cmds<Msg>) {
-    if a.modal == .Unstored { return }
+    // A native close must not move an unresolved decision to another owner.
+    if a.modal == .Dirty || a.modal == .Unstored { return }
     let source = a.window
     let target = a.main_window()
     if source == target {
@@ -299,6 +300,7 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
         return
     }
     let passive = r.msg is .Terminal { msg: .Tick(_), .. }
+    if r.msg is .DecideClose { .. } && id != a.window { return }
     let sub = ui.Cmds.new<Msg>()
     if !passive && a.window != id && a.modal != .None {
         // A popup belongs to the window where it was created. Leaving the
@@ -354,6 +356,7 @@ test "closing a workspace cannot quit with dirty edits in a hidden workspace" {
     a.close_window(mut cmds)
     assert cmds.is_empty() && a.modal == .Dirty && a.target == file
     assert a.sessions.rows[0].dirty
+    update(mut a, a.decide_close(.Cancel), mut cmds)
     desktop.sessions.set_dirty(mut a.sessions, file, false)
     a.close_window(mut cmds)
     assert cmds.pop() is .Some(.Quit)
