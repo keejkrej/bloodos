@@ -53,7 +53,7 @@ test "terminal opens once on connection, reattaches to the current grid and neve
     a.connection_error = ""
     a.receive(std.json.encode(Reply { event: "ready", workspace: "/work", readOnly: false }))
     assert a.out.len() == 1 && a.out[0].contains("sessions.list")
-    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: .Some([]) }))
     assert a.out.len() == 2 && a.out[1].contains("terminal.open")
     let _ = desktop.terminal.resize(mut a.terms[0].pane, 1234.0, 620.0, true)
     let (cols, rows) = desktop.terminal.grid(a.terms[0].pane)
@@ -61,7 +61,7 @@ test "terminal opens once on connection, reattaches to the current grid and neve
     a.connection_error = ""
     a.receive(std.json.encode(Reply { event: "ready", workspace: "/work", readOnly: false }))
     assert a.out.len() == 1 && a.out[0].contains("sessions.list")
-    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, terminals: [Resource { session: "view-1" }] }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: .Some([]), terminals: [Resource { session: "view-1" }] }))
     assert a.out.len() == 2
     let r: Request = std.json.decode(a.out[1])?
     assert r.op == "terminal.attach" && r.cols == cols && r.rows == rows
@@ -73,7 +73,7 @@ test "terminal opens once on connection, reattaches to the current grid and neve
     a.connection_error = ""
     a.receive(std.json.encode(Reply { event: "ready", workspace: "/work", readOnly: false }))
     assert a.out.len() == 1 && a.out[0].contains("sessions.list")
-    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: .Some([]) }))
     a.term_action(1, .Send { data: "x" })
     assert a.out.len() == 1 && a.out[0].contains("sessions.list")
 }
@@ -83,7 +83,7 @@ test "failed and interrupted sends keep the draft, successful sends preserve edi
     a.start(.Chat)
     a.chats[0].draft.set("keep me")
     a.send_chat(1)
-    a.receive("{\"id\":1,\"op\":\"chat.send\",\"ok\":false,\"error\":\"offline\"}")
+    a.receive("{\"id\":1,\"op\":\"chat.send\",\"session\":\"view-1\",\"ok\":false,\"code\":\"provider_unavailable\",\"error\":\"offline\"}")
     assert a.chats[0].draft.value == "keep me" && !a.is_busy(1)
     a.send_chat(1)
     a.disconnect("test")
@@ -91,13 +91,14 @@ test "failed and interrupted sends keep the draft, successful sends preserve edi
     a.connection_error = ""
     a.receive(std.json.encode(Reply { event: "ready", workspace: "/work", readOnly: false }))
     assert a.out.len() == 1 && a.out[0].contains("sessions.list")
-    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: [Resource { session: "view-1" }] }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: .Some([Resource { session: "view-1" }]) }))
     a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", status: "idle" }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.attach", ok: true }))
     for r in a.out { assert !r.contains("chat.send") }
     a.send_chat(1)
     let id = a.seq
     a.chats[0].draft.set("new draft")
-    a.receive("{\"id\":$id,\"op\":\"chat.send\",\"ok\":true}")
+    a.receive("{\"id\":$id,\"op\":\"chat.send\",\"session\":\"view-1\",\"ok\":true}")
     assert a.chats[0].draft.value == "new draft"
     a.receive("{\"event\":\"chat.error\",\"session\":\"view-1\",\"error\":\"subscription ended\"}")
     assert a.chats[0].status == "failed" && a.warning == "subscription ended"
@@ -112,7 +113,7 @@ test "chat close detaches idle sessions and waits until a running chat finishes"
     assert a.out.len() == 1
     a.receive("{\"event\":\"chat.state\",\"session\":\"view-1\",\"status\":\"idle\"}")
     assert a.out.len() == 1 && a.chats[0].started
-    a.receive("{\"id\":1,\"op\":\"chat.send\",\"ok\":true}")
+    a.receive("{\"id\":1,\"op\":\"chat.send\",\"session\":\"view-1\",\"ok\":true}")
     assert a.out.len() == 2 && a.out[1].contains("chat.detach")
     let cmds = ui.Cmds.new<Msg>()
     a.act(.Restore(1), mut cmds)

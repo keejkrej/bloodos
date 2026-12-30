@@ -48,6 +48,18 @@ fn App.stream_error(mut a: App, i: u64, reason: str) {
     a.warning = reason.clone()
 }
 
+// A snapshot taken before a decision can arrive on either side of its
+// reply. Retire the guard only once the stream drops that request.
+fn Chat.hide_approval(mut chat: Chat, request: str) {
+    chat.approvals.retain(|p| p.requestId != request)
+}
+
+priv fn Chat.receive_approvals(mut chat: Chat, offered: Vec<Approval>) {
+    chat.answered.retain(|id| offered.find_index(|p| p.requestId == id) is .Some(_))
+    chat.approvals = offered.clone()
+    for request in chat.answered { chat.approvals.retain(|p| p.requestId != request) }
+}
+
 fn App.receive_chat(mut a: App, r: Reply) {
     let i = a.chats.find_index(|c| c.key == r.session) ?? return
     if a.loading_resources || a.chats[i].unavailable || a.chats[i].detached { return }
@@ -81,6 +93,9 @@ fn App.receive_chat(mut a: App, r: Reply) {
     a.chats[i].refreshing = false
     a.chats[i].status = r.status.clone()
     a.chats[i].model = short(ui.field_single_line(r.model), 64)
-    a.chats[i].approvals = r.approvals.clone()
+    a.chats[i].receive_approvals(r.approvals)
+    if a.pending.find_index(|p| p.view == id && p.op == "chat.approve") is .Some(j) {
+        a.chats[i].hide_approval(a.pending[j].sent)
+    }
     a.detach_idle(id)
 }

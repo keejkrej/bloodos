@@ -2,7 +2,7 @@
 // launch config. Marker files synchronize the human side of the Xvfb test.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
 import { setTimeout as delay } from "node:timers/promises"
@@ -17,8 +17,36 @@ async function wait(name) {
     throw Error("Timed out waiting for " + name)
 }
 
-export async function exercise() {
+let answer
+export function respond(message) {
+    if (answer && message.id === 919) {
+        appendFileSync(file("decisions"), "d")
+        answer(message.result?.decision)
+    }
+}
+
+export async function exercise(send, tell, threadId, turnId, cwd) {
     try {
+        // A separate offline turn survives a lost SSH reply. Count actual
+        // provider deliveries independently of attempts seen by the relay.
+        if (existsSync(file("ssh-approval"))) {
+            appendFileSync(file("turns"), "t")
+            const turn = { id: turnId, items: [], status: "inProgress", error: null }
+            tell("turn/started", { turn })
+            const decision = new Promise(done => { answer = done })
+            send({ id: 919, method: "item/commandExecution/requestApproval", params: {
+                itemId: "ssh-approval", threadId, turnId, cwd, command: "echo fixture",
+            } })
+            assert.equal(await decision, "decline")
+            // End this turn here, before the stand-in's usual shell command.
+            const item = { type: "agentMessage", id: "denied", phase: "final_answer" }
+            const text = "Approval declined. No command ran."
+            tell("item/started", { item: { ...item, text: "" } })
+            tell("item/agentMessage/delta", { itemId: item.id, delta: text })
+            tell("item/completed", { item: { ...item, text } })
+            tell("turn/completed", { turn: { ...turn, status: "completed" } })
+            return true
+        }
         const config = process.argv.find(arg => arg.startsWith("mcp_servers.bloodos="))
         const args = JSON.parse(config.match(/args=(\[.*?\])/)[1])
         const peer = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"] })

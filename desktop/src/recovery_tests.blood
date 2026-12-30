@@ -116,7 +116,7 @@ test "recovery reattaches confirmed keys without opening shells or replaying wri
     b.receive(std.json.encode(Reply {
         id: b.seq, ok: true, op: "sessions.list"
         terminals: [Resource { session: "dev-1" }]
-        chats: [Resource { session: "dev-3", title: "Known chat" }]
+        chats: .Some([Resource { session: "dev-3", title: "Known chat" }])
     }))
     assert b.out.len() == 4 && b.terms[1].ended && !b.terms[0].ended
     assert b.out[1].contains("terminal.attach") && b.out[2].contains("chat.attach") && b.out[3].contains("file.read")
@@ -433,7 +433,7 @@ test "recovery of a closed first draft accepts the first conversation after reop
     assert b.out.is_empty() && !b.chats[0].detached && b.sessions.active == 1
     b.send_chat(1)
     assert b.out.len() == 1 && b.out[0].contains("chat.send")
-    b.receive(std.json.encode(Reply { id: b.seq, op: "chat.send", ok: true }))
+    b.receive(std.json.encode(Reply { id: b.seq, op: "chat.send", session: "dev-1", ok: true }))
     b.receive(std.json.encode(Reply {
         event: "chat.state", session: "dev-1", sequence: 1, status: "idle"
         messages: [Line { role: "user", text: "Follow this draft" }, Line { role: "assistant", text: "Ready" }]
@@ -454,12 +454,12 @@ test "reopening a pending first prompt leaves Stop active and cancellation retur
     assert a.out.len() == 1 && !a.chats[0].refreshing && !a.chats[0].started
     update(mut a, .Stop(1), mut cmds)
     assert a.out.len() == 2 && a.out[1].contains("chat.stop")
-    a.receive(std.json.encode(Reply { id: request, op: "chat.send", code: "send_cancelled" }))
+    a.receive(std.json.encode(Reply { id: request, op: "chat.send", session: "dev-1", code: "send_cancelled" }))
     a.receive(std.json.encode(Reply { id: a.seq, op: "chat.stop", ok: true }))
     assert a.chats[0].draft.value == "First prompt" && a.chats[0].status == "idle"
     assert !a.chats[0].unavailable && !a.chats[0].started && a.can_send(1)
     a.send_chat(1)
-    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.send", ok: true }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.send", session: "dev-1", ok: true }))
     assert a.chats[0].started && a.chats[0].draft.value == ""
     a.receive(std.json.encode(Reply { event: "chat.state", session: "dev-1", status: "idle" }))
     a.chats[0].draft.set("Follow-up")
@@ -467,7 +467,7 @@ test "reopening a pending first prompt leaves Stop active and cancellation retur
     a.close(1, false)
     a.act(.Restore(1), mut cmds)
     assert !a.chats[0].refreshing
-    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.send", code: "send_cancelled" }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.send", session: "dev-1", code: "send_cancelled" }))
     assert a.chats[0].started && a.chats[0].draft.value == "Follow-up" && a.can_send(1)
 }
 
@@ -484,7 +484,7 @@ test "restart during provider discovery reconciles by handle without a replay or
         b.issue(0, Request { op: "sessions.list" })
         let rows: Vec<Resource> = []
         if accepted { rows.push(Resource { session: "dev-1" }) }
-        b.receive(std.json.encode(Reply { id: b.seq, op: "sessions.list", ok: true, chats: rows }))
+        b.receive(std.json.encode(Reply { id: b.seq, op: "sessions.list", ok: true, chats: .Some(rows) }))
         assert b.chats.len() == 1 && b.chats[0].started == accepted && !b.chats[0].unavailable
         for line in b.out { assert !line.contains("chat.send") }
         if accepted {
@@ -493,6 +493,6 @@ test "restart during provider discovery reconciles by handle without a replay or
             assert b.out.len() == 1 && b.can_send(1)
         }
     }
-    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.send", code: "busy" }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.send", session: "dev-1", code: "busy" }))
     assert !a.chats[0].started && a.can_send(1)
 }

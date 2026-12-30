@@ -51,7 +51,7 @@ struct Reply {
     workspace: str = ""
     readOnly: bool = true
     diff: str = ""
-    chats: Vec<Resource> = []
+    chats: Option<Vec<Resource>> = .None
     terminals: Vec<Resource> = []
 }
 
@@ -115,7 +115,10 @@ fn App.can_start_terminal(mut a: App) -> bool {
 
 fn App.chat_access(a: App, chat: Chat) -> str {
     if chat.unavailable && a.connected { "Chat unavailable" }
-    else if chat.refreshing && a.connected { "Refreshing…" }
+    // A pre-decision snapshot can race the requested base. The relay sends
+    // that base before acknowledging the attach.
+    else if a.connected && (chat.refreshing || a.pending.find_index(|p| p.view == chat.id
+        && (p.op == "chat.attach" || p.op == "sessions.list")) is .Some(_)) { "Refreshing…" }
     else { a.connection_label() }
 }
 
@@ -175,8 +178,8 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
         if a.chat_access(a.chats[i]) != "" { return }
         if r.op == "chat.approve" {
             if a.pending.find_index(|p| p.view == view && p.op == "chat.approve") is .Some(_) { return }
-            let j = a.chats[i].approvals.find_index(|p| p.requestId == r.requestId) ?? return
-            let _ = a.chats[i].approvals.remove(j) ?? return
+            if a.chats[i].approvals.find_index(|p| p.requestId == r.requestId) is .None { return }
+            a.chats[i].hide_approval(r.requestId)
         }
     }
     a.seq += 1
@@ -184,6 +187,7 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
     if r.op != "terminal.input" && r.op != "terminal.resize" {
         let sent = match r.op {
             "chat.send" => r.text.clone()
+            "chat.approve" => r.requestId.clone()
             "file.write" => r.revision.clone()
             _ => ""
         }
@@ -207,6 +211,7 @@ fn App.disconnect(mut a: App, why: str) {
     if a.modal == .Paste { a.modal = .None; a.paste = "" }
     for chat in mut a.chats {
         chat.approvals = []
+        chat.answered = []
         chat.sequence = 0
         chat.full_only = false
         chat.refreshing = false
@@ -320,18 +325,35 @@ fn App.paste_term(mut a: App, id: u64, text: str) {
     a.term_action(id, move action)
 }
 
-priv fn App.restore_resources(mut a: App, r: Reply) {
+priv fn App.restore_resources(mut a: App, view: u64, r: Reply) {
+    // A missing list is not proof that the host never received a turn.
+    if !r.ok || r.error != "" || r.code != "" || r.chats is .None {
+        let why = if !r.ok && r.error != "" { r.error.clone() } else { "Invalid session list. Reconnect to refresh." }
+        if view == 0 { a.disconnect(why) }
+        else if a.chat(view) is .Some(i) { a.stream_error(i, why) }
+        return
+    }
+    let chats = r.chats ?? return
+    if view != 0 {
+        // A first turn may have created its thread before losing the reply.
+        // Reconcile just this handle without resubscribing unrelated views.
+        let i = a.chat(view) ?? return
+        let key = a.chats[i].key
+        if chats.find_index(|h| h.session == key) is .Some(_) { a.chats[i].started = true }
+        if a.chats[i].started { a.attach(view) }
+        return
+    }
     a.loading_resources = false
     // Reconcile by host handle before issuing any attach. Missing resources
     // stay visible with their previous draft or scrollback, never recreated.
     for chat in mut a.chats {
-        chat.unavailable = chat.started && r.chats.find_index(|h| h.session == chat.key) is .None
+        chat.unavailable = chat.started && chats.find_index(|h| h.session == chat.key) is .None
     }
     for term in mut a.terms {
         if (term.started && r.terminals.find_index(|h| h.session == term.key) is .None)
             || (!term.started && a.read_only) { term.ended = true }
     }
-    for h in r.chats {
+    for h in chats {
         let title = if h.title == "" { "Saved chat" } else { h.title.clone() }
         if a.chats.find_index(|c| c.key == h.session) is .Some(i) {
             let id = a.chats[i].id
@@ -415,6 +437,16 @@ fn App.receive(mut a: App, raw: str) {
     }
 }
 
+// These local refusals happen before dispatching a turn. A generic RPC
+// failure can arrive after the host has created the thread or sent the turn.
+priv fn refused_before_send(code: str) -> bool {
+    match code {
+        "read_only" | "wrong_project" | "invalid_session" | "invalid_text" | "empty_message"
+        | "busy" | "provider_unavailable" | "model_unavailable" => true
+        _ => false
+    }
+}
+
 priv fn App.reply(mut a: App, r: Reply) {
     let index = a.pending.find_index(|p| p.id == r.id) ?? {
         if !r.ok && r.error != "" { a.warning = r.error.clone() }
@@ -426,6 +458,12 @@ priv fn App.reply(mut a: App, r: Reply) {
         a.disconnect("The host replied for a different operation. Reconnect to refresh.")
         return
     }
+    if (p.op == "chat.send" || p.op == "chat.approve") && a.chat(id) is .Some(i)
+        && (r.session != a.chats[i].key || (r.ok && (r.error != "" || r.code != ""))) {
+        a.disconnect("Invalid chat response from the host. Reconnect to refresh.")
+        return
+    }
+    if p.op == "sessions.list" { a.restore_resources(id, r); return }
     if r.ok && (p.op == "file.read" || p.op == "file.write") && !valid_file_reply(p, r) {
         a.disconnect("Invalid file response from the host. Reconnect to refresh.")
         return
@@ -438,7 +476,6 @@ priv fn App.reply(mut a: App, r: Reply) {
         if a.window != p.window || a.sessions.active != a.search.origin || a.modal != .None { return }
     }
     if !r.ok {
-        if p.op == "sessions.list" { a.disconnect(r.error); return }
         if (p.op == "terminal.open" || p.op == "terminal.attach") && a.term(id) is .Some(i) {
             a.terms[i].refreshing = false
             a.terms[i].ended = true
@@ -466,11 +503,14 @@ priv fn App.reply(mut a: App, r: Reply) {
         }
         if p.op == "chat.send" && a.chat(id) is .Some(i) {
             a.chats[i].status = if r.code == "send_cancelled" { "idle" } else { "failed" }
-            a.detach_idle(id)
             a.checkpoint()
-            if r.code == "send_cancelled" { return }
+            if r.code == "send_cancelled" || refused_before_send(r.code) {
+                a.detach_idle(id)
+                if r.code == "send_cancelled" { return }
+            } else if a.chats[i].started { a.attach(id) }
+            else { a.issue(id, Request { op: "sessions.list" }) }
         }
-        if p.op == "chat.approve" || (p.op == "chat.send" && r.code == "timeout") { a.attach(id) }
+        if p.op == "chat.approve" { a.attach(id) }
         a.warning = if r.error != "" { r.error.clone() } else { "Could not complete ${p.op}" }
         return
     }
@@ -484,6 +524,7 @@ priv fn App.reply(mut a: App, r: Reply) {
                 a.stream_error(i, "The host sent no conversation snapshot. Reconnect to refresh.")
             }
         }
+        "chat.approve" => if a.chat(id) is .Some(i) { a.chats[i].answered.push(p.sent.clone()) }
         "chat.send" => if a.chat(id) is .Some(i) {
             a.chats[i].started = true
             if a.chats[i].draft.value == p.sent { a.chats[i].draft.set("") }
@@ -521,7 +562,6 @@ priv fn App.reply(mut a: App, r: Reply) {
             }
         }
         "chat.diff" => { if a.chat(id) is .Some(i) { a.chats[i].diff = r.diff.clone(); a.chats[i].diff_open = true } }
-        "sessions.list" => a.restore_resources(r)
         _ => {}
     }
 }

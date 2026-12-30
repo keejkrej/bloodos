@@ -43,6 +43,8 @@ Open the workspace menu to check the error, resolved checkout and access level. 
 
 The desktop refreshes the session list and each attached resource before allowing changes. A missing shell stays stopped. Verify the last command, prompt or approval with the host before retrying. A lost reply can mean the host already acted.
 
+If the first prompt times out, BloodOS keeps the draft and checks the host session list before enabling another send. If the thread exists, BloodOS reattaches to it. The desktop hides an answered approval even if an incoming update still lists it as pending. If the decision fails, BloodOS refreshes the thread to check which requests still need an answer.
+
 An interrupted save or an `operation_failed` error can leave the file changed on disk. The editor rereads the file before allowing another save. If the host saved your submitted text, later edits stay in your draft. If another writer changed the file, review both versions before saving. See [conflicts and recovery](../README.md#troubleshooting).
 
 ## State and trust

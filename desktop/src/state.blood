@@ -20,6 +20,7 @@ struct Chat {
     draft: ui.TextField = ui.TextField {}
     messages: Vec<Line> = []
     approvals: Vec<Approval> = []
+    answered: Vec<str> = []
     status: str = "idle"
     model: str = ""
     diff: str = ""

@@ -48,9 +48,11 @@ cp out/test-only/stand-in.mjs "$lab/bin/"
 if [[ "${1:-}" == --agent || "${1:-}" == --ssh ]]; then
     # Exercise MCP with the same pinned offline turn.
     cp host/test/agent.mjs "$lab/bin/"
-    sed -i -e '1i import { exercise } from "./agent.mjs"' \
-        -e '/^  tell("turn\/started"/i\  await exercise()' "$lab/bin/stand-in.mjs"
-    grep -q 'await exercise()' "$lab/bin/stand-in.mjs"
+    sed -i -e '1i import { exercise, respond } from "./agent.mjs"' \
+        -e '/^  const { id, method, params/i\  respond(JSON.parse(line))' \
+        -e '/^  tell("turn\/started"/i\  if (await exercise(send, tell, threadId, turnId, cwd)) return' "$lab/bin/stand-in.mjs"
+    grep -q 'await exercise(' "$lab/bin/stand-in.mjs"
+    grep -q 'respond(JSON.parse(line))' "$lab/bin/stand-in.mjs"
 fi
 for name in codex claude; do
     cat > "$lab/bin/$name" <<'PROVIDER'

@@ -3,7 +3,7 @@ namespace desktop
 priv fn relay_fixture() -> App {
     let a = App { project: "/alias", host: "devbox", remote: true, prefix: "view" }
     a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: false }))
-    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: .Some([]) }))
     a.out = []
     a
 }
@@ -47,7 +47,7 @@ test "read only reconnect retains local edits but cannot start commands or reuse
     assert a.chats[0].approvals.is_empty()
     a.connection_error = ""
     a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: true }))
-    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, terminals: [Resource { session: "view-3" }] }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: .Some([]), terminals: [Resource { session: "view-3" }] }))
     assert a.out.len() == 2 && a.out[1].contains("file.read")
     refreshed(mut a, "world", "r1")
     a.out = []
@@ -78,13 +78,14 @@ test "missing terminal handles stay ended, known PTYs and chats wait for fresh s
     a.term_action(1, .Send { data: "no" })
     assert a.out.len() == 1
     a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true,
-        chats: [Resource { session: "view-3", title: "From host" }], terminals: [Resource { session: "view-1" }] }))
+        chats: .Some([Resource { session: "view-3", title: "From host" }]), terminals: [Resource { session: "view-1" }] }))
     assert a.terms[1].ended && a.terms[0].refreshing && a.chats[0].refreshing && a.title(3) == "From host"
     a.term_action(1, .Send { data: "no" })
     a.send_chat(3)
     assert a.out.len() == 3 && a.out[1].contains("terminal.attach") && a.out[2].contains("chat.attach")
     a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true }))
     a.receive(std.json.encode(Reply { event: "chat.state", session: "view-3", status: "idle" }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.attach", ok: true }))
     assert a.out.len() == 3 && a.chats[0].draft.value == "do not replay"
     a.term_action(1, .Send { data: "yes" })
     a.send_chat(3)
@@ -109,7 +110,7 @@ priv fn check_uncertain_save(contradictory: bool) {
     assert !a.recovery.quitting && a.files[0].after_save == .Stay && a.files[0].buffer.dirty
     a.connection_error = ""
     a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: false }))
-    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: .Some([]) }))
     assert !a.can_write(1) && a.files[0].refreshing
     refreshed(mut a, "hello world", "r2")
     assert a.files[0].buffer.revision == "r2" && desktop.editor.can_save(a.files[0].buffer)
@@ -135,7 +136,7 @@ test "a missing read payload cannot confirm a recovered deletion as an empty fil
     assert !a.connected && a.files[0].buffer.dirty && a.files[0].buffer.revision == "r1"
     a.connection_error = ""
     a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: false }))
-    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: .Some([]) }))
     refreshed(mut a, "", "r2")
     assert a.connected && !a.files[0].buffer.dirty && a.files[0].buffer.revision == "r2"
     assert a.out.len() == 2 && a.out[1].contains("file.read")

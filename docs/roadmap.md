@@ -12,6 +12,10 @@ The preview includes [device checkpoints](../README.md#recovery-and-privacy), re
 
 The loopback SSH test withheld two successful save replies. Reconnecting preserved later edits in the first case and kept both versions for review after a competing write in the second. Neither save was replayed.
 
+The test also withheld the acknowledgements for a new chat's first prompt and the user's **Deny** decision. Both reconnects restored the same thread and preserved the draft. The first showed the pending approval and the second showed the completed turn. The relay and offline provider each recorded one prompt and one decision for this turn.
+
+Terminal still needs a lost command reply test over SSH. Also attach two clients to one shell and check that each cursor position query gets exactly one answer, including after the first responder detaches. Code inspection found that the relay forwards generated answers as ordinary input. The pinned host uses `reply: true` to select one responder.
+
 | Outcome | Acceptance check |
 | --- | --- |
 | Recover the last device checkpoint | Put a draft and a dirty file in separate windows. Hide one workspace, kill the client and reopen the same checkout. Check the original session IDs, layout and drafts. Repeat with another host, a second launch and a damaged checkpoint. Keep recovery data private to the device and isolate each host and checkout. |

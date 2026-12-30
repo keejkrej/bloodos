@@ -111,25 +111,48 @@ def devbox(log, preview, keys):
     requested = base64.urlsafe_b64encode(os.fsencode(ui.PROJECT)).decode().rstrip("=")
     encoded = base64.urlsafe_b64encode(os.fsencode(CHECKOUT)).decode().rstrip("=")
     command = f"exec node ~/.local/share/bloodos/host/client.mjs --remote-root {requested}"
-    # Count attempted writes across connections, including rejected replays.
+    # Count attempted mutations across connections, including rejected replays.
     # The relay emits each complete JSON reply in one stdout.write call.
     (DEV / "observe.mjs").write_text("""
-import { appendFileSync, existsSync, renameSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { createInterface } from "node:readline"
 
+let muted
 createInterface({ input: process.stdin }).on("line", line => {
-    const { op, query, path } = JSON.parse(line)
+    const { op, query, path, session } = JSON.parse(line)
     if (op === "file.searchContents" && query === "oregano") writeFileSync("searched", "")
     if (op === "file.read" && path === "remote.txt") writeFileSync("read", "")
     if (op === "file.write") appendFileSync("writes", "w")
+    if (op === "chat.send" || op === "chat.approve") {
+        appendFileSync("chat-attempts", op === "chat.send" ? "s" : "a")
+        if (existsSync("hold-" + op)) {
+            muted = session
+            if (op === "chat.send") writeFileSync("thread", session, { flag: "wx" })
+        }
+    }
 })
 const send = process.stdout.write.bind(process.stdout)
 process.stdout.write = (line, ...args) => {
-    if (existsSync("hold")) {
-        const { op, path, ok } = JSON.parse(line)
-        if (op === "file.write" && path === "remote.txt" && ok) {
-            renameSync("hold", "held")
+    const { op, path, ok, session, event, approvals, messages, status } = JSON.parse(line)
+    if (op === "file.write" && path === "remote.txt" && ok && existsSync("hold")) {
+        renameSync("hold", "held")
+        return true
+    }
+    // Hide the stream as well as the receipt until a fresh SSH connection.
+    if (muted && session === muted && ok && (op === "chat.send" || op === "chat.approve") && existsSync("hold-" + op)) {
+        renameSync("hold-" + op, "held-" + op)
+        return true
+    }
+    if ((event === "chat.state" || event === "chat.delta") && existsSync("thread") && session === readFileSync("thread", "utf8")) {
+        if (session === muted) {
+            if (approvals.length === 1) writeFileSync("approval-issued", "")
+            if (status === "idle" && !approvals.length && existsSync("decisions")) writeFileSync("turn-ended", "")
             return true
+        }
+        if (event === "chat.state") {
+            if (approvals.length === 1) writeFileSync("pending", "")
+            if (!approvals.length && status === "idle" && messages.map(m => m.role).join() === "user,assistant")
+                writeFileSync("resolved", "")
         }
     }
     return send(line, ...args)
@@ -196,7 +219,8 @@ def check_persistence(log):
     assert rows and rows[0].get("workspace") == str(CHECKOUT), "Remote checkout not confirmed"
     assert rows[1]["event"] == "agent.forward" and rows[1]["localPort"] != rows[1]["remotePort"]
     assert rows[1]["remotePort"] == int(os.environ["BLOODOS_FORWARD_PORT"])
-    assert len(rows[2]["chats"]) == 1 and rows[2]["chats"][0]["session"]
+    assert len(rows[2]["chats"]) == 2
+    assert (DEV / "thread").read_text() in {c["session"] for c in rows[2]["chats"]}
     assert any((DEV / "state").glob("workspaces/*/userdata/server-runtime.json"))
     assert not any(ui.STATE.glob("workspaces/*/userdata/server-runtime.json"))
     print("PASS fresh OpenSSH connection recovered the remote chat, service state only on devbox")
@@ -292,6 +316,48 @@ def interrupted_saves(app, w, connection):
     return connection
 
 
+def interrupted_chat(app, w, connection):
+    def reconnect(connection, marker):
+        disconnect(app, w, connection)
+        ui.command("Reconnect workspace")
+        ui.wait("reattached " + marker + " chat", lambda: (DEV / marker).exists() and recovery.online(w))
+        return ui.wait("replacement SSH connection", lambda: transport(app.pid))
+
+    def approval_visible():
+        # Sample inside the blue Allow once button, away from its text.
+        r, _, b = ui.screen(w).getpixel((988, 630))
+        return b > r + 100
+
+    (DEV / "ssh-approval").touch()
+    (DEV / "hold-chat.send").touch()
+    prompt = "Check approval recovery"
+    recovery.new_draft(prompt)
+    ui.key("Return")
+    ui.wait("withheld prompt receipt", (DEV / "held-chat.send").exists)
+    ui.wait("host approval issued", (DEV / "approval-issued").exists)
+    connection = reconnect(connection, "pending")
+    ui.wait("approval controls restored", approval_visible)
+    recovery.copy_all(prompt)
+    ui.evidence(w, "07-pending")
+    (DEV / "hold-chat.approve").touch()
+    ui.x("mousemove", "--window", w, 940, 640, "click", 1)  # Deny
+    ui.wait("withheld decision receipt", (DEV / "held-chat.approve").exists)
+    ui.wait("provider received decision", (DEV / "decisions").exists)
+    ui.wait("offline turn completed on host", (DEV / "turn-ended").exists)
+    connection = reconnect(connection, "resolved")
+    recovery.copy_all(prompt)
+    # The clipboard still holds the prompt. Only a restored assistant row
+    # offers Copy reply here, so require a fresh copy from the desktop.
+    ui.wait("Copy reply icon", lambda: ui.screen(w).crop((372, 164, 390, 183)).getextrema()[0][1] > 100)
+    ui.x("mousemove", "--window", w, 380, 173, "click", 1)
+    ui.wait("restored assistant reply", lambda:
+            sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3) == b"Approval declined. No command ran.")
+    assert not approval_visible(), "Resolved approval shown again"
+    ui.evidence(w, "08-resolved")
+    print("PASS lost SSH prompt and approval replies, reattached same chat, draft retained")
+    return connection[0]
+
+
 def desktop(app):
     w = ui.wait("BloodOS", lambda: next(iter(ui.windows()), None))
     ui.focus(w)
@@ -354,7 +420,7 @@ def desktop(app):
     ui.wait("offline provider finished on devbox", lambda: "The stand-in ran its command (one two)." in
             (DEV / "stand-in.log").read_text())
     print("PASS granted WebKit preview via OpenSSH, disconnect, no replay, explicit reopen")
-    return other
+    return interrupted_chat(app, w, (other, mapped))
 
 
 with ui.workspace(Preview) as (log, port), authorization_dir() as keys, devbox(log, port, keys):
@@ -363,4 +429,6 @@ with ui.workspace(Preview) as (log, port), authorization_dir() as keys, devbox(l
     ui.wait("desktop SSH teardown", lambda: not Path(f"/proc/{client}/exe").exists(), timeout=5)
     check_persistence(log)
     assert (DEV / "writes").read_text() == "www", "Unexpected write after conflict resolution"
+    assert (DEV / "chat-attempts").read_text() == "ssa", "Unexpected prompt or decision replay"
+    assert (DEV / "turns").read_text() == "t" and (DEV / "decisions").read_text() == "d"
 print("PASS private SSH daemon, desktop transport, remote service and public key cleaned up")
