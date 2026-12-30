@@ -143,6 +143,34 @@ finish() {
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { createInterface } from "node:readline"
 
+// Drop only the live PTY stream. Keep SSH, the service and the shell alive.
+// On Retry, allow the relay to acknowledge attach but delay the snapshot.
+function afterMarker(file, run) {
+    const timer = setInterval(() => {
+        if (!existsSync(file)) return
+        clearInterval(timer)
+        run()
+    }, 25)
+    timer.unref()
+}
+globalThis.WebSocket = class extends WebSocket {
+    send(line) {
+        const { tag, id } = JSON.parse(line)
+        if (tag === "terminal.attach" && existsSync("held-input")) {
+            if (existsSync("fail-stream")) {
+                afterMarker("resume-stream", () => super.send(line))
+                return
+            }
+            afterMarker("fail-stream", () => {
+                super.send(JSON.stringify({ _tag: "Interrupt", requestId: id }))
+                const exit = { _tag: "Exit", requestId: id, exit: { _tag: "Failure", cause: [] } }
+                this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(exit) }))
+            })
+        }
+        super.send(line)
+    }
+}
+
 let muted, heldInput
 createInterface({ input: process.stdin }).on("line", line => {
     const { op, query, path, session, id, data, reply } = JSON.parse(line)
@@ -178,6 +206,10 @@ process.stdout.write = (line, ...args) => {
     }
     if (event === "terminal.output" && reset && session === readFileSync("shell", "utf8"))
         appendFileSync("snapshots", "s")
+    if (event === "terminal.error" && session === readFileSync("shell", "utf8"))
+        writeFileSync("stream-error", "")
+    if (op === "terminal.attach" && ok && existsSync("fail-stream"))
+        writeFileSync("retry-ack", "")
     if (op === "sessions.list" && ok && existsSync("shell") && !terminals.length)
         writeFileSync("stopped", "")
     if (op === "file.write" && path === "remote.txt" && ok && existsSync("hold")) {
@@ -434,6 +466,28 @@ def interrupted_terminal(app, w, connection):
     assert (DEV / "submissions").read_text() == "s"
     ui.evidence(w, "09-reattached")
 
+    def retry_visible():
+        image = ui.screen(w)
+        return image.getpixel((1173, 74)) != image.getpixel((1189, 74))
+
+    (DEV / "fail-stream").touch()
+    ui.wait("terminal error and Retry", lambda: (DEV / "stream-error").exists() and retry_visible())
+    assert recovery.online(w) and painted((70, 90, 160)), "Lost workspace or terminal history"
+    key = (DEV / "shell").read_text()
+    recovery.checkpoint("recoverable shell", lambda tabs:
+                        any(t.get("key") == key and t["started"] and not t["ended"] for t in tabs))
+    ui.evidence(w, "09-unavailable")
+    ui.type_text("blocked")
+    ui.x("mousemove", "--window", w, 1145, 74, "click", 1)
+    ui.wait("retry acknowledged before snapshot", lambda: (DEV / "retry-ack").exists() and not retry_visible())
+    ui.type_text("waiting")
+    (DEV / "resume-stream").touch()
+    # The Ready marker returns to its first row only after the banner clears.
+    ui.wait("resumed same PTY", lambda:
+            (DEV / "snapshots").read_text() == "sss" and ui.screen(w).getpixel((265, 74)) == COLOR)
+    assert transport(app.pid) == connection, "Retry replaced SSH connection"
+    ui.evidence(w, "09-resumed")
+
     ui.type_text("finish")
     ui.key("Return")
     second = CHECKOUT / "second"
@@ -444,14 +498,13 @@ def interrupted_terminal(app, w, connection):
     ui.wait("shell exited offline", lambda: not Path(f"/proc/{shell}").exists())
     connection = reconnect()
     ui.wait("stopped shell absent on host", (DEV / "stopped").exists)
-    key = (DEV / "shell").read_text()
     recovery.checkpoint("stopped shell in desktop", lambda tabs:
                         any(t.get("key") == key and t["ended"] for t in tabs))
     ui.type_text("probe")
     ui.key("Return")
     ui.evidence(w, "10-stopped")
     assert recovery.online(w) and transport(app.pid) == connection, "Stopped shell lost its SSH connection"
-    print("PASS lost SSH command reply, same PTY and PID, no replay, stopped shell stays stopped")
+    print("PASS lost SSH command reply, interrupted stream, Retry on same PTY and PID, no replay, stopped shell stays stopped")
     return connection[0]
 
 
@@ -526,7 +579,7 @@ with ui.workspace(Preview) as (log, port), authorization_dir() as keys, devbox(l
         client = desktop(app)
     ui.wait("desktop SSH teardown", lambda: not Path(f"/proc/{client}/exe").exists(), timeout=5)
     check_persistence(log)
-    assert (DEV / "shell-attempts").read_text() == "oa" and (DEV / "snapshots").read_text() == "ss"
+    assert (DEV / "shell-attempts").read_text() == "oaa" and (DEV / "snapshots").read_text() == "sss"
     assert (DEV / "submissions").read_text() == "ss" and (DEV / "keys").stat().st_size == len("probe\rfinish\r")
     assert (DEV / "writes").read_text() == "www", "Unexpected write after conflict resolution"
     assert (DEV / "chat-attempts").read_text() == "ssa", "Unexpected prompt or decision replay"

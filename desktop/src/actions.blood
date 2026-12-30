@@ -63,6 +63,7 @@ fn App.close(mut a: App, id: u64, discard: bool) {
     a.detach_idle(id)
     if a.term(id) is .Some(i) && a.terms[i].started && !a.terms[i].ended && a.connected && !a.read_only && !a.loading_resources {
         let key = a.terms[i].key.clone()
+        a.drop_stream(i, false)
         a.issue(id, Request { op: "terminal.detach", session: key })
     }
     if a.file(id) is .Some(i) {
@@ -152,9 +153,16 @@ fn App.act(mut a: App, job: Job, mut cmds: ui.Cmds<Msg>) {
         .MoveWindow(win) => a.move_window(a.target, win)
         .Workspace(win) => a.switch_workspace(win)
         .Close(id) => a.close(id, false)
+        .RetryTerminal(id) => {
+            let i = a.term(id) ?? return
+            let row = desktop.sessions.row_index(a.sessions, id) ?? return
+            if !a.sessions.rows[row].open || !a.terms[i].started || a.terms[i].stream != 0 { return }
+            a.visit(id)
+            a.attach(id)
+        }
         .End(id) => {
             let i = a.term(id) ?? return
-            if !a.connected || a.read_only || a.loading_resources || a.terms[i].refreshing || a.terms[i].ended { return }
+            if !a.term_active(i) { return }
             let key = a.terms[i].key.clone()
             a.issue(id, Request { op: "terminal.close", session: key })
         }

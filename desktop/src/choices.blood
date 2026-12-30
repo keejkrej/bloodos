@@ -74,7 +74,7 @@ fn App.choices(a: App) -> Vec<Choice> {
                 if win != a.window { items.push(Choice { title: "Move to ${window_title(win)}", icon: "group", job: .MoveWindow(win) }) }
             }
             items.push(Choice { title: "Close session", icon: "x", job: .Close(target) })
-            if a.term(target) is .Some(i) && !a.terms[i].ended && !a.terms[i].refreshing && a.connection_label() == "" {
+            if a.term(target) is .Some(i) && a.term_active(i) {
                 items.push(Choice { title: "End terminal process", icon: "stop", job: .End(target) })
             }
         }

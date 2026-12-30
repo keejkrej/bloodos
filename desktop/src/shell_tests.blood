@@ -67,7 +67,7 @@ test "terminal opens once on connection, reattaches to the current grid and neve
     assert r.op == "terminal.attach" && r.cols == cols && r.rows == rows
     a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true }))
     a.issue(1, Request { op: "terminal.close", session: "view-1" })
-    a.receive("{\"id\":5,\"op\":\"terminal.close\",\"ok\":true}")
+    a.receive("{\"id\":5,\"op\":\"terminal.close\",\"session\":\"view-1\",\"ok\":true}")
     assert a.terms[0].ended
     a.disconnect("test")
     a.connection_error = ""

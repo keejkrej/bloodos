@@ -64,6 +64,8 @@ struct Term {
     pane: desktop.terminal.Pane
     started: bool = false
     ended: bool = false
+    // The open/attach request ID, or zero when no viewer is subscribed.
+    stream: u64 = 0
     refreshing: bool = false
     resize_due: bool = false
 }
@@ -84,6 +86,7 @@ enum Job {
     Tile { id: u64, stacked: bool }
     Close(u64)
     End(u64)
+    RetryTerminal(u64)
     Group
     Quit
     Sidebar

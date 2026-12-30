@@ -18,7 +18,7 @@ With the acknowledgement for the terminal's Return key withheld, the command fin
 
 In the [host test](../host/test/run.mjs), two clients answered a cursor position query from the same PTY. The shell received one generated answer and ordinary input from both clients, including pasted bytes identical to the answer. After the first responder detached, the remaining client answered the next query.
 
-The [relay](../host/client.mjs) still reports a terminal subscription error as an exit, and the desktop marks a failed attach as stopped. Inject these failures with a live shell and distinguish a lost subscription from a confirmed exit before retrying attachment.
+The [loopback test](../host/test/ssh.py) interrupted one terminal subscription while SSH stayed connected. **Retry** reattached to the same shell PID and restored the display. The shell received no keystrokes typed during the interruption or between the attach acknowledgement and the fresh snapshot. Repeat this [recovery check](../host/README.md#reconnect-after-a-failure) on a real devbox with another session active.
 
 | Outcome | Acceptance check |
 | --- | --- |

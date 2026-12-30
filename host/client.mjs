@@ -259,15 +259,30 @@ async function serve(workspace) {
             case "terminal.attach": {
                 terms.get(session)?.()
                 if (op === "terminal.open") await call("terminal.open", { ...at, ...size, cwd: root })
-                const exit = () => { terms.get(session)?.(); emit({ event: "terminal.exit", session }) }
+                const stream = r.id
+                const stop = (event, error) => {
+                    if (terms.get(session) !== stop) return
+                    terms.delete(session)
+                    cancel()
+                    if (event) emit({ event, session, stream, error })
+                }
+                // The subscription can finish even when the shell is still running.
+                const lost = () => stop("terminal.error", "Terminal connection interrupted. Retry to reattach.")
                 // No cwd on resume. A missing or exited PTY must never launch a replacement shell.
                 const cancel = subscribe("terminal.attach", { ...at, ...size, resume: true, maxHistoryBytes }, v => {
-                    if (v.type === "exited" || v.type === "closed") return exit()
-                    if (v.snapshot || v.data != null) emit({ event: "terminal.output", session,
+                    // A batch can still contain chunks after cancellation.
+                    if (terms.get(session) !== stop) return
+                    if (v.type === "exited" || v.type === "closed") return stop("terminal.exit")
+                    // BloodCode emits these only when PTY startup failed. Unlike
+                    // an RPC failure there is then no live process to reattach.
+                    if (v.type === "error" || (v.snapshot?.status === "error" && v.snapshot.pid === null))
+                        return stop("terminal.exit", "The host could not start the shell.")
+                    if (v.snapshot && !["running", "exited"].includes(v.snapshot.status)) return lost()
+                    if (v.snapshot || v.data != null) emit({ event: "terminal.output", session, stream,
                         data: v.snapshot?.history ?? v.data, reset: !!v.snapshot })
-                    if (v.snapshot?.status === "exited") exit()
-                }, exit)
-                terms.set(session, () => { cancel(); terms.delete(session) })
+                    if (v.snapshot?.status === "exited") stop("terminal.exit")
+                }, lost)
+                terms.set(session, stop)
                 return
             }
             case "terminal.resize":
@@ -279,7 +294,7 @@ async function serve(workspace) {
                 return
             case "terminal.close":
                 await call("terminal.close", at)
-                if (terms.has(session)) { terms.get(session)(); emit({ event: "terminal.exit", session }) }
+                terms.get(session)?.("terminal.exit")
                 return
             case "terminal.detach":
                 terms.get(session)?.()

@@ -27,6 +27,7 @@ struct Resource { session: str, title: str = "" }
 struct Reply {
     id: u64 = 0
     event: str = ""
+    stream: u64 = 0
     op: str = ""
     session: str = ""
     ok: bool = false
@@ -170,10 +171,6 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
         a.files[i].refreshing = true
         desktop.editor.revoke(mut a.files[i].buffer)
     }
-    if (r.op == "terminal.attach" || r.op == "terminal.open") && a.term(view) is .Some(i) {
-        a.terms[i].refreshing = true
-        a.terms[i].resize_due = false
-    }
     if r.op == "chat.stop" || r.op == "chat.approve" {
         let i = a.chat(view) ?? return
         if a.chat_access(a.chats[i]) != "" { return }
@@ -185,6 +182,11 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
     }
     a.seq += 1
     r.id = a.seq
+    if (r.op == "terminal.attach" || r.op == "terminal.open") && a.term(view) is .Some(i) {
+        a.terms[i].stream = r.id
+        a.terms[i].refreshing = true
+        a.terms[i].resize_due = false
+    }
     if r.op != "terminal.input" && r.op != "terminal.resize" {
         let sent = match r.op {
             "chat.send" => r.text.clone()
@@ -219,6 +221,7 @@ fn App.disconnect(mut a: App, why: str) {
         if chat.status == "running" { chat.status = "failed" }
     }
     for term in mut a.terms {
+        term.stream = 0
         term.refreshing = false
         // An open requested during a failed handshake must not be replayed.
         if !term.started { term.ended = true }
@@ -291,10 +294,36 @@ priv fn App.open_file(mut a: App, id: u64, r: Reply, jump: Option<SearchHit>) {
     a.want_focus = true
 }
 
+fn App.term_active(a: App, i: u64) -> bool {
+    let id = a.terms[i].id
+    let stream = a.terms[i].stream
+    a.connected && !a.loading_resources && !a.read_only && stream != 0
+        && !a.terms[i].refreshing && !a.terms[i].ended
+        && !a.pending.any(|p| p.view == id && p.op == "terminal.close" && p.id > stream)
+}
+
+// Losing the subscription leaves the shell handle and scrollback intact.
+// Only an explicit exit, confirmed close or missing host handle means ended.
+fn App.drop_stream(mut a: App, i: u64, ended: bool) {
+    let id = a.terms[i].id
+    a.terms[i].stream = 0
+    a.terms[i].refreshing = false
+    a.terms[i].resize_due = false
+    if a.modal == .Paste && a.target == id {
+        a.modal = .None
+        a.paste = ""
+        a.want_focus = true
+    }
+    a.effects.retain(|fx| !(fx is .Paste { id: dest, terminal } && terminal && dest == id))
+    if ended {
+        a.terms[i].ended = true
+        a.checkpoint()
+    }
+}
+
 fn App.term_action(mut a: App, id: u64, move action: desktop.terminal.Action, reply: bool = false) {
     let i = a.term(id) ?? return
-    let active = a.connected && !a.loading_resources && !a.read_only && a.terms[i].started
-        && !a.terms[i].refreshing && !a.terms[i].ended
+    let active = a.term_active(i)
     match action {
         .None => {}
         .Send { data } => {
@@ -402,15 +431,19 @@ fn App.receive(mut a: App, raw: str) {
             a.issue(0, Request { op: "sessions.list" })
         }
         "disconnected" => a.disconnect(r.error)
-        "terminal.output" | "terminal.exit" => {
+        "terminal.output" | "terminal.exit" | "terminal.error" => {
             let i = a.terms.find_index(|t| t.key == r.session) ?? return
-            if r.event == "terminal.exit" {
-                a.terms[i].ended = true
-                a.terms[i].refreshing = false
-                a.checkpoint()
+            let stream = a.terms[i].stream
+            // Legacy relays omit stream. A tagged late frame belongs only
+            // to its original subscription, even if the same tab reopened.
+            if stream == 0 || (r.stream != 0 && r.stream != stream) { return }
+            if r.event != "terminal.output" {
+                a.drop_stream(i, r.event == "terminal.exit")
+                if r.event == "terminal.exit" && r.error != "" { a.warning = r.error.clone() }
                 return
             }
             if a.read_only || a.loading_resources || a.terms[i].ended { return }
+            if !r.reset && a.terms[i].refreshing { return }
             if r.reset {
                 a.terms[i].refreshing = false
                 // fit() may have measured the newly mounted pane while we
@@ -468,6 +501,17 @@ priv fn App.reply(mut a: App, r: Reply) {
         return
     }
     if p.op == "sessions.list" { a.restore_resources(id, r); return }
+    if p.op == "terminal.open" || p.op == "terminal.attach" || p.op == "terminal.close" {
+        let i = a.term(id) ?? return
+        // A reattach issued after End has its own authoritative snapshot or
+        // exit event. A delayed response must not invalidate that viewer.
+        let stream = a.terms[i].stream
+        if p.id < stream || (p.op != "terminal.close" && p.id != stream) { return }
+        let confirmed = r.ok && r.session == a.terms[i].key && r.error == "" && r.code == ""
+        // A successful attach only schedules a subscription. Wait for reset.
+        if !confirmed || p.op == "terminal.close" { a.drop_stream(i, confirmed) }
+        return
+    }
     if r.ok && (p.op == "file.read" || p.op == "file.write") && !valid_file_reply(p, r) {
         a.disconnect("Invalid file response from the host. Reconnect to refresh.")
         return
@@ -480,10 +524,6 @@ priv fn App.reply(mut a: App, r: Reply) {
         if a.window != p.window || a.sessions.active != a.search.origin || a.modal != .None { return }
     }
     if !r.ok {
-        if (p.op == "terminal.open" || p.op == "terminal.attach") && a.term(id) is .Some(i) {
-            a.terms[i].refreshing = false
-            a.terms[i].ended = true
-        }
         if p.op == "file.read" && a.file(id) is .Some(i) {
             a.files[i].refreshing = false
             a.files[i].unavailable = true
@@ -518,9 +558,8 @@ priv fn App.reply(mut a: App, r: Reply) {
         a.warning = if r.error != "" { r.error.clone() } else { "Could not complete ${p.op}" }
         return
     }
-    if p.op == "file.read" || p.op == "file.write" || p.op == "chat.send" || p.op == "terminal.close" { a.checkpoint() }
+    if p.op == "file.read" || p.op == "file.write" || p.op == "chat.send" { a.checkpoint() }
     match p.op {
-        "terminal.close" => { if a.term(id) is .Some(i) { a.terms[i].ended = true } }
         "chat.attach" => {
             // Both the legacy and current relay send the base before the ACK.
             if a.chat(id) is .Some(i) && a.chats[i].refreshing && !a.chats[i].detached

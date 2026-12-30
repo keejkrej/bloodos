@@ -16,12 +16,15 @@ fn pane(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
                 desktop.editor.draw_in(a.files[i].buffer, mut v, a.dark, b.w, b.h, a.file_access(a.files[i]))
             }
         } else if a.term(id) is .Some(i) {
-            if a.terms[i].ended || !a.connected || a.read_only || a.loading_resources || a.terms[i].refreshing {
+            let unavailable = a.terms[i].stream == 0 && !a.terms[i].ended
+            if a.terms[i].ended || unavailable || !a.connected || a.read_only || a.loading_resources || a.terms[i].refreshing {
                 v.row("ended", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
                     let state = a.connection_label()
-                    let reason = if state != "" { state } else if a.terms[i].ended { "Process ended or unavailable" } else { "Attaching…" }
+                    let reason = if state != "" { state } else if a.terms[i].ended { "Process ended" }
+                        else if unavailable { "Terminal unavailable" } else { "Attaching…" }
                     label(mut v, "text", reason, t.muted, 13.0, true)
                     if !a.connected && a.host_fd < 0 { button(mut v, "retry", "Reconnect", 96.0, t, .Do(.Reconnect)) }
+                    else if unavailable && state == "" { button(mut v, "retry", "Retry", 70.0, t, .Do(.RetryTerminal(id))) }
                     else if a.terms[i].ended && a.connected && !a.read_only { button(mut v, "new", "New terminal", 110.0, t, .Do(.Start(.Terminal))) }
                 }
             }

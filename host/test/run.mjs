@@ -32,8 +32,9 @@ Object.assign(process.env, {
 const home = serviceHome(root)
 const runtime = () => JSON.parse(readFileSync(join(home, "userdata/server-runtime.json"), "utf8"))
 const clients = new Set()
-function client(readOnly = false) {
-    const child = spawn(process.execPath, [join(out, "host/client.mjs"), "--workspace", root, ...(readOnly ? ["--read-only"] : [])],
+function client(readOnly = false, preload) {
+    const child = spawn(process.execPath, [...(preload ? ["--import", preload] : []),
+        join(out, "host/client.mjs"), "--workspace", root, ...(readOnly ? ["--read-only"] : [])],
         { cwd: root, stdio: ["pipe", "pipe", "inherit"] })
     clients.add(child)
     child.on("exit", () => clients.delete(child))
@@ -59,6 +60,77 @@ function client(readOnly = false) {
         return msg
     }
     return { rpc, take, async close() { child.stdin.end(); await once(child, "exit") } }
+}
+
+async function checkTerminalInterruption() {
+    // Interrupt a real viewer on resize without killing the PTY or the relay.
+    // Reject one retry. Separate synthetic handles model failed PTY launches.
+    const shim = join(temp, "interrupt.mjs")
+    writeFileSync(shim, `
+globalThis.WebSocket = class extends WebSocket {
+    send(data) {
+        const { tag, id, payload } = JSON.parse(data)
+        const emit = frame => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) }))
+        if (tag === "terminal.attach") {
+            if (payload.terminalId.startsWith("failed-")) {
+                const error = "No usable shell was found."
+                const failed = payload.terminalId === "failed-launch" ? { type: "error", message: error }
+                    : { type: "snapshot", snapshot: { status: "error", pid: null, history: "", error } }
+                // Later values in this same batch must be ignored after cancellation.
+                setImmediate(() => emit({ _tag: "Chunk", requestId: id, values: [
+                    failed, { type: "snapshot", snapshot: { status: "running", history: "stale" } },
+                ] }))
+                return
+            }
+            if (this.interrupted) {
+                this.interrupted = false
+                setImmediate(() => emit({ _tag: "Exit", requestId: id, exit: { _tag: "Failure", cause: [] } }))
+                return
+            }
+            this.viewer = id
+        } else if (tag === "terminal.resize") {
+            super.send(JSON.stringify({ _tag: "Interrupt", requestId: this.viewer }))
+            emit({ _tag: "Exit", requestId: this.viewer, exit: { _tag: "Success" } })
+            this.interrupted = true
+        }
+        super.send(data)
+    }
+}
+`)
+    const c = client(false, shim)
+    await c.take(m => m.event === "ready")
+    const term = { session: "interrupted" }
+    const ended = () => c.take(m => m.event === "terminal.error" || m.event === "terminal.exit")
+    const opened = await c.rpc("terminal.open", term)
+    await c.take(m => m.event === "terminal.output" && m.reset)
+    await c.rpc("terminal.input", { ...term, data: "x=321; echo live-$x\r" })
+    await c.take(m => m.event === "terminal.output" && m.data.includes("live-321"))
+    await c.rpc("terminal.resize", term)
+    const lost = await ended()
+    assert.equal(lost.event, "terminal.error")
+    assert.equal(lost.stream, opened.id)
+    assert.equal(lost.session, term.session)
+    await c.rpc("terminal.input", { ...term, data: "exit\r" }, "detached")
+    const failed = await c.rpc("terminal.attach", term)
+    const refusal = await ended()
+    assert.equal(refusal.event, "terminal.error")
+    assert.equal(refusal.stream, failed.id)
+    await c.rpc("terminal.resize", term, "detached")
+    for (const session of ["failed-launch", "failed-snapshot"]) {
+        const { id } = await c.rpc("terminal.attach", { session })
+        assert.deepEqual(await ended(), { event: "terminal.exit", session, stream: id,
+            error: "The host could not start the shell." })
+    }
+    assert.ok((await c.rpc("sessions.list")).terminals.some(t => t.session === term.session))
+    const resumed = await c.rpc("terminal.attach", term)
+    const reset = await c.take(m => m.event === "terminal.output" && m.reset)
+    assert.equal(reset.stream, resumed.id)
+    assert.match(reset.data, /live-321/)
+    await c.rpc("terminal.input", { ...term, data: "echo resumed-$x; exit\r" })
+    await c.take(m => m.event === "terminal.output" && m.data.includes("resumed-321"))
+    assert.deepEqual(await ended(), { event: "terminal.exit", session: term.session, stream: resumed.id })
+    await c.close()
+    console.log("ok   interrupted PTY stream, rejected retry, failed launch and explicit exit")
 }
 
 async function checkTerminalReplies(first) {
@@ -239,6 +311,7 @@ exec node "$(dirname "$0")/fixture.mjs" ${name} "$@"
     assert.deepEqual((await c.rpc("sessions.list")).terminals, [])
     console.log("ok   live PTY, disconnect, history, resume, exit and explicit close")
     await checkTerminalReplies(c)
+    await checkTerminalInterruption()
 
     const chat = { session: "fixture" }
     await c.rpc("chat.send", { ...chat, text: "Offline test" })

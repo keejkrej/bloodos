@@ -241,3 +241,113 @@ test "a slow failed restore and retry never discard the draft or synthesize an e
     refreshed(mut a, "host text", "r1")
     assert desktop.editor.text(a.files[0].buffer) == "host text" && !a.files[0].buffer.dirty
 }
+
+test "terminal subscription loss cancels pending paste and blocks input without ending the shell" {
+    let a = relay_fixture()
+    a.start(.Terminal)
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true, data: "still running" }))
+    a.term_action(1, .Paste)
+    assert a.effects.len() == 1
+    a.target = 1
+    a.paste = "unsafe"
+    a.show(.Paste)
+    a.receive(std.json.encode(Reply { event: "terminal.error", session: "view-1" }))
+    assert a.modal == .None && a.paste == "" && !a.terms[0].ended
+    a.term_action(1, .Send { data: "blocked" })
+    a.term_action(1, .Resize { cols: 200, rows: 60 })
+    a.term_action(1, .Paste)
+    a.paste_term(1, "no")
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", data: "\x1b[6n" }))
+    let cmds = ui.Cmds.new<Msg>()
+    a.show(.Row)
+    assert !a.choices().any(|item| item.job is .End(_))
+    a.act(.End(1), mut cmds)
+    assert a.out.len() == 1 && a.effects.is_empty()
+}
+
+test "failed terminal open and attach remain recoverable without a second open" {
+    let a = relay_fixture()
+    a.start(.Terminal)
+    let cmds = ui.Cmds.new<Msg>()
+    for op in ["terminal.open", "terminal.attach"] {
+        a.receive(std.json.encode(Reply { id: a.seq, op: op.clone(), session: "view-1", error: "timeout" }))
+        assert a.connected && !a.terms[0].ended && !a.terms[0].refreshing
+        let .Some(s) = a.snapshot() else { assert false; return }
+        assert !s.tabs[0].ended && s.tabs[0].key == "view-1"
+        a.act(.RetryTerminal(1), mut cmds)
+    }
+    assert a.out.len() == 3 && a.out[1].contains("terminal.attach") && a.out[2].contains("terminal.attach")
+}
+
+test "a contradictory terminal close receipt does not confirm shell exit" {
+    let a = relay_fixture()
+    a.start(.Terminal)
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true }))
+    let cmds = ui.Cmds.new<Msg>()
+    a.act(.End(1), mut cmds)
+    a.act(.End(1), mut cmds)
+    a.term_action(1, .Send { data: "no" })
+    assert a.out.len() == 2 && a.out[1].contains("terminal.close")
+    a.receive(std.json.encode(Reply { id: a.seq, op: "terminal.close", session: "view-1", ok: true, error: "timeout" }))
+    assert !a.terms[0].ended && !a.term_active(0)
+    a.act(.RetryTerminal(1), mut cmds)
+    assert a.out.len() == 3 && a.out[2].contains("terminal.attach")
+}
+
+test "terminal retry needs its own snapshot and leaves peer input available" {
+    let a = relay_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    a.start(.Terminal)
+    let old = a.seq
+    a.start(.Terminal)
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-2", stream: a.seq, reset: true }))
+    a.receive(std.json.encode(Reply { event: "terminal.error", session: "view-1", stream: old }))
+    a.term_action(2, .Send { data: "peer" })
+    a.act(.RetryTerminal(1), mut cmds)
+    a.act(.RetryTerminal(1), mut cmds)
+    let retry = a.seq
+    assert a.out.len() == 4 && a.out[2].contains("peer") && a.out[3].contains("terminal.attach")
+    a.receive(std.json.encode(Reply { id: old, op: "terminal.open", session: "view-1", error: "late" }))
+    a.receive(std.json.encode(Reply { id: retry, op: "terminal.attach", session: "view-1", ok: true }))
+    for event in ["terminal.output", "terminal.exit", "terminal.error"] {
+        a.receive(std.json.encode(Reply { event: event.clone(), stream: old, session: "view-1", reset: true }))
+    }
+    a.term_action(1, .Send { data: "blocked" })
+    assert a.out.len() == 4 && a.terms[0].refreshing && !a.terms[0].ended
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", stream: retry, reset: true }))
+    a.term_action(1, .Send { data: "safe" })
+    assert a.out.len() == 5 && a.out[4].contains("safe")
+    a.receive(std.json.encode(Reply { event: "terminal.exit", session: "view-1", stream: retry }))
+    a.act(.RetryTerminal(1), mut cmds)
+    assert a.terms[0].ended && a.out.len() == 5 && a.term_active(1)
+}
+
+test "confirmed launch failure leaves no retryable shell" {
+    let a = relay_fixture()
+    a.start(.Terminal)
+    let stream = a.seq
+    a.receive(std.json.encode(Reply { event: "terminal.exit", session: "view-1", stream, error: "Shell failed" }))
+    a.receive(std.json.encode(Reply { id: stream, op: "terminal.open", session: "view-1", ok: true }))
+    let cmds = ui.Cmds.new<Msg>()
+    a.act(.RetryTerminal(1), mut cmds)
+    assert a.terms[0].ended && a.warning == "Shell failed" && a.out.len() == 1
+}
+
+test "late close receipts do not stop a newer terminal subscription" {
+    for confirmed in [false, true] {
+        let a = relay_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        a.start(.Terminal)
+        a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true }))
+        a.act(.End(1), mut cmds)
+        let close = a.seq
+        a.close(1, false)
+        a.act(.Restore(1), mut cmds)
+        let retry = a.seq
+        assert retry > close && a.terms[0].refreshing
+        a.receive(std.json.encode(Reply { id: close, op: "terminal.close", session: "view-1", ok: confirmed }))
+        assert a.terms[0].stream == retry && a.terms[0].refreshing && !a.terms[0].ended
+        a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", stream: retry, reset: true }))
+        assert a.term_active(0)
+    }
+}
