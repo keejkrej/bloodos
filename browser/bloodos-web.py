@@ -587,6 +587,7 @@ class Browser:
             GLib.source_remove(self.idle_timer)
             self.idle_timer = 0
         ident = 0
+        creating = False
         try:
             message = json.loads(packet)
             ident, kind, data = message["id"], message["kind"], message["data"]
@@ -596,20 +597,24 @@ class Browser:
                 agent = kind.endswith("_for_agent")
                 target = origin(data)
                 if not target:
-                    self.send(ident, "error", "Use an HTTPS or loopback HTTP address")
+                    self.send(ident, "open_rejected", "Use an HTTPS or loopback HTTP address")
                 elif remote and not (public_https(target) or urlsplit(target).hostname == "127.0.0.1"
                                      and target.startswith("http://")):
-                    self.send(ident, "error", "Remote destination blocked")
+                    self.send(ident, "open_rejected", "Remote destination blocked")
                 elif tab and (remote != tab.remote or not tab.allows(target)):
-                    self.send(ident, "error", "Browser context mismatch")
+                    self.send(ident, "open_rejected", "Browser context mismatch")
                 elif tab and agent:
-                    self.send(ident, "error", "Duplicate tab")
+                    self.send(ident, "open_rejected", "Duplicate tab")
                 elif tab:
                     tab.retire("revoked")
                     tab.approved = None
                     tab.web.load_uri(data)
                 else:
+                    creating = True
                     self.tabs[ident] = Tab(self, ident, data, agent, remote)
+                    creating = False
+                    # Confirm placement is safe even if the load stalls.
+                    self.tabs[ident].navigation_state()
             elif kind in ("close", "invalidate"):
                 if tab:
                     tab.close()
@@ -637,8 +642,8 @@ class Browser:
                 tab.action(data)
             else:
                 self.send(ident, "error", "Unknown tab or operation")
-        except (ValueError, KeyError, TypeError, AttributeError):
-            self.send(ident, "error", "Invalid WebView request")
+        except (ValueError, KeyError, TypeError, AttributeError, GLib.Error):
+            self.send(ident, "open_rejected" if creating else "error", "Invalid WebView request")
         if not self.tabs:
             self.idle_timer = GLib.timeout_add(5000, self.idle)
         return True

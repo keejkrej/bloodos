@@ -1,0 +1,137 @@
+"""Measure real Browser tabs in one idle desktop on the private X11 display."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+import gi
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import desktop as ui
+import recovery
+
+
+READY = (237, 242, 247)
+IMPORTED = (221, 238, 230)
+
+
+def alive(identity):
+    pid, start = identity
+    try:
+        # Keep counting zombies and descendants reparented outside the helper.
+        return int(ui.process_fields(pid)[19]) == start
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def retired(identities):
+    deadline = time.monotonic() + 12
+    while pending := [identity for identity in identities if alive(identity)]:
+        if time.monotonic() > deadline:
+            raise AssertionError(f"WebView processes left behind (PID, start ticks): {pending}")
+        time.sleep(.1)
+
+
+def identities(groups):
+    return {(p, row.start_ticks) for p, row in groups["web"].items()}
+
+
+def report(groups):
+    client_kib = 0
+    descriptors = {}
+    for name in ("desktop", "web"):
+        rows = groups.get(name, {})
+        client_kib += sum(row.pss_kib for row in rows.values())
+        if rows:
+            fds = sum(len(os.listdir(f"/proc/{p}/fd")) for p in rows)
+            descriptors[name] = fds
+            ids = " ".join(f"{p}/{row.start_ticks}" for p, row in rows.items())
+            print(f"  {name}: {fds} FDs, PID/start ticks {ids}")
+    return client_kib / 1024, descriptors["desktop"]
+
+
+def open_page(w, color, port, *, cold):
+    label = "Cold" if cold else "Warm"
+    ui.key("ctrl+t")
+    time.sleep(.25)
+    ui.type_text(f"http://127.0.0.1:{port}/")
+    assert color() != READY, "Already looking at a fresh page"
+    start = time.monotonic()
+    ui.x("key", "--delay", "1", "Return")
+    while color() != READY:
+        if time.monotonic() - start > 12:
+            raise AssertionError(f"{label} fixture did not paint")
+        time.sleep(.005)
+    print(f"{label} Enter to paint: {time.monotonic() - start:.3f} s")
+    # Prove the fixture accepts input, not just that its background appeared.
+    if cold:
+        ui.x("mousemove", "--window", w, 446, 553, "click", 1)
+        ui.wait("Import button response", lambda: color() == IMPORTED)
+        print(f"  Enter to visible Import response: {time.monotonic() - start:.3f} s")
+
+
+def exercise(pid, w, port, cycles, idle):
+    root = Gdk.get_default_root_window()
+    left, top, _, _ = ui.bounds(w)
+
+    def color():
+        # One pixel in the fixture's background, on a persistent connection.
+        return tuple(Gdk.pixbuf_get_from_window(root, left + 850, top + 600, 1, 1).get_pixels()[:3])
+
+    runtime, = ui.STATE.glob("workspaces/*/userdata/server-runtime.json")
+    server = json.loads(runtime.read_text())["pid"]
+
+    def sample(label, *, web=False):
+        _, end = ui.sample(pid, label, idle, stable_host=server, expect_web=web)
+        return end
+
+    initial, baseline_fds = report(sample("Before first open"))
+    for cycle in range(1, cycles + 1):
+        print(f"Cycle {cycle}/{cycles}")
+        open_page(w, color, port, cold=True)
+        time.sleep(.75)
+        single = sample("One page", web=True)
+        memory, _ = report(single)
+        print(f"  Client PSS vs before first open: {memory - initial:+.1f} MiB")
+        open_page(w, color, port, cold=False)
+        time.sleep(.5)
+        pair = ui.usage(pid, stable_host=server, expect_web=True)
+        print("Two pages")
+        report(pair)
+        first, both = identities(single), identities(pair)
+        assert first < both, "The new tab did not preserve the first page and add its own processes"
+        ui.key("ctrl+w")
+        ui.wait("preserved import after closing peer", lambda: color() == IMPORTED)
+        retired(both - first)
+        remaining = sample("Original page", web=True)
+        report(remaining)
+        assert identities(remaining) == first, "Surviving page changed processes"
+        assert color() == IMPORTED, "Surviving page lost its state"
+        if cycle == 1:
+            ui.evidence(w, "01-preserved")
+        start = time.monotonic()
+        ui.key("ctrl+w")
+        ui.wait("last page hidden", lambda: color() != IMPORTED)
+        retired(both)
+        print(f"Last close to exit of observed WebView processes: {time.monotonic() - start:.3f} s")
+        closed, fds = report(sample("After retirement"))
+        assert fds <= baseline_fds, f"Desktop FDs grew from {baseline_fds} to {fds} after close"
+        print(f"  Client PSS vs before first open: {closed - initial:+.1f} MiB")
+    ui.evidence(w, "02-retired")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cycles", type=int, nargs="?", default=2)
+    parser.add_argument("idle_seconds", type=int, nargs="?", default=1)
+    args = parser.parse_args(sys.argv[3:])
+    if not (2 <= args.cycles <= 240 and 1 <= args.idle_seconds <= 60):
+        parser.error("Use 2–240 cycles and 1–60 idle seconds")
+    with ui.workspace() as (log, port), recovery.launch(log) as (app, window):
+        exercise(app.pid, window, port, args.cycles, args.idle_seconds)
+        recovery.close(app)
+    print("PASS Browser isolation, peer close, process retirement and cold reopen")

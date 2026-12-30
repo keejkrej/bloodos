@@ -100,7 +100,7 @@ def scenario(pid, start, port):
             print("Settling for 60s")
             time.sleep(60)
             # The budget compares PSS at the start of the idle CPU interval.
-            groups = ui.sample(pid, label, 60, stable_host=server)
+            groups, _ = ui.sample(pid, label, 60, stable_host=server)
             memory = groups["desktop"][pid].pss_kib / 1024
             print(f"{label} after 60s idle, desktop {memory:.1f} MiB PSS")
             if initial is None:

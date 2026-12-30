@@ -16,6 +16,18 @@ fn App.cancel_address(mut a: App, id: u64) {
     if a.pages[i].editing { a.pages[i].restore_address() }
 }
 
+/// No navigation took place. Keep the existing document visible and show
+/// its trusted address instead of displaying a rejected URL over it.
+fn App.reject_address(mut a: App, i: u64, reason: str) {
+    if a.pages[i].live {
+        a.warning = reason.clone()
+        if a.pages[i].error == "" { a.pages[i].restore_address() }
+        return
+    }
+    a.pages[i].error = reason.clone()
+    if a.pages[i].opening == 0 { a.pages[i].loading = false }
+}
+
 fn App.travel(mut a: App, id: u64, step: Travel) {
     let i = a.page(id) ?? return
     if !a.valid_page(id) || (step == .Back && !a.pages[i].back) || (step == .Forward && !a.pages[i].forward) { return }
@@ -58,14 +70,18 @@ fn App.browser_event(mut a: App, ev: browser.Event) {
     let id = ev.id
     if a.finish_parking(ev) { return }
     if id == 0 {
-        if ev.kind != "error" { return }
-        let _ = process_browser(mut a, ev)
+        if ev.kind == "error" {
+            let _ = process_browser(mut a, ev)
+            a.warning = ev.data.clone()
+        } else if ev.kind != "idle" { return }
+        // The bridge has closed this socket. No placement or invalidation
+        // acknowledgements can arrive, even for an older helper.
         a.parking.clear()
         a.web_focused = 0
-        a.warning = ev.data.clone()
         for page in mut a.pages {
             page.invalidating = 0
-            if !page.live { continue }
+            if !page.live && page.opening == 0 { continue }
+            page.opening = 0
             page.live = false
             page.loading = false
             page.back = false
@@ -74,7 +90,7 @@ fn App.browser_event(mut a: App, ev: browser.Event) {
             page.preview = Preview {}
             page.actual_origin = ""
             page.committed = ""
-            page.error = ev.data.clone()
+            if ev.kind == "error" { page.error = ev.data.clone() }
         }
         return
     }
@@ -83,14 +99,36 @@ fn App.browser_event(mut a: App, ev: browser.Event) {
         if a.pages[i].invalidating > 0 { a.pages[i].invalidating -= 1 }
         return
     }
-    if !a.valid_page(id) { return }
+    if a.pages[i].invalidating != 0 || !a.current_preview(a.pages[i].preview) { return }
+    if !a.pages[i].live {
+        if a.pages[i].opening == 0 { return }
+        // Replies to pre-creation requests are ordered. A rejected request
+        // must not cancel a newer open already queued on the same tab.
+        if ev.kind == "open_rejected" {
+            a.pages[i].opening -= 1
+            if a.pages[i].opening == 0 {
+                a.reject_address(i, ev.data)
+                control_close(mut a, id)
+            }
+            return
+        }
+        if ev.kind != "navigation" { return }
+    }
     match ev.kind {
+        "open_rejected" => {
+            // The user may already be typing a different destination.
+            if a.pages[i].editing { a.warning = ev.data.clone() }
+            else { a.reject_address(i, ev.data) }
+        }
         "title" => desktop.sessions.rename(mut a.sessions, id, short(ui.field_single_line(ev.data), 90))
         "navigation" => {
             let state: browser.Navigation = std.json.decode(ev.data) catch { std.json.Bad { .. } => { return } }
+            a.pages[i].opening = 0
+            a.pages[i].live = true
             a.pages[i].back = state.back
             a.pages[i].forward = state.forward
             a.pages[i].loading = state.loading
+            if state.loading { a.pages[i].error = "" }
             a.pages[i].document = ev.document
         }
         "url" => {
@@ -101,6 +139,7 @@ fn App.browser_event(mut a: App, ev: browser.Event) {
             }
             let url = preview.to_logical(ev.data)
             a.pages[i].committed = url
+            a.pages[i].error = ""
             a.pages[i].document = ev.document
             a.pages[i].restore_address()
         }

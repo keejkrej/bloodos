@@ -71,7 +71,7 @@ fn App.close(mut a: App, id: u64, discard: bool) {
         if discard { a.checkpoint_now() }
     }
     if a.page(id) is .Some(i) {
-        if a.pages[i].live { a.effects.push(.WebClose(id)) }
+        if a.pages[i].live || a.pages[i].opening > 0 { a.effects.push(.WebClose(id)) }
         let _ = a.pages.remove(i) ?? return
     }
     a.want_focus = true
@@ -82,21 +82,27 @@ fn App.navigate(mut a: App, id: u64) {
     let url = a.pages[i].location.value.trim().clone()
     if url == "" { return }
     if !url.contains("://") { url = "https://$url" }
+    if !browser.address_fits(url) {
+        a.reject_address(i, "Use an address of at most 8192 characters.")
+        return
+    }
     if !url.starts_with("https://") && !url.starts_with("http://") {
-        a.pages[i].error = "Use an HTTP or HTTPS address."
+        a.reject_address(i, "Use an HTTP or HTTPS address.")
+        return
+    }
+    let preview = a.resolve_preview(url) ?? {
+        a.reject_address(i, "Use public HTTPS or the configured SSH preview port.")
         return
     }
     control_close(mut a, id)
-    let preview = a.resolve_preview(url) ?? {
-        a.pages[i].error = "Use public HTTPS or the configured SSH preview port."
-        return
-    }
     if a.pages[i].preview != preview { a.retire_view(id, "") }
     a.pages[i].preview = preview.clone()
     a.pages[i].location.set(url)
     a.pages[i].editing = false
-    if !a.pages[i].live { a.pages[i].loading = true }
-    a.pages[i].error = ""
+    if !a.pages[i].live {
+        a.pages[i].loading = true
+        a.pages[i].error = ""
+    }
     a.effects.push(.WebOpen { id, url, preview })
 }
 

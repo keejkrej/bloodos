@@ -68,7 +68,7 @@ fn App.retire_view(mut a: App, id: u64, reason: str) {
     control_close(mut a, id)
     if a.web_focused == id { a.web_focused = 0 }
     let waiting = a.pages[i].invalidating
-    if a.pages[i].live {
+    if a.pages[i].live || a.pages[i].opening > 0 {
         a.effects.push(.WebInvalidate(id))
         waiting += 1
     }

@@ -237,7 +237,7 @@ def test_remote():
     # redirects, explicit opens and history commands. The other alias reaches
     # the very same server, so the test observes any accidental request.
     assert send("open_remote", url.replace("127.0.0.1", "localhost") + "/blocked", ident=6)
-    assert "blocked" in wait("error", 6)
+    assert "blocked" in wait("open_rejected", 6)
     assert send("open_remote_for_agent", url, ident=6)
     assert wait("loaded", 6) == url
     document = documents[6]
@@ -258,7 +258,7 @@ def test_remote():
     assert send("back", ident=6)
     assert wait("loaded", 6) == url
     assert send("open", url + "/blocked", ident=6)
-    assert "mismatch" in wait("error", 6)
+    assert "mismatch" in wait("open_rejected", 6)
     assert send("open_remote", url + "/redirect", ident=6)
     assert "blocked" in wait("error", 6)
     assert not server.redirected
@@ -299,6 +299,10 @@ def test():
     assert action(g, "fill", ref=field["ref"], text="a\nb")["ok"]
     assert action(g, "click", ref=button["ref"])["ok"]
     assert action(g, "wait", text="2 rows ready")["ok"]
+    # A refused replacement leaves the same document, form and grant alive.
+    assert send("open", "http://example.invalid/")
+    assert "HTTPS" in wait("open_rejected")
+    assert "2 rows ready" in action(g, "observe")["result"]["text"]
     assert int(x("getwindowfocus")) == xid(first)
     assert not bridge.bos_web_place_in(1, b"Blood", 5, 0, 0, 600, 400)
     child = place(first)
@@ -361,7 +365,7 @@ def test():
     assert not server.redirected
     assert send("close", ident=2)
     assert send("open", "file:///etc/hosts", ident=3)
-    assert "HTTPS" in wait("error", 3)
+    assert "HTTPS" in wait("open_rejected", 3)
     test_remote()
     test_idle()
     bridge.bos_web_shutdown()

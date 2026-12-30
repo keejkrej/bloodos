@@ -80,7 +80,7 @@ fn control_effects(mut a: App) needs { browser.Native } {
                 control_drop(mut a, "unavailable")
                 return
             }
-            a.pages[p].live = true
+            a.pages[p].opening += 1
             a.web_fd = browser.fd()
             a.control.pending.step = .Loading
         }

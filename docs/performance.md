@@ -43,8 +43,31 @@ BLOODOS_SCENE_PROFILE=1 BLOOD_NO_VERDICT_CACHE=1 \
   scripts/blood test desktop --release --show-output -k 'typing workload' --timeout 120
 ```
 
+## Browser lifecycle
+
+Run `scripts/test-desktop --browser-lifecycle` for the short [Linux CI test](../tests/browser_lifecycle.py) of two cycles with one-second idle samples. To extend it, supply the number of cycles (2–240) and seconds per sample (1–60). For example, `scripts/test-desktop --browser-lifecycle 160 60` takes over eight hours with three one-minute samples per cycle in the same desktop. Both runs use a local host, a loopback [import page](../tests/fixture/preview.html) and the private software display. Record the arguments with the results in the printed evidence directory.
+
+Each cycle opens the fixture with a fresh helper (cold), clicks **Import 3 contacts** and opens a second tab with the same helper (warm). Enter-to-paint starts just before xdotool submits the address and ends when a persistent GDK connection detects the fixture background at one pixel, polling every 5 ms. The cold run also times Enter to the visible response to the click. This upper bound on time to usable input includes the driver, click and screen polling. The desktop and host stay running and filesystem caches can be warm.
+
+Closing the second tab must reveal the original **Imported** state and release the extra WebKit processes. Hidden views keep the [helper](../browser/README.md#shell-contract) alive. Its five-second idle timer starts after the last view is destroyed. The test allows up to 12 seconds per cleanup check for the observed processes to disappear from `/proc`, matching both PID and start time so reparented processes and zombies count as survivors.
+
+Compare PSS, idle CPU and process counts separately for the desktop, local host and helper tree before the first open, with one page, after closing its peer and after the helper exits. The client PSS delta combines desktop and helper memory relative to the initial baseline. The test reports file descriptor counts for the desktop and helper tree and requires the desktop count to return to or below baseline after each cycle.
+
+### Local WebKit baseline
+
+On 2026-12-30 a release build with host `33d56af` passed `scripts/test-desktop --browser-lifecycle 10 2` on a Ryzen 5 5600GT with WebKitGTK 2.52.6, Xvfb and lavapipe. All ten cycles preserved the first page's **Imported** state.
+
+| Measurement | Observed result |
+| --- | --- |
+| Median time from Enter | 678 ms to cold paint, 373 ms to warm paint and about 783 ms to a visible Import response on the cold page |
+| WebKit helper tree | 8 processes with one page, 15 with two, 8 after closing the second and zero after the last close. Median time from the final close to exit was 5.18 s. |
+| Desktop file descriptors | 22 before opening, 23 while browsing and 22 after each helper exit |
+| Client PSS above the 147.4 MiB baseline | One page added 314.1 MiB in the first cycle and 223.7–224.3 MiB in later cycles. The residual was 0.4 MiB after each helper exit. Host PSS stayed at 60.3–60.5 MiB. |
+
+With one page open, desktop and host CPU each stayed below 1% of one core and the helper tree reached 0.49%. After helper exit, desktop CPU reached 3.48% in one sample. These two-second intervals are too short to assess the 60-second CPU target.
+
 ## Remaining release measurements
 
 Repeat with a hardware GPU and record the actual display refresh rate. For a [devbox](../README.md#use-a-devbox), repeat the saved-thread launches and workload over SSH at a measured 100 ms round trip. Report remote host processes separately from the local desktop and SSH relay. The remote median target is **under 3 s**. The private suites always use a local host, even if the caller has an SSH alias configured.
 
-Measure WebView startup, incremental PSS and idle CPU before opening the fixture page, while open and after closing. Keep live streaming, long real conversations, remote reconnection and the final BloodEdit integration separate from these synthetic tests.
+Repeat the Browser lifecycle measurements during a [full day of development](roadmap.md#c-qualify-a-public-linux-release) with real pages, window moves and suspend. Keep live streaming, long real conversations, remote reconnection and the final BloodEdit integration separate from these synthetic tests.

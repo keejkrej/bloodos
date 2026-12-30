@@ -3,16 +3,18 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
+options=()
 case "${1:-}" in
     "") entry=tests/desktop.py ;;
     --agent) entry=host/test/agent.py ;;
     --ssh) entry=host/test/ssh.py ;;
     --startup) entry=tests/startup.py ;;
+    --browser-lifecycle) entry=tests/browser_lifecycle.py; options=("${@:2}") ;;
     --stress) entry=tests/stress.py ;;
     --recovery) entry=tests/recovery.py ;;
     --organization) entry=tests/organization.py ;;
     --search) entry=tests/project_search.py ;;
-    *) echo "Usage: scripts/test-desktop [--agent | --ssh | --startup | --stress | --recovery | --organization | --search]" >&2; exit 2 ;;
+    *) echo "Usage: scripts/test-desktop [--agent | --ssh | --startup | --browser-lifecycle [cycles [idle_seconds]] | --stress | --recovery | --organization | --search]" >&2; exit 2 ;;
 esac
 for tool in xvfb-run dbus-run-session openbox xdotool xwininfo xclip node git python3; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
@@ -61,7 +63,7 @@ env -i HOME="$lab/home" PATH="$lab/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$lab/run"
     BLOODOS_HOME="$lab/state" SHELL=/bin/bash USER=fixture LOGNAME=fixture BLOODOS_MODEL=stand-in LANG=C.UTF-8 GDK_BACKEND=x11 \
     VK_DRIVER_FILES="${drivers[0]}" LIBGL_ALWAYS_SOFTWARE=1 \
     xvfb-run -a -s '-screen 0 1700x1060x24 -nolisten tcp -noreset' \
-    dbus-run-session -- python3 -I -B -u "$entry" "$lab/project" "$proof" \
+    dbus-run-session -- python3 -I -B -u "$entry" "$lab/project" "$proof" "${options[@]}" \
         2>"$proof/diagnostics" | tee "$proof/results" || {
             status=$?
             tail -n 16 "$proof/diagnostics" >&2 || true

@@ -38,6 +38,9 @@ struct Web {
     editing: bool = false
     back: bool = false
     forward: bool = false
+    // Queued opens before the helper confirms creation. These tabs can be
+    // closed or invalidated, but have no placed child to park yet.
+    opening: u64 = 0
     live: bool = false
     loading: bool = false
     error: str = ""

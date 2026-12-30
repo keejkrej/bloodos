@@ -26,6 +26,7 @@ The preview includes [device checkpoints](../README.md#recovery-and-privacy), re
 | [Keyboard navigation and session names](design.md#sidebar-grouping) | Run `scripts/test-desktop --organization`. Move and rename tabs across multiple windows. Use Back, Forward and the address field from inside a page. Repeat the [interaction checks](design.md#interaction-checks) at both display scales and in both themes. |
 | Search saved files and jump into a draft | Run `scripts/test-desktop --search`. Check repeated matches, Unicode and stale results in a checkout with unsaved edits. Repeat with read-only access on a devbox. |
 | [Share an existing page](browser.md#share-a-page-you-already-opened) and supervise grants | Run `scripts/test-agent`, then repeat the [Browser acceptance run](browser.md#first-acceptance-run) with a real provider. Start with a partially filled form. Keep typing in the editor while the agent uses it. Pause and revoke from another app. Check late replies and stale references. |
+| [Recover from a rejected address or helper loss](../browser/README.md#integration-test) | Run `/usr/bin/python3 -I browser/test_desktop.py out/bloodos`. A refused first open leaves a blank tab available for retry. A rejected replacement preserves the existing page and its committed address. If the helper exits while a detached window is closing, the window must finish closing without replaying navigation. |
 | [Forward a devbox preview](../browser/README.md#remote-previews) | Put distinct fixtures on the same loopback port on both machines. Open the approved forward as a user and as an agent. Both must reach the devbox. Drop the tunnel and check that neither reaches the local fixture. Require a fresh mapping and permission to resume. |
 | [Incremental chat updates](../host/README.md#state-and-trust) | Run `node host/test/run.mjs`. Attach to a populated thread, stream a long response and measure bytes on the [control connection](spec.md#what-crosses-the-network). Drop an update and check that a fresh snapshot restores the conversation without duplicating text. |
 
@@ -41,6 +42,8 @@ Keep the [preview archive](toolchain-packaging.md) private while distribution ch
 ### Performance evidence
 
 Run `scripts/test-desktop --stress` for the [local workload](../tests/stress.py). Compare three sessions with 63. Each set includes a 100-message offline chat, a 100 KiB file and a shell with 1,000 lines of scrollback. Keep older draft-only runs separate. Report the input driver and screen readback method alongside the results.
+
+Run `scripts/test-desktop --browser-lifecycle` for the short WebKit check. A [ten-cycle release run](performance.md#local-webkit-baseline) on Xvfb with lavapipe preserved the first page, released all observed WebKit processes and restored the desktop descriptor count each cycle. One open fixture page added 224–314 MiB of client PSS. Measure the cost of multiple live pages on a hardware GPU and check for growth over a full workday.
 
 Compare measurements against the [performance budget](mvp.md#performance-budget) on local and remote hosts. Record launch times, input latency, idle CPU and memory separately for the desktop, host and WebView processes. Report both the software renderer and a hardware GPU. Repeat with live inference and a long conversation to catch stalls during streaming.
 

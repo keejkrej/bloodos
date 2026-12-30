@@ -137,3 +137,190 @@ test "same-document history with unchanged availability does not invent a load" 
     a.browser_event(browser.Event { id: 1, kind: "navigation", data: "{\"back\":true,\"forward\":true,\"loading\":true}", document: 3 })
     assert a.pages[0].loading && !shareable(a, a.pages[0])
 }
+
+test "rejected first navigation followed by helper idle cannot pin a retired window" {
+    let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+    a.start(.Chat)
+    a.new_page("http://example.invalid/")
+    a.pages[0].live = true
+    a.move_window(2, 0)
+    a.browser_event(browser.Event { id: 2, kind: "error", data: "Use HTTPS" })
+    a.browser_event(browser.Event { id: 0, kind: "idle", data: "" })
+    let cmds = ui.Cmds.new<Msg>()
+    a.close_window(mut cmds)
+    assert a.window == 1 && a.parking.is_empty()
+    assert !a.pages[0].live && !a.pages[0].loading && a.pages[0].error == "Use HTTPS"
+}
+
+test "an oversized address cannot replace a live page or enqueue an open" {
+    let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+    a.new_page("")
+    a.pages[0].live = true
+    let url = "https://example.org/"
+    a.browser_event(browser.Event { id: 1, kind: "url", data: url.clone(), document: 8 })
+    a.browser_event(browser.Event { id: 1, kind: "loaded", data: "https://example.org", document: 8 })
+    let bytes: Vec<u8> = Vec.filled(65536, 97u8)
+    a.pages[0].location.set("${url}${str.from_utf8_lossy(bytes)}")
+    a.navigate(1)
+    assert a.effects.is_empty()
+    assert a.pages[0].live && a.pages[0].location.value == url && a.pages[0].error == ""
+    assert a.pages[0].document == 8 && a.warning != ""
+    a.close(1, false)
+    assert a.effects.len() == 1 && a.effects[0] is .WebClose(1)
+}
+
+test "the URL limit counts Unicode characters and includes an inferred scheme" {
+    let path: Vec<u8> = Vec.filled(8179, 34u8)
+    let draft = "a.b/${str.from_utf8_lossy(path)}🚀"
+    let a = App { project: "/work", host: "Local", prefix: "view" }
+    a.new_page("${draft}x")
+    assert a.effects.is_empty() && !a.pages[0].loading && a.pages[0].error != ""
+    a.pages[0].location.set(draft)
+    a.navigate(1)
+    assert a.effects.len() == 1 && a.pages[0].loading && a.pages[0].error == ""
+}
+
+test "queued creation survives a rejected first attempt but never parks a missing child" {
+    let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+    a.new_page("")
+    a.pages[0].live = true
+    a.new_page("http://example.invalid/")
+    a.pages[1].opening = 1
+    a.effects = []
+    a.browser_event(browser.Event { id: 2, kind: "open_rejected", data: "Use HTTPS" })
+    assert a.pages[0].live && !a.pages[1].live && !a.pages[1].loading && a.pages[1].error == "Use HTTPS"
+    a.pages[1].location.set("https://example.org/")
+    a.navigate(2)
+    a.pages[1].opening = 2
+    a.move_window(2, 0)
+    let cmds = ui.Cmds.new<Msg>()
+    a.close_window(mut cmds)
+    assert a.parking.is_empty()
+    a.browser_event(browser.Event { id: 2, kind: "open_rejected", data: "Prior failure" })
+    assert a.pages[1].opening == 1 && !a.pages[1].live && a.pages[1].error == ""
+    a.browser_event(browser.Event { id: 2, kind: "navigation", data: "{\"back\":false,\"forward\":false,\"loading\":true}" })
+    assert a.pages[1].opening == 0 && a.valid_page(2)
+    a.browser_event(browser.Event { id: 2, kind: "error", data: "Page failed to load" })
+    assert a.valid_page(2) && a.pages[1].error != "" && !a.pages[1].loading
+    a.close(2, false)
+    assert a.effects.pop()? is .WebClose(2)
+}
+
+test "unconfirmed views close and invalidate without accepting stale creation events" {
+    let a = forwarded()
+    a.new_page("http://localhost:3000/")
+    a.pages[0].opening = 1
+    a.effects = []
+    reset_forward(mut a)
+    assert a.effects.pop()? is .WebInvalidate(1)
+    a.pages[0].opening = 1
+    a.browser_event(browser.Event { id: 1, kind: "navigation", data: "{\"back\":false,\"forward\":false,\"loading\":true}" })
+    a.browser_event(browser.Event { id: 1, kind: "open_rejected", data: "stale" })
+    assert !a.pages[0].live && a.pages[0].opening == 1 && a.pages[0].error != "stale"
+    a.browser_event(browser.Event { id: 1, kind: "invalidated", data: "" })
+    a.browser_event(browser.Event { id: 1, kind: "error", data: "Unknown tab or operation" })
+    assert a.pages[0].opening == 1
+    a.browser_event(browser.Event { id: 1, kind: "navigation", data: "{\"back\":false,\"forward\":false,\"loading\":true}" })
+    assert a.valid_page(1) && a.pages[0].opening == 0
+    a.new_page("")
+    a.pages[1].opening = 1
+    a.close(2, false)
+    assert a.effects.pop()? is .WebClose(2)
+}
+
+test "helper loss ends browser authority and clears queued opens, parking and stale replies" {
+    let a = control_fixture()
+    simulated_open(mut a, "control")
+    a.pages[0].live = true
+    a.web_focused = 3
+    a.parking.push(Parking { page: 3, window: 2, sent: true })
+    a.new_page("")
+    a.pages[1].opening = 1
+    a.pages[1].invalidating = 1
+    a.browser_event(browser.Event { id: 0, kind: "error", data: "WebView disconnected" })
+    assert a.control.rights.is_empty() && a.parking.is_empty() && a.web_focused == 0
+    assert a.pages[1].opening == 0 && a.pages[1].invalidating == 0
+    a.browser_event(browser.Event { id: 3, kind: "loaded", data: "https://example.org", document: 8 })
+    assert !a.valid_page(3) && a.pages[0].document == 0 && !shareable(a, a.pages[0])
+    assert a.effects.is_empty()
+}
+
+test "rejected replacements preserve the committed address while a page is still loading" {
+    for oversized in [false, true] {
+        let a = App { project: "/work", host: "Local", prefix: "view" }
+        let url = "https://example.org/"
+        a.new_page(url)
+        a.pages[0].opening = 1
+        a.effects = []
+        a.browser_event(browser.Event { id: 1, kind: "navigation", data: "{\"back\":false,\"forward\":false,\"loading\":true}" })
+        a.browser_event(browser.Event { id: 1, kind: "url", data: url.clone(), document: 8 })
+        assert a.pages[0].actual_origin == ""
+        if oversized {
+            let bytes: Vec<u8> = Vec.filled(8193, 97u8)
+            a.pages[0].location.set(str.from_utf8_lossy(bytes))
+            a.navigate(1)
+            assert a.effects.is_empty()
+        } else {
+            a.pages[0].location.set("http://example.invalid/")
+            a.navigate(1)
+            a.browser_event(browser.Event { id: 1, kind: "open_rejected", data: "Use HTTPS" })
+        }
+        assert a.pages[0].location.value == url && a.pages[0].error == "" && a.pages[0].loading
+        a.browser_event(browser.Event { id: 1, kind: "loaded", data: "https://example.org", document: 8 })
+        assert a.pages[0].location.value == url && !a.pages[0].loading && a.pages[0].document == 8
+    }
+}
+
+test "a late rejection leaves a newer address draft intact" {
+    let a = App { project: "/work", host: "Local", prefix: "view" }
+    a.new_page("")
+    a.pages[0].live = true
+    a.browser_event(browser.Event { id: 1, kind: "url", data: "https://example.org/", document: 8 })
+    a.browser_event(browser.Event { id: 1, kind: "loaded", data: "https://example.org", document: 8 })
+    a.pages[0].location.set("http://example.invalid/")
+    a.navigate(1)
+    a.pages[0].location.set("https://new")
+    a.pages[0].editing = true
+    a.browser_event(browser.Event { id: 1, kind: "open_rejected", data: "Use HTTPS" })
+    assert a.pages[0].editing && a.pages[0].location.value == "https://new"
+    assert a.pages[0].error == "" && a.pages[0].committed == "https://example.org/"
+    a.cancel_address(1)
+    assert a.pages[0].location.value == "https://example.org/"
+}
+
+test "rejected replacements before and after the first commit leave the original load intact" {
+    let a = App { project: "/work", host: "Local", prefix: "view" }
+    let url = "https://example.org/"
+    a.new_page(url)
+    a.pages[0].opening = 1
+    a.browser_event(browser.Event { id: 1, kind: "navigation", data: "{\"back\":false,\"forward\":false,\"loading\":true}" })
+    for candidate in ["http://first.invalid/", "http://second.invalid/"] {
+        a.pages[0].location.set(candidate)
+        a.navigate(1)
+        a.browser_event(browser.Event { id: 1, kind: "open_rejected", data: "Use HTTPS" })
+        assert a.pages[0].loading && a.pages[0].error == ""
+        if a.pages[0].committed == "" {
+            a.browser_event(browser.Event { id: 1, kind: "url", data: url.clone(), document: 8 })
+        }
+        assert a.pages[0].location.value == url
+    }
+    a.browser_event(browser.Event { id: 1, kind: "loaded", data: "https://example.org", document: 8 })
+    assert a.pages[0].location.value == url && a.pages[0].error == "" && !a.pages[0].loading
+}
+
+test "rejected replacements cannot reveal a stopped web process and a real retry clears its error" {
+    let a = App { project: "/work", host: "Local", prefix: "view" }
+    a.new_page("")
+    a.pages[0].live = true
+    a.browser_event(browser.Event { id: 1, kind: "url", data: "https://example.org/", document: 8 })
+    a.browser_event(browser.Event { id: 1, kind: "error", data: "Web process stopped" })
+    a.pages[0].location.set("http://example.invalid/")
+    a.navigate(1)
+    assert a.pages[0].error == "Web process stopped"
+    a.browser_event(browser.Event { id: 1, kind: "open_rejected", data: "Use HTTPS" })
+    assert a.pages[0].error == "Web process stopped" && !a.pages[0].loading
+    a.pages[0].location.set("https://example.org/retry")
+    a.navigate(1)
+    a.browser_event(browser.Event { id: 1, kind: "navigation", data: "{\"back\":false,\"forward\":false,\"loading\":true}" })
+    assert a.pages[0].error == "" && a.pages[0].loading
+}

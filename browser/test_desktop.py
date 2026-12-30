@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+import signal
 import subprocess as sp
 import sys
 import tempfile
@@ -90,12 +91,98 @@ def check_address(url):
     assert text == url, (text, url)
 
 
-def scenario(folder, binary, decoy, first, second):
+def local_lifecycle(folder, app, w, color, server, helper):
+    def owned_helper():
+        # Only the main shell thread launches WebKit. Match the private
+        # fixture, interpreter and parent before using the pinned process.
+        for pid in Path(f"/proc/{app.pid}/task/{app.pid}/children").read_text().split():
+            proc = Path("/proc") / pid
+            try:
+                args = (proc / "cmdline").read_bytes().split(b"\0")
+                if (args[:3] == [b"/usr/bin/python3", b"-I", os.fsencode(helper)]
+                        and (proc / "exe").samefile("/usr/bin/python3")
+                        and (proc / "cwd").samefile(folder)
+                        and (proc / "stat").read_text().rsplit(")", 1)[1].split()[1] == str(app.pid)):
+                    return int(pid)
+            except FileNotFoundError:
+                continue
+
+    def detach():
+        # Grouped sidebar with one chat and one page.
+        x("mousemove", "--window", w, 220, 375, "click", 1)
+        time.sleep(.25)
+        x("type", "--delay", "14", "--", "move to new window")
+        key("Return")
+        child = wait("detached browser", lambda: x("search", "--onlyvisible", "--name", "^BloodOS "))
+        x("windowactivate", "--sync", child)
+        return child
+
+    def retired(child):
+        return child not in x("search", "--name", "^BloodOS ").splitlines()
+
+    key("ctrl+n")
+    key("ctrl+t")
+    blocked = "http://example.invalid/"
+    open_page(blocked)
+    wait("helper startup", owned_helper)
+    wait("idle after refused open", lambda: not owned_helper())
+    child = detach()
+    key("alt+F4")
+    wait("retirement without a helper", lambda: retired(child))
+    x("windowactivate", "--sync", w)
+
+    url = f"http://127.0.0.1:{server.server_port}"
+    open_page(url + "/next")
+    painted = (17, 34, 68)
+    wait("retry in same tab", lambda: color() == painted)
+    open_page(blocked)
+    check_address(url + "/next")
+    key("ctrl+l")
+    sp.run(["xclip", "-selection", "clipboard", "-i"], input=(url + "/" + "x" * 65536).encode(),
+           stdout=sp.DEVNULL, stderr=sp.DEVNULL, check=True, timeout=3)
+    key("ctrl+v")
+    key("Return")
+    check_address(url + "/next")
+    assert color() == painted
+    key("ctrl+Tab")
+    wait("hide after rejected replacement", lambda: color() != painted)
+    key("ctrl+shift+Tab")
+    wait("resume after rejected replacement", lambda: color() == painted)
+
+    child = detach()
+    pid = wait("live helper", owned_helper)
+    fd = os.pidfd_open(pid)
+    try:
+        assert owned_helper() == pid and app.poll() is None
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        try:
+            key("alt+F4")
+            wait("unmapped parent", lambda: not x("search", "--onlyvisible", "--name", "^BloodOS "))
+            assert not retired(child), "parent released before park acknowledgement"
+        finally:
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        wait("retirement on helper loss", lambda: retired(child))
+    finally:
+        os.close(fd)
+    x("windowactivate", "--sync", w)
+    key("ctrl+r")
+    assert not owned_helper() and server.requests == ["/next"]
+    open_page(url + "/again")
+    wait("restart after crash", lambda: color() == (68, 34, 17))
+    assert server.requests == ["/next", "/again"]
+
+
+def scenario(folder, binary, decoy, first, second, local=False):
     (folder / "relay.mjs").write_text(RELAY)
     env = dict(os.environ, HOME=str(folder), BLOODOS_HOME=str(folder / "state"), BLOODOS_CLIENT=str(folder / "relay.mjs"),
                BLOODOS_WEB_HELPER=str(Path(__file__).with_name("bloodos-web.py").resolve()),
                BLOODOS_SSH="devbox", BLOODOS_FORWARD_PORT=str(decoy.server_port),
                FIRST=str(first.server_port), SECOND=str(second.server_port))
+    if local:
+        del env["BLOODOS_SSH"], env["BLOODOS_FORWARD_PORT"]
     app = sp.Popen([binary, "--workspace", "/fixture", "--fresh"], cwd=folder, env=env)
     try:
         w = wait("BloodOS", lambda: x("search", "--onlyvisible", "--name", "^BloodOS$"))
@@ -105,6 +192,9 @@ def scenario(folder, binary, decoy, first, second):
 
         def color():
             return ImageGrab.grab(bbox=(x0+360, y0+350, x0+361, y0+351)).getpixel((0, 0))
+
+        if local:
+            return local_lifecycle(folder, app, w, color, first, env["BLOODOS_WEB_HELPER"])
 
         home, next_page = (68, 34, 17), (17, 34, 68)
         logical = f"http://localhost:{decoy.server_port}"
@@ -189,11 +279,13 @@ def run(binary):
         wm = sp.Popen(["openbox", "--sm-disable"], env=dict(os.environ, HOME=str(folder)))
         try:
             time.sleep(.4)
+            scenario(folder, binary, *servers, local=True)
+            servers[1].requests.clear()
             scenario(folder, binary, *servers)
         finally:
             wm.terminate()
             wm.wait(timeout=5)
-    print("ok: remote mapping, child focus, URL drafts, same-document history, tab cycling, forward replacement and relay loss")
+    print("ok: rejected opens, oversized paste, helper loss during parking, restart, remote mapping, child focus, URL drafts, same-document history, tab cycling, forward replacement and relay loss")
 
 
 if __name__ == "__main__":

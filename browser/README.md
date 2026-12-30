@@ -4,7 +4,9 @@ The native shell loads WebKitGTK 4.1 on the first page open. A private helper ru
 
 ## Shell contract
 
-Provide `browser.Native` on the shell thread. Allocate a unique nonzero `u64` ID per live tab. Never reuse IDs. For a local checkout, call `browser.open(id, url)` for a human request or `browser.open_for_agent(id, url)` for an explicitly approved agent request. The latter requires a new tab and pins navigation to the approved origin until user takeover. False means the helper could not start or enqueue a request. Each new tab starts hidden in its own ephemeral WebKit context. Human navigation with the same ID retains the live page session and retires agent access.
+Provide `browser.Native` on the shell thread. Allocate a unique nonzero `u64` ID per live tab. Never reuse IDs. For a local checkout, call `browser.open(id, url)` for a human request or `browser.open_for_agent(id, url)` for an explicitly approved agent request. The latter requires a new tab and pins navigation to the approved origin until user takeover. The helper accepts up to 8,192 Unicode characters including the scheme. Agent and remote addresses have tighter limits.
+
+A successful call queues the request. A false result leaves any existing view under shell management until closure or confirmed helper loss. Each new tab starts hidden in its own ephemeral WebKit context. Wait for the first `navigation` event before placing or parking it. Close or invalidate pending opens even before that event. A refused request emits `open_rejected` and leaves any existing WebView intact. A load failure after creation emits `error` and still requires cleanup. Accepted human navigation with the same ID retains the page session and retires agent access.
 
 Call `browser.place_in(id, title, x, y, w, h)` after layout changes, in device pixels. Blood exposes an opaque shell token, so the bridge looks up the XID with the shell PID and a unique exact title and caches it until the placement changes. Use stable, shell-generated titles. Zero width or height hides the child under an unmapped helper window, including during shell dialogs. `browser.place(id, x, y, w, h)` is a convenience for a single-window shell. Reparenting preserves the WebView, page state and tab identity.
 
@@ -14,7 +16,7 @@ Use `browser.focus(id)` for explicit user focus and `browser.blur(id)` to return
 
 Watch `browser.fd()` while nonnegative. Drain `browser.next_event()` on readiness. Refresh the watched descriptor after each drain and after opening a tab. Events have `id`, `kind`, string `data` and an optional private `document` number. Display `title` as untrusted text. `error` carries a diagnostic. An `error` with ID zero means all tabs disconnected.
 
-Five seconds after the last tab is destroyed, the bridge may emit `idle` with ID zero and reset the descriptor to -1. Ignore this event except for updating the watch. Opening a page starts the helper again. Parked or hidden tabs keep it alive. The bridge checks the helper's processed command count before retiring it, so queued opens and parking acknowledgements survive.
+After five seconds with no WebViews, including after a rejected first open, the bridge may emit `idle` with ID zero and reset the descriptor to -1. Release outstanding parking and invalidation bookkeeping on idle or disconnect. Keep blank tabs and rejection diagnostics intact on idle. An explicit open starts the helper again. Parked or hidden tabs keep it alive. The bridge checks the helper's processed command count before retiring it, so queued opens and parking acknowledgements survive.
 
 ## Human navigation and keyboard
 
@@ -75,4 +77,4 @@ scripts/blood test desktop/src/browser_tests.blood
 /usr/bin/python3 -I browser/test_desktop.py out/bloodos
 ```
 
-The desktop test runs a private X11 server and a synthetic relay. It uses three real HTTP listeners to detect accidental device-local requests, verify replacement of a forwarding port and test loss of the host. It checks address entry after WebKit input, native and child history commands, and session cycling. SSH setup itself is covered separately.
+The desktop test runs a private X11 server and a synthetic relay. It checks rejected addresses, oversized paste and explicit retry after idle. It stops and kills only its own pinned WebKit helper while a detached window awaits parking, then verifies window retirement and explicit restart. Three loopback HTTP listeners detect accidental device-local requests, verify replacement of a forwarding port and test loss of the host. It also checks address entry after WebKit input, native and child history commands, and session cycling. SSH setup itself is covered separately.

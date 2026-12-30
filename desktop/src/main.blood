@@ -69,8 +69,9 @@ priv fn App.perform(mut a: App, handle: u64, capture_handle: u64) needs { ui.Win
             .WebOpen { id, url, preview } => {
                 let i = a.page(id) ?? continue
                 if a.pages[i].preview != preview || !a.current_preview(preview) { continue }
-                a.pages[i].live = if a.remote { browser.open_remote(id, preview.to_device(url), false) } else { browser.open(id, url) }
-                if !a.pages[i].live { a.pages[i].error = "Could not launch WebKitGTK."; a.pages[i].loading = false }
+                let queued = if a.remote { browser.open_remote(id, preview.to_device(url), false) } else { browser.open(id, url) }
+                if !queued { a.reject_address(i, "Could not launch WebKitGTK.") }
+                else if !a.pages[i].live { a.pages[i].opening += 1 }
                 a.web_fd = browser.fd()
             }
             .WebTravel { id, step } => {

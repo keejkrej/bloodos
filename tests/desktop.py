@@ -18,7 +18,7 @@ from PIL import Image, ImageGrab
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PROJECT, PROOF = map(Path, sys.argv[1:])
+PROJECT, PROOF = map(Path, sys.argv[1:3])
 STATE = Path(os.environ["BLOODOS_HOME"])
 SOURCE = PROJECT / "greeting.txt"
 MODULE = PROJECT / "preview.mjs"
@@ -128,51 +128,59 @@ class ProcessUsage(NamedTuple):
     start_ticks: int
 
 
-def usage(pid, *, stable_host=None):
+def process_fields(pid):
+    # The comm field may contain spaces and parentheses. The remaining
+    # fields start at 3. Start time (field 22) detects PID reuse.
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+
+
+def usage(pid, *, stable_host=None, expect_web=False):
     groups = {"desktop": [pid], "host": [], "web": []}
     for child in children(pid):
         try:
             cmd = Path(f"/proc/{child}/cmdline").read_bytes()
         except (FileNotFoundError, ProcessLookupError):
             if stable_host is not None:
-                raise AssertionError("Desktop child exited during sampling. Rerun --stress on an idle host.")
+                raise AssertionError("Desktop child exited during sampling. Rerun on an idle host.")
             continue
         name = "host" if b"host/client.mjs" in cmd else "web"
+        if name == "web" and stable_host is not None:
+            assert expect_web and not groups["web"], "Unexpected desktop child"
+            assert bytes(ROOT / "out/bloodos-web.py") in cmd.split(b"\0"), "Unrecognized WebView helper"
         groups[name].extend(family(child))
     table = {}
     for group, pids in groups.items():
         stats = {}
         for p in pids:
             try:
-                f = Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[1].split()
+                f = process_fields(p)
                 pss = re.search(r"^Pss:\s+(\d+)", Path(f"/proc/{p}/smaps_rollup").read_text(), re.M)
                 if not pss:
                     raise ProcessLookupError("No PSS reading")
-                # After the comm field, stat starts at field 3. Field 22
-                # identifies the process even if Linux reuses its PID.
                 stats[p] = ProcessUsage(int(f[11]) + int(f[12]), int(pss[1]), int(f[19]))
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 if stable_host is not None:
-                    raise AssertionError("Incomplete process sample. Check /proc access and rerun --stress.")
+                    raise AssertionError("Incomplete process sample. Check /proc access and rerun.")
                 print("Excluded unavailable PID", p)
         if stats:
             table[group] = stats
     if stable_host is not None:
         assert stable_host in table.get("host", {}), "Measurement excludes the original local service"
-        assert "web" not in table, "Unexpected child outside the local host"
+        assert ("web" in table) == expect_web, f"Unexpected WebView process tree: {table.get('web')}"
     return table
 
 
-def sample(pid, label, seconds=2, *, stable_host=None):
-    baseline, start = usage(pid, stable_host=stable_host), time.monotonic()
+def sample(pid, label, seconds=2, *, stable_host=None, expect_web=False):
+    baseline = usage(pid, stable_host=stable_host, expect_web=expect_web)
+    start = time.monotonic()
     time.sleep(seconds)
-    data = usage(pid, stable_host=stable_host)
+    data = usage(pid, stable_host=stable_host, expect_web=expect_web)
     elapsed = time.monotonic() - start
     if stable_host is not None:
         def members(groups):
             return {(group, p, row.start_ticks) for group, rows in groups.items() for p, row in rows.items()}
         if members(data) != members(baseline):
-            raise AssertionError("Processes changed during idle CPU sampling. Let the host settle and rerun --stress.")
+            raise AssertionError("Processes changed during idle CPU sampling. Let the host settle and rerun.")
     print(f"{label} after {elapsed:.1f} s")
     for group, rows in data.items():
         original = baseline.get(group, {})
@@ -181,7 +189,7 @@ def sample(pid, label, seconds=2, *, stable_host=None):
         cpu = ticks * 100 / os.sysconf('SC_CLK_TCK') / elapsed
         memory = sum(row.pss_kib for row in rows.values()) / 1024
         print(f"  {group} ({len(rows)} PIDs): {memory:.1f} MiB PSS, {cpu:.2f}% of one core")
-    return baseline
+    return baseline, data
 
 
 class Preview(BaseHTTPRequestHandler):

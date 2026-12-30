@@ -74,6 +74,7 @@ node host/test/run.mjs
 xvfb-run -a dbus-run-session -- /usr/bin/python3 -I -B browser/test_webview.py
 /usr/bin/python3 -I browser/test_desktop.py out/bloodos
 scripts/test-desktop
+scripts/test-desktop --browser-lifecycle
 scripts/test-desktop --search
 scripts/test-desktop --organization
 scripts/test-agent
@@ -82,7 +83,7 @@ scripts/test-distribution
 scripts/test-installation
 ```
 
-The desktop harness creates its own X11 display and uses Mesa lavapipe. Recovery tests also use the C compiler. The distribution check rejects simulated bad downloads, corrupted fonts and dependency changes, then unpacks the private archive into a path containing spaces, verifies its checksums and runs the packaged diagnostics. The installation test uses private home, XDG and display directories to launch the menu entry, upgrade the app and check conservative uninstall behavior.
+The desktop harness creates its own X11 display and uses Mesa lavapipe. See [Browser lifecycle](performance.md#browser-lifecycle) for longer WebKit runs and how to interpret the resource samples. Recovery tests also use the C compiler. The distribution check rejects simulated bad downloads, corrupted fonts and dependency changes, then unpacks the private archive into a path containing spaces, verifies its checksums and runs the packaged diagnostics. The installation test uses private home, XDG and display directories to launch the menu entry, upgrade the app and check conservative uninstall behavior.
 
 ## Rendering and device checks
 

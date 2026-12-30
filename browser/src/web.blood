@@ -31,20 +31,29 @@ priv fn command(id: u64, op: str, data: str) -> bool needs { Native } {
     Native.send(msg, if op == "open" || op == "open_for_agent" || op == "open_remote" || op == "open_remote_for_agent" { 1i32 } else { 0i32 }) == 1
 }
 
+/// Match the helper's Unicode scalar limit, including any inferred scheme.
+pub fn address_fits(url: str) -> bool {
+    url.len() <= 8192 || (url.len() <= 32768 && std.text.char_count(url) <= 8192)
+}
+
+priv fn enqueue_open(id: u64, op: str, url: str) -> bool needs { Native } {
+    if !address_fits(url) || !command(id, op, url) { return false }
+    Native.forget(id)
+    true
+}
+
 /// Opens a new human-controlled tab, initially hidden. Agent access requires a separate grant.
 pub fn open(id: u64, url: str) -> bool needs { Native } {
-    Native.forget(id)
-    command(id, "open", url)
+    enqueue_open(id, "open", url)
 }
 
 /// Create a new tab for an approved origin. Block cross-origin redirects.
-pub fn open_for_agent(id: u64, url: str) -> bool needs { Native } { command(id, "open_for_agent", url) }
+pub fn open_for_agent(id: u64, url: str) -> bool needs { Native } { enqueue_open(id, "open_for_agent", url) }
 
 /// A remote tab is either public HTTPS or restricted to one forwarded
 /// origin. The shell validates the SSH binding before each open.
 pub fn open_remote(id: u64, url: str, agent: bool) -> bool needs { Native } {
-    Native.forget(id)
-    command(id, if agent { "open_remote_for_agent" } else { "open_remote" }, url)
+    enqueue_open(id, if agent { "open_remote_for_agent" } else { "open_remote" }, url)
 }
 
 /// Place a tab in device pixels. Pass zero width or height to hide it without unloading.
