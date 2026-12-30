@@ -72,10 +72,14 @@ def launch(log, project=ui.PROJECT, *args, read_only=False):
         ui.wait("closed client", lambda: w not in ui.windows())
 
 
-def copy_all(expected):
+def reset_clipboard():
     # A previous process may have exported the same text. Require a new copy.
     sp.run(["xclip", "-selection", "clipboard", "-i"], input=b"sentinel", check=True,
            stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=3)
+
+
+def copy_all(expected):
+    reset_clipboard()
     ui.check_clipboard(expected.encode())
 
 
@@ -251,17 +255,113 @@ def restore(log, path):
         crash(app)
 
 
+def primary(w):
+    # Both Save and Retry have a blue primary button in this position.
+    red, _, blue = ui.screen(w).getpixel((800, 221))
+    return blue > red + 64
+
+
+def window_crash(log, blank):
+    project = ui.PROJECT.parent / "windows"
+    project.mkdir()
+    sp.run(["git", "init", "-q"], cwd=project, check=True)
+    file = project / "notes.txt"
+    file.write_text("Original")
+    text, peer, hidden = "Revised notes", "Detached unsent chat", "Hidden draft"
+
+    def active(title):
+        return ui.x("getactivewindow", "getwindowname", search=True) == title
+
+    with launch(log, project) as (app, first):
+        edit(file.name, text)
+        new_draft(peer)
+        ui.drag(first, 77, 233, ui.WIDTH + 85, 270)
+        second = ui.wait("detached chat", lambda: next((w for w in ui.windows() if w != first), None))
+        ui.focus(second)
+        copy_all(peer)
+        ui.command("new workspace")
+        ui.wait("other workspace", lambda: len(ui.windows()) == 1 and active("BloodOS · Window 3"))
+        new_draft(hidden)
+        path = checkpoint("window drafts", lambda tabs: all(draft(tabs, s) for s in (text, peer, hidden)))
+        ui.command(file.name)
+        ui.wait("original owner", lambda: len(ui.windows()) == 2 and active("BloodOS"))
+        ui.key("ctrl+t")
+        ui.wait("browser peer", lambda: len(snapshot(path)) == 4)
+        ui.command("tile right")
+        copy_all(text)
+        ui.key("Home")
+        ui.key("shift+Right")
+
+        def layout():
+            state = json.loads(path.read_text())
+            editor = state["tabs"][0]
+            if (state["window"] == 1 and len(state["windows"]) == 3 and
+                    state["windows"][0]["secondary"] == 1 and editor["dirty"] and
+                    (editor["anchor"], editor["caret"]) == (0, 1)):
+                return state
+        saved = ui.wait("tiled editor selection", layout)
+        ui.evidence(first, "13-layout")
+        crash(app)
+
+    # launch() explicitly focuses the first mapped window, which would mask
+    # a detached peer stealing keyboard input on startup.
+    with ui.client(log, project) as app:
+        ui.wait("restored visible workspace", lambda: len(ui.windows()) == 2)
+        first = ui.x("search", "--onlyvisible", "--name", "^BloodOS$")
+        ui.wait("foreground editor", lambda: active("BloodOS") and online(first))
+        reset_clipboard()
+
+        def selected():
+            # Widget focus can arrive a frame after the window becomes active.
+            if not active("BloodOS"):
+                return False
+            ui.key("ctrl+c")
+            return sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3) == text[:1].encode()
+
+        ui.wait("restored selection", selected)
+        ui.evidence(first, "14-restored-layout")
+        copy_all(text)
+        ui.command("switch to workspace 2")
+        ui.wait("hidden workspace", lambda: len(ui.windows()) == 1 and active("BloodOS · Window 3"))
+        copy_all(hidden)
+        # A fresh checkpoint proves the layout and handles survived in memory.
+        ui.wait("checkpoint in other workspace", lambda: json.loads(path.read_text())["window"] == 3)
+        restored = json.loads(path.read_text())
+        assert restored["windows"] == saved["windows"]
+        fields = ("id", "window", "app", "key", "started", "path", "dirty", "draft")
+        for before, after in zip(saved["tabs"], restored["tabs"], strict=True):
+            assert all(before[k] == after[k] for k in fields)
+
+        ui.command("window 2")
+        ui.wait("detached owner", lambda: len(ui.windows()) == 2 and active("BloodOS · Window 2"))
+        copy_all(peer)
+        ui.command("quit bloodos")
+        ui.wait("foreground save prompt", lambda: active("BloodOS") and primary(first))
+        ui.evidence(first, "15-quit")
+        ui.key("Escape")
+        ui.wait("cancel save prompt", lambda: not primary(first))
+        copy_all(text)
+        assert file.read_text() == "Original"
+        crash(app)
+
+    # Omission must not be interpreted as a deliberately empty editor draft.
+    del saved["tabs"][0]["draft"]
+    malformed = json.dumps(saved).encode()
+    path.write_bytes(malformed)
+    with launch(log, project) as (app, w):
+        assert ui.screen(w).crop(APP_ROWS) == blank
+        new_draft("Private fallback")
+        time.sleep(2.2)  # A normal checkpoint would have replaced the damaged file by now.
+        crash(app)
+    assert path.read_bytes() == malformed
+
+
 def failed_quit(log, blank):
     project = ui.PROJECT.parent / "failed-quit"
     project.mkdir()
     sp.run(["git", "init", "-q"], cwd=project, check=True)
     file = project / "example.txt"
     file.write_text("Original")
-
-    def primary(w):
-        # Both Save and Retry have a blue primary button in this position.
-        red, _, blue = ui.screen(w).getpixel((800, 221))
-        return blue > red + 64
 
     with launch(log, project) as (app, w):
         edit(file.name, "Discard on quit")
@@ -360,6 +460,7 @@ if __name__ == "__main__":
         populate_and_kill(log, port, path)
         check_private_launch(log, path, blank)
         restore(log, path)
+        window_crash(log, blank)
         failed_quit(log, blank)
         other_checkout(log, path, blank)
-    print("PASS clean restart, crash, isolation, read-only, reconnect, conflicts, failed quit, live shell and no replay")
+    print("PASS clean restart, multi-window crash, isolation, read-only, reconnect, conflicts, failed quit, live shell and no replay")

@@ -102,20 +102,38 @@ int32_t bos_device_fullscreen(const uint8_t *title, size_t len) {
     return result;
 }
 
-// Request activation only after an explicit user switch to another BloodOS
-// window. The desktop window manager retains the final focus decision.
-int32_t bos_device_activate(const uint8_t *title, size_t len) {
+static uint32_t window_property(xcb_connection_t *c, xcb_window_t w, xcb_atom_t key, xcb_atom_t type) {
+    if (!key || !w) return 0;
+    xcb_get_property_reply_t *r = xcb_get_property_reply(c,
+        xcb_get_property(c, 0, w, key, type, 0, 1), NULL);
+    uint32_t value = 0;
+    if (r && r->type == type && r->format == 32 && !r->bytes_after && r->value_len == 1)
+        memcpy(&value, xcb_get_property_value(r), sizeof(value));
+    free(r);
+    return value;
+}
+
+// The window manager retains the final focus decision. Deferred recovery
+// requests may only hand off from another window of this BloodOS process.
+int32_t bos_device_activate(const uint8_t *title, size_t len, int32_t peer_only) {
     xcb_window_t w = bos_web_named_parent(title, len);
     if (!w) return 0;
     xcb_connection_t *c = xcb_connect(NULL, NULL);
     xcb_get_geometry_reply_t *geo = xcb_get_geometry_reply(c, xcb_get_geometry(c, w), NULL);
     xcb_atom_t active = existing_atom(c, "_NET_ACTIVE_WINDOW");
     int32_t sent = 0;
+    xcb_window_t from = XCB_WINDOW_NONE;
+    if (geo && active && peer_only) {
+        from = window_property(c, geo->root, active, XCB_ATOM_WINDOW);
+        if (from == w || window_property(c, from, existing_atom(c, "_NET_WM_PID"),
+                                        XCB_ATOM_CARDINAL) != (uint32_t)getpid())
+            active = XCB_ATOM_NONE;
+    }
     if (geo && active) {
         xcb_client_message_event_t request = {
             .response_type = XCB_CLIENT_MESSAGE, .window = w, .type = active, .format = 32,
-            // The shell acts as a task switcher on this explicit user action.
-            .data.data32 = { 2, XCB_CURRENT_TIME, 0, 0, 0 }
+            // Only explicit user navigation acts as a task switcher.
+            .data.data32 = { peer_only ? 1u : 2u, XCB_CURRENT_TIME, from, 0, 0 }
         };
         xcb_void_cookie_t cookie = xcb_send_event_checked(c, 0, geo->root,
             XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,

@@ -10,6 +10,10 @@ The [loopback OpenSSH test](../host/README.md#build-and-check) passed on one Lin
 
 The preview includes [device checkpoints](../README.md#recovery-and-privacy), read-only connections and [host reconciliation](../host/README.md#reconnect-after-a-failure). Run [the recovery suite](../scripts/test-recovery) with the offline provider for local coverage. It simulates a dropped relay. Repeat these checks in a disposable checkout on a real devbox before release.
 
+After a forced stop on X11, the [restart test](../tests/recovery.py) recovered three windows across two workspaces. The tiled editor regained keyboard focus and its text selection. Both chat drafts survived, one in a detached window and one in the hidden workspace. Quitting from the detached window brought the unsaved file forward. Canceling preserved the edit without writing it to disk.
+
+The [checkpoint tests](../desktop/src/recovery_tests.blood) also distinguish a missing draft field from an intentional empty file. BloodOS rejects the incomplete checkpoint and leaves it untouched.
+
 The loopback SSH test withheld two successful save replies. Reconnecting preserved later edits in the first case and kept both versions for review after a competing write in the second. Neither save was replayed.
 
 The test also withheld the acknowledgements for a new chat's first prompt and the user's **Deny** decision. Both reconnects restored the same thread and preserved the draft. The first showed the pending approval and the second showed the completed turn. The relay and offline provider each recorded one prompt and one decision for this turn.
@@ -24,7 +28,7 @@ The same desktop reconnected read-only, then regained write access. An active Br
 
 | Outcome | Acceptance check |
 | --- | --- |
-| Recover the last device checkpoint | Put a draft and a dirty file in separate windows. Hide one workspace, kill the client and reopen the same checkout. Check the original session IDs, layout and drafts. Repeat with another host, a second launch and a damaged checkpoint. Keep recovery data private to the device and isolate each host and checkout. |
+| Recover the last device checkpoint | Put a chat draft in a detached window and select text in an unsaved file in a split. Leave a second workspace hidden. Kill the client and reopen the same checkout. Before clicking, check keyboard focus and the selection. Verify session IDs, layout and drafts in both workspaces. Repeat with another host, a second launch and a damaged checkpoint. Keep recovery data private to the device and isolate each host and checkout. |
 | Quit deliberately | Edit files in two workspaces. Save one, cancel the next prompt and check the remaining draft. Repeat with Discard. Block the final checkpoint and verify Cancel keeps BloodOS open. Restore local storage and use Retry. Reopen the checkout and confirm the discarded edit stays gone. Repeat with a cleared chat draft and check that Quit anyway leaves the previous checkpoint intact. |
 | Reconnect safely | Drop SSH during a prompt, approval, terminal command and save. Verify each effect occurs at most once. Reattach to the surviving shell and thread. A stopped shell stays stopped. Repeat the lost save reply checks on a real devbox with newer local edits and a competing writer. |
 | Respect effective access | Reconnect to the same devbox read-only, then restore write access. Verify the host, checkout and access level each time. Keep editor and chat drafts local. Block saves, prompts, approvals and terminal input at both ends while read-only. Check that blocked actions never replay, agent grants stay revoked and forwarded previews require explicit reopening. |

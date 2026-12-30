@@ -7,6 +7,7 @@ struct Recovery {
     fresh: bool = false
     opened: bool = false
     writable: bool = false
+    focus_window: u64 = 0
     scope: str = ""
     due: u64 = 0
     limit: u64 = 0
@@ -49,7 +50,8 @@ struct SavedTab {
     path: str = ""
     revision: str = ""
     dirty: bool = false
-    draft: str = ""
+    // V1 always writes this field. Missing text is not an empty deletion.
+    draft: str
     caret: u64 = 0
     anchor: u64 = 0
 }
@@ -98,7 +100,7 @@ priv fn saved_window(p: Profile, restore: bool) -> SavedWindow {
 
 priv fn App.saved_tab(a: App, row: desktop.sessions.Row) -> Option<SavedTab> {
     let id = row.id
-    let tab = SavedTab { id, window: row.window, app: app_key(row.kind), alias: row.alias.clone(), open: row.open, seen: row.last_seen }
+    let tab = SavedTab { id, window: row.window, app: app_key(row.kind), alias: row.alias.clone(), open: row.open, seen: row.last_seen, draft: "" }
     match row.kind {
         .Chat => {
             let i = a.chat(id) ?? return .None
@@ -272,7 +274,10 @@ fn App.restore_checkpoint(mut a: App, raw: str) -> bool {
     let i = a.windows.find_index(|p| p.id == s.window) ?? return false
     let current = a.windows[i].clone()
     a.apply_profile(current)
-    a.want_focus = a.sessions.active != 0
+    // Window 1 was mapped before host identification. A newly mapped peer
+    // may otherwise take the keyboard even when the saved owner was empty.
+    if a.window_ids().len() > 1 { a.recovery.focus_window = a.window }
+    a.want_focus = a.sessions.active != 0 || a.recovery.focus_window != 0
     true
 }
 

@@ -321,10 +321,12 @@ priv fn run(args: Vec<str>) -> u8 needs {
             focus_due = false
             let win = a.window
             let id = a.sessions.active
-            // Workspace switches can reveal multiple previously unmapped
-            // windows. Raise the selected session's owner after map.
-            if std.mem.replace(mut a.activate_window, 0) == win {
-                let _ = desktop.device.Native.activate(std.bytes.of_str(window_title(win)).view_of())
+            // Raise the selected owner after map. Recovery can finish long
+            // after launch, so only redirect focus within our own windows.
+            let explicit = std.mem.replace(mut a.activate_window, 0) == win
+            let recovering = std.mem.replace(mut a.recovery.focus_window, 0) == win
+            if explicit || recovering {
+                let _ = desktop.device.Native.activate(std.bytes.of_str(window_title(win)).view_of(), if explicit { 0 } else { 1 })
             }
             if a.modal == .None && reveal_tab(mut r, win, id) { dirty = true }
             send(mut r, mut a, win, .FocusInput(id))

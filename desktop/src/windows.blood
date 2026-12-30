@@ -184,6 +184,8 @@ fn App.ready_to_quit(mut a: App) -> bool {
         if a.sessions.rows[i].open && a.sessions.rows[i].dirty {
             let id = a.sessions.rows[i].id
             let window = a.sessions.rows[i].window
+            // A save reply can advance Quit to a draft in a covered window.
+            if window != a.window { a.recovery.focus_window = window }
             a.enter(window)
             desktop.sessions.select(mut a.sessions, id)
             a.target = id

@@ -70,7 +70,7 @@ Use a trusted checkout. Terminal runs with the host account's privileges. WebKit
 
 BloodOS keeps **plain-text, owner-only checkpoints** in `${XDG_STATE_HOME:-$HOME/.local/state}/bloodos/device/`. They can contain checkout paths, names, layouts, unsent prompts and unsaved edits, including drafts for remote projects. Save important work explicitly. A crash can lose recent keystrokes.
 
-- Reopen the same host and checkout to restore the last checkpoint. Browser tabs start blank. Web profiles, navigation history and agent permissions stay out of checkpoints.
+- Reopen the same host and checkout to restore the last checkpoint. Use `Ctrl+Shift+K` to return to sessions in other windows and hidden workspaces. Browser tabs start blank. Web profiles, navigation history and agent permissions stay out of checkpoints.
 - If the final checkpoint fails, choose **Cancel** to stay open or fix the storage issue and choose **Retry** to save local recovery data and quit. **Quit anyway** can lose recent changes or bring back older drafts on restart.
 - Run `scripts/run --fresh --workspace "$PWD"` to skip reading and writing checkpoints for one launch. Existing checkpoints, host chat history and running terminals remain in place.
 - Use `BLOODOS_READ_ONLY=1 scripts/run --workspace "$PWD"` to inspect files and chats. You can draft locally. This connection cannot save, send prompts, approve actions or use terminals. Add `--fresh` to skip local recovery as well.
@@ -110,7 +110,7 @@ See the [build and offline cache guide](docs/toolchain.md#build-and-launch) and 
 | `scripts/test-desktop --search` | File lookup, literal text search and jumping within drafts |
 | `scripts/test-desktop --ssh` | Optional [loopback OpenSSH test](host/README.md#build-and-check) on one machine |
 | `scripts/test-agent` | Editor Find and Browser handoff |
-| `scripts/test-recovery` | Private storage, crash, read-only access, reconnect and conflicts. Requires `cc`. |
+| `scripts/test-recovery` | Private storage, crash recovery across windows and workspaces, read-only access, reconnect and conflicts. Requires `cc`. |
 | `scripts/test-distribution` | Input integrity and a relocated release build |
 | `scripts/test-installation` | Application menu, upgrades and removal after packaging |
 | `scripts/test-desktop --startup` | [Ten launches](docs/performance.md#launch) into one saved chat on a running host |

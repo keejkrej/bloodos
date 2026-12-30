@@ -50,6 +50,7 @@ test "recovery serializes only device state and restores order, detached windows
     assert b.chats[0].messages.is_empty() && b.chats[0].approvals.is_empty() && b.chats[0].draft.selected() == "his"
     assert b.chats[0].draft.value == "Keep this\nline" && b.chats[1].draft.value == "detached draft"
     assert b.windows.len() == 3 && b.workspace == 2 && b.window == 3 && b.sessions.active == 4
+    assert b.recovery.focus_window == 0
     assert b.sessions.rows[3].id == 5 && !b.sessions.rows[3].open && b.sessions.next_id == 6
     assert !b.dark && !b.sessions.grouped && desktop.sessions.collapsed_group(b.sessions, .Browser)
     assert !b.pages[0].live && b.pages[0].location.value == ""
@@ -61,6 +62,46 @@ test "recovery serializes only device state and restores order, detached windows
     assert b.sessions.stacked && b.sessions.ratio == 0.6
     assert b.files[0].buffer.dirty && desktop.editor.text(b.files[0].buffer) == "unsaved"
     assert !desktop.editor.can_save(b.files[0].buffer)
+}
+
+test "recovery requests the saved owner after mapping its peers, including an empty window" {
+    let a = recovery_fixture()
+    let file = draft_file(mut a, "draft.txt", "unsaved")
+    a.start(.Chat)
+    a.move_window(2, 0)
+    a.chats[0].draft.set("detached")
+    a.switch_workspace(0)
+    a.start(.Chat)
+    a.chats[1].draft.set("hidden")
+    a.switch_workspace(1)
+    a.enter(1)
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let b = recovery_fixture()
+    assert b.restore_checkpoint(std.json.encode(s))
+    assert b.window == 1 && b.sessions.active == file && b.window_ids() == [1, 2]
+    assert b.want_focus && b.recovery.focus_window == 1
+    a.close(file, true)
+    let .Some(empty) = a.snapshot() else { assert false; return }
+    let c = recovery_fixture()
+    assert c.restore_checkpoint(std.json.encode(empty))
+    assert c.sessions.active == 0 && c.want_focus && c.recovery.focus_window == 1
+}
+
+test "recovery distinguishes a missing dirty draft from an intentional empty file" {
+    let a = recovery_fixture()
+    a.start(.Chat)
+    let _ = draft_file(mut a, "draft.txt", "unsaved")
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let raw = std.json.encode(s)
+    let missing = raw.replace(",\"draft\":\"unsaved\"", "")
+    assert missing != raw
+    let b = recovery_fixture()
+    assert !b.restore_checkpoint(missing)
+    assert b.windows.is_empty() && b.chats.is_empty() && b.files.is_empty()
+    s.tabs[1].draft = ""
+    assert b.restore_checkpoint(std.json.encode(s))
+    assert desktop.editor.refresh_recovery(mut b.files[0].buffer, "on disk", "base", false)
+    assert desktop.editor.text(b.files[0].buffer) == "" && desktop.editor.can_save(b.files[0].buffer)
 }
 
 test "recovery rejects incompatible, corrupt, cross-workspace and late checkpoints without partial restoration" {
@@ -159,6 +200,18 @@ test "recovery coalesces rapid input and never postpones a checkpoint beyond two
     a.checkpoint_now()
     a.checkpoint()
     assert a.recovery.due <= a.now_ms
+}
+
+test "quit from a detached peer presents the unsaved editor's window" {
+    let a = recovery_fixture()
+    let file = draft_file(mut a, "draft.txt", "unsaved")
+    a.start(.Chat)
+    a.move_window(2, 0)
+    assert a.window == 2
+    let cmds = ui.Cmds.new<Msg>()
+    a.quit(mut cmds)
+    assert a.modal == .Dirty && a.target == file && a.window == 1
+    assert a.want_focus && a.recovery.focus_window == 1 && cmds.is_empty()
 }
 
 test "quit continues across workspaces after save, keeps clean tabs, and never resurrects discarded drafts" {
