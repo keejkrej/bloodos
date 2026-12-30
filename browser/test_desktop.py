@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import re
@@ -77,8 +78,9 @@ def key(chord):
     time.sleep(.22)
 
 
-def type_address(url):
-    key("ctrl+l")
+def type_address(url, *, focus=True):
+    if focus:
+        key("ctrl+l")
     sp.run(["xdotool", "type", "--clearmodifiers", "--delay", "14", "--", url], check=True, timeout=5)
 
 
@@ -88,10 +90,12 @@ def open_page(url):
 
 
 def check_address(url):
+    sp.run(["xclip", "-selection", "clipboard", "-i"], input=b"sentinel",
+           stdout=sp.DEVNULL, stderr=sp.DEVNULL, check=True, timeout=3)
     key("ctrl+l")
     key("ctrl+c")
     text = sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3).decode()
-    assert text == url, (text, url)
+    assert text == url, "Fresh address copy did not match the expected URL"
 
 
 def local_lifecycle(folder, app, w, color, server, helper):
@@ -197,13 +201,15 @@ def local_lifecycle(folder, app, w, color, server, helper):
 
 def scenario(folder, binary, decoy, first, second, local=False):
     (folder / "relay.mjs").write_text(RELAY)
+    state = folder / ("local" if local else "remote")
     env = dict(os.environ, HOME=str(folder), BLOODOS_HOME=str(folder / "state"), BLOODOS_CLIENT=str(folder / "relay.mjs"),
+               XDG_STATE_HOME=str(state),
                BLOODOS_WEB_HELPER=str(Path(__file__).with_name("bloodos-web.py").resolve()),
                BLOODOS_SSH="devbox", BLOODOS_FORWARD_PORT=str(decoy.server_port),
                FIRST=str(first.server_port), SECOND=str(second.server_port))
     if local:
         del env["BLOODOS_SSH"], env["BLOODOS_FORWARD_PORT"]
-    app = sp.Popen([binary, "--workspace", "/fixture", "--fresh"], cwd=folder, env=env)
+    app = sp.Popen([binary, "--workspace", "/fixture"], cwd=folder, env=env)
     try:
         w = wait("BloodOS", lambda: x("search", "--onlyvisible", "--name", "^BloodOS$"))
         x("windowactivate", "--sync", w)
@@ -215,24 +221,41 @@ def scenario(folder, binary, decoy, first, second, local=False):
             r, g, b = ImageGrab.grab(bbox=(left+27, top+756, left+28, top+757)).getpixel((0, 0))
             return (left, top) if g > max(r, b) + 32 else None
 
-        x0, y0 = wait("connected desktop", connected)
+        # Give each scenario an empty private state directory so that its
+        # checkpoint proves each shortcut took effect without
+        # relying on focus ring pixels at a transient Openbox position.
+        def wait_tabs(expected):
+            observed = None
+
+            def selected():
+                nonlocal observed
+                assert app.poll() is None, "Desktop exited during startup"
+                for path in (state / "bloodos/device").glob("*.json"):
+                    saved = json.loads(path.read_text())
+                    tabs = saved["tabs"]
+                    observed = [tab["app"] for tab in tabs]
+                    return (observed == expected and saved["windows"][0]["active"] == tabs[-1]["id"]
+                            and x("getactivewindow") == w)
+
+            try:
+                wait(f"active {expected[-1]} tab", selected)
+            except AssertionError as error:
+                raise AssertionError(f"{error}. Tabs: {observed}, foreground: {x('getactivewindow') == w}") from error
+
+        wait("connected desktop", connected)
+        key("ctrl+n")
+        wait_tabs(["chat"])
+        key("ctrl+t")
+        wait_tabs(["chat", "browser"])
+        x0, y0 = wait("connected browser window", connected)
 
         def color():
             return ImageGrab.grab(bbox=(x0+360, y0+350, x0+361, y0+351)).getpixel((0, 0))
 
-        # A cold renderer can still be presenting the chat when Ctrl+T
-        # returns. Check both edges of the focused address field, then
-        # prove the complete URL reached it before submitting exactly once.
-        def address_ready():
-            strip = ImageGrab.grab(bbox=(x0+840, y0+58, x0+841, y0+98))
-            return all(strip.crop((0, y, 1, y+10)).getextrema()[0][1] > 80 for y in (0, 30))
-
-        key("ctrl+n")
-        key("ctrl+t")
-        wait("focused address field", address_ready)
         logical = f"http://localhost:{decoy.server_port}"
         initial = BLOCKED if local else logical + "/"
-        type_address(initial)
+        # Ctrl+T must give the address field keyboard focus on its own.
+        type_address(initial, focus=False)
         check_address(initial)
         key("Return")
         if local:
