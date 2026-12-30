@@ -40,7 +40,7 @@ scripts/package-linux
 scripts/install-linux --workspace "$PWD"
 ```
 
-Open **BloodOS** from the application menu or run `~/.local/bin/bloodos`. The installer remembers your local checkout. For [upgrades and removal](docs/toolchain-packaging.md#install-for-your-account), keep the source checkout. Run `scripts/uninstall-linux` there under the same account. It checks for modified files before removal and preserves checkouts, recovery data and host services.
+Open **BloodOS** from the application menu or run `~/.local/bin/bloodos`. The installer remembers your local checkout. Quit all installed desktops before updating or removing the app. Keep the previous source tree, release build and matching archive for [rollback](docs/toolchain-packaging.md#upgrade-or-roll-back). Run `scripts/uninstall-linux` under the same account to remove the app. It checks for modified files and preserves checkouts, recovery data and host services.
 
 ## Keyboard shortcuts
 
@@ -116,7 +116,7 @@ See the [build and offline cache guide](docs/toolchain.md#build-and-launch) and 
 | `scripts/test-agent` | Editor Find and Browser handoff |
 | `scripts/test-recovery` | Private storage, crash recovery across windows and workspaces, read-only access, reconnect and conflicts. Requires `cc`. |
 | `scripts/test-distribution` | Input integrity and a relocated release build |
-| `scripts/test-installation` | Application menu, upgrades and removal after packaging |
+| `scripts/test-installation` | Application menu, draft and layout recovery through reinstall and removal. See [testing two builds](docs/roadmap.md#c-qualify-a-public-linux-release). |
 | `scripts/test-desktop --startup` | [Ten launches](docs/performance.md#launch) into one saved chat on a running host |
 | `scripts/test-desktop --stress` | [Input latency and resource use](docs/performance.md#typing-and-idle-cost) with 3 and 63 sessions |
 

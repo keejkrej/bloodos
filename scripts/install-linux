@@ -2,6 +2,7 @@
 """Install a verified local release for the current Linux user."""
 import argparse
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -68,6 +69,18 @@ def verify_links(links, exists):
             check(link.is_symlink() and link.readlink() == destination, f"Refusing a changed or missing link at {link}")
         else:
             check(not os.path.lexists(link), f"Refusing to overwrite {link}")
+
+
+def reserve_desktop(target):
+    # Linux refuses a write descriptor on an executing binary (ETXTBSY),
+    # and refuses new execs of that inode while we hold it. Never truncate
+    # or write the file. Detached workspace hosts use a separate executable.
+    try:
+        return os.open(target / "bloodos", os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ETXTBSY:
+            raise SystemExit("Quit BloodOS before upgrading or uninstalling it.") from None
+        raise
 
 
 def entry(command):
@@ -161,6 +174,7 @@ def main():
 
     temp = Path(tempfile.mkdtemp(prefix=".bloodos-stage-", dir=data))
     cleanup = True
+    retiring = None
     try:
         archive = args.archive or ROOT / f"out/dist/{BUNDLE}.tar.gz"
         stage = None if args.uninstall else prepare(temp, args.workspace, command, archive)
@@ -169,6 +183,8 @@ def main():
         if exists:
             verify(target, prior)
         verify_links(links, exists)
+        if exists:
+            retiring = reserve_desktop(target)
         changed = []
         try:
             for link, destination in links.items():
@@ -198,13 +214,19 @@ def main():
         if exists:
             retired = temp / "removed" if args.uninstall else stage
             try:
+                check(os.path.samestat(os.fstat(retiring), (retired / "bloodos").lstat()),
+                      "The installed executable changed.")
                 verify(retired, prior)
             except (OSError, ValueError, SystemExit) as error:
                 raise SystemExit(f"Previous installation changed during publication. Preserved at {retired}") from error
             cleanup = True
     finally:
-        if cleanup:
-            shutil.rmtree(temp)
+        try:
+            if cleanup:
+                shutil.rmtree(temp)
+        finally:
+            if retiring is not None:
+                os.close(retiring)
     print("Uninstalled BloodOS. Checkouts and recovery data were preserved." if args.uninstall else
           f"Installed BloodOS. Open it from the application menu or run {command}")
 

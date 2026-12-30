@@ -1,9 +1,11 @@
 """Exercise the local Linux installer, menu and CLI only in a private test home."""
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess as sp
@@ -24,6 +26,11 @@ for path in [home, project, other, relative]:
 os.environ.update(HOME=str(home), XDG_DATA_HOME=str(data), XDG_STATE_HOME=str(lab / "state"),
                   XDG_CONFIG_HOME=str(lab / "config"), XDG_CACHE_HOME=str(lab / "cache"),
                   BLOODOS_HOME=str(lab / "service"), UNRELATED_TOKEN="never-store-me")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import desktop as ui
+import recovery
+
+previous = Path(sys.argv[3])
 app = data / app_id
 command = home / ".local/bin/bloodos"
 entry = data / f"applications/{app_id}.desktop"
@@ -46,7 +53,36 @@ def runtime(workspace):
     return lab / "service/workspaces" / key / "userdata/server-runtime.json"
 
 
-def inspect(workspace, menu=False, *, cwd=None):
+def stop_installed(executable, *, service=False):
+    # Compare against an open file, even if a failed assertion followed an
+    # exchange/uninstall, or a startup failure left no runtime record to read.
+    identity = os.fstat(executable.fileno())
+    for path in Path("/proc").glob("[0-9]*/exe"):
+        try:
+            if not os.path.samestat(identity, path.stat()):
+                continue
+            fd = os.pidfd_open(int(path.parent.name))
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        try:
+            if not os.path.samestat(identity, path.stat()):
+                continue
+            if service:
+                args = (path.parent / "cmdline").read_bytes().split(b"\0")
+                bases = {os.fsencode(runtime(p).parent.parent) for p in (project, other, relative)}
+                private = any(k == b"--base-dir" and v in bases for k, v in zip(args, args[1:]))
+                if args[1:2] != [b"serve"] or not private:
+                    continue
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+            assert select.select([fd], [], [], 5)[0], "Private process did not stop"
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def installed(workspace, *, menu=False, cwd=None, default=False):
     # The graphical environment lacks our private Node bin. The launcher
     # should find the Node selected at installation without copying the PATH.
     env = dict(os.environ, PATH="/usr/bin:/bin")
@@ -54,35 +90,101 @@ def inspect(workspace, menu=False, *, cwd=None):
     if cwd is not None:
         env["PWD"] = str(project)  # Deliberately stale and equal to the saved default.
     client = None
-    try:
-        if menu:
-            sp.run(["gtk-launch", app_id], cwd=lab, env=env, check=True, timeout=10)
-        else:
-            client = sp.Popen([command, "--workspace", argument], cwd=cwd or lab, env=env)
-        until = time.monotonic() + 20
-        while time.monotonic() < until:
-            window = sp.run(["xdotool", "search", "--onlyvisible", "--name", "^BloodOS$"],
-                            text=True, capture_output=True)
-            if window.stdout and runtime(workspace).is_file():
-                pid = int(run("xdotool", "getwindowpid", window.stdout.splitlines()[0]))
-                proc = Path("/proc") / str(pid)
-                assert (proc / "exe").resolve() == app / "bloodos"
-                assert (proc / "cmdline").read_bytes().split(b"\0")[1:] == [b"--workspace", os.fsencode(argument), b""]
-                assert not (lab / "unwanted").exists()
-                return
-            time.sleep(.1)
-        raise TimeoutError("Installed window and host did not start")
-    finally:
-        # Match only executables running from the disposable installation.
-        for executable in [app / "bloodos", app / "bloodcode"]:
-            for path in Path("/proc").glob("[0-9]*/exe"):
-                if path.resolve() == executable:
-                    try:
-                        os.kill(int(path.parent.name), signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
-        if client:
-            client.wait(timeout=5)
+    with (app / "bloodos").open("rb") as desktop, (app / "bloodcode").open("rb") as server:
+        try:
+            if menu:
+                sp.run(["gtk-launch", app_id], cwd=lab, env=env, check=True, timeout=10)
+            else:
+                args = [] if default else ["--workspace", argument]
+                client = sp.Popen([command, *args], cwd=cwd or lab, env=env)
+            w = ui.wait("installed desktop", lambda: next(iter(ui.windows()), None), timeout=20)
+            ui.focus(w)
+            ui.wait("connected workspace", lambda: recovery.online(w), timeout=20)
+            proc = Path("/proc") / ui.x("getwindowpid", w)
+            assert (proc / "exe").resolve() == app / "bloodos"
+            assert (proc / "cmdline").read_bytes().split(b"\0")[1:] == [b"--workspace", os.fsencode(argument), b""]
+            host = json.loads(runtime(workspace).read_text())["pid"]
+            assert Path(f"/proc/{host}/exe").resolve() == app / "bloodcode"
+            assert not (lab / "unwanted").exists()
+            yield w
+        except Exception:
+            ui.screenshot_on_error()
+            raise
+        finally:
+            try:
+                stop_installed(desktop)
+                if client:
+                    client.wait(timeout=5)
+            finally:
+                stop_installed(server, service=True)
+            ui.wait("installed desktop exit", lambda: not ui.windows())
+
+
+def checkpoint(workspace):
+    for path in (lab / "state/bloodos/device").glob("*.json"):
+        state = json.loads(path.read_text())
+        if state["scope"] == f"local:{workspace}":
+            return path, state
+
+
+note = project / "notes.txt"
+editor = "Unsaved editor text"
+message = "Unsent project prompt"
+peer = "Unsent second prompt"
+
+
+def tiled():
+    result = checkpoint(project)
+    if not result:
+        return
+    path, state = result
+    tabs = state["tabs"]
+    if len(tabs) == 2 and state["windows"][0]["secondary"]:
+        file, chat = tabs
+        window, = state["windows"]
+        assert file["path"] == note.name and file["dirty"] and file["draft"] == editor
+        assert chat["app"] == "chat" and not chat["started"] and chat["draft"] == message
+        assert (window["primary"], window["secondary"]) == (chat["id"], file["id"])
+        return path, state
+
+
+def restored(text):
+    recovery.reset_clipboard()
+
+    def copied():
+        ui.key("ctrl+a")
+        ui.key("ctrl+c")
+        time.sleep(.15)
+        return sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3) == text.encode()
+    ui.wait("restored draft focus", copied)
+
+
+def verify_project(label, original, *, default):
+    prior = tiled()[1]["tabs"][0]["caret"]
+    with installed(project, default=default) as w:
+        restored(editor)
+        ui.evidence(w, label)
+        ui.key("ctrl+shift+k")
+        time.sleep(.25)
+        ui.type_text("New chat")
+        ui.key("Return")
+        restored(message)
+        ui.command(note.name)
+        restored(editor)
+        # Force the desktop to write a new checkpoint. The old bytes alone
+        # cannot establish that the launcher actually restored both drafts.
+        ui.key("Home" if prior else "End")
+
+        def rewritten():
+            result = tiled()
+            if (result and result[1]["tabs"][0]["caret"] == (0 if prior else len(editor))
+                    and result[1]["windows"] == original["windows"]):
+                return result[1]
+        state = ui.wait("restored editor and chat", rewritten)
+        for before, after in zip(original["tabs"], state["tabs"], strict=True):
+            for field in ("id", "app", "window", "key", "dirty", "draft", "revision"):
+                assert before[field] == after[field]
+        assert note.read_text() == "Original"
 
 
 def fail_before_rename():
@@ -163,32 +265,84 @@ project.rename(lab / "temporarily unavailable")
 run(command, reject="saved workspace is unavailable")
 (lab / "temporarily unavailable").rename(project)
 run(command, "--doctor", env=dict(os.environ, PATH="/usr/bin:/bin"))
+
+
+def upgrades():
+    older = previous / installer
+    if previous != Path.cwd():
+        run(older, "--workspace", project)
+    assert (app / "bloodos").read_bytes() == (previous / "out/bloodos").read_bytes()
+    note.write_text("Original")
+    with installed(project, default=True) as w:
+        recovery.edit(note.name, editor)
+        recovery.new_draft(message)
+        ui.command("tile right")
+        path, saved = ui.wait("both unsaved drafts in split", tiled)
+        ui.evidence(w, "01-saved")
+        initial = path.read_bytes()
+        before = app.stat().st_ino
+        for args in [(installer, "--workspace", other), (uninstaller,)]:
+            run(*args, reject="Quit BloodOS")
+            assert before == app.stat().st_ino and all(item.exists() for item in paths)
+            assert path.read_bytes() == initial
+            assert not (lab / "unwanted").exists()
+    # The client stopped after autosave. Replacing the install cannot save edits.
+    bad = lab / "damaged.tar.gz"
+    bad.write_bytes(b"damaged")
+    run(installer, "--archive", bad, "--workspace", other, reject="Archive differs")
+    fail_before_rename()
+    late_change("prepare")
+    assert (app / "late-file").read_text() == "keep"
+    (app / "late-file").unlink()
+    assert before == app.stat().st_ino and all(path.exists() for path in paths)
+    assert path.read_bytes() == initial
+    run(installer, "--workspace", other)
+    assert before != app.stat().st_ino and json.loads((app / "install.json").read_text())["workspace"] == str(other)
+    assert (app / "bloodos").read_bytes() == Path("out/bloodos").read_bytes()
+    late_change("publish")
+    assert any(path.read_text() == "keep" for path in data.glob(".bloodos-stage-*/bloodos-linux-x86_64/late-file"))
+    print("ok    rejected damaged upgrade, preserved late writes, and switched the verified install")
+
+    assert path.read_bytes() == initial
+    with installed(other, default=True) as w:
+        recovery.new_draft(peer)
+
+        def second():
+            result = checkpoint(other)
+            if result and len(result[1]["tabs"]) == 1 and result[1]["tabs"][0]["draft"] == peer:
+                return result[0]
+        other_path = ui.wait("other default checkout", second)
+        ui.evidence(w, "02-other")
+    assert path.read_bytes() == initial
+    other_bytes = other_path.read_bytes()
+    verify_project("03-upgraded", saved, default=False)
+    assert other_path.read_bytes() == other_bytes
+
+    prior = path.read_bytes()
+    run(older, "--workspace", project)
+    assert (app / "bloodos").read_bytes() == (previous / "out/bloodos").read_bytes()
+    assert path.read_bytes() == prior and json.loads((app / "install.json").read_text())["workspace"] == str(project)
+    verify_project("04-rolled-back", saved, default=True)
+    assert other_path.read_bytes() == other_bytes
+    return {p: p.read_bytes() for p in (path, other_path)}
+
+
 wm = sp.Popen(["openbox", "--sm-disable"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
 try:
     time.sleep(.4)
-    inspect(relative, cwd=relative)
-    inspect(other)
+    with installed(relative, cwd=relative):
+        pass
+    with installed(other):
+        pass
     assert not runtime(project).exists()
-    inspect(project, menu=True)
+    with installed(project, menu=True):
+        pass
+    print("ok    menu, absolute and relative CLI overrides, stale PWD and restricted desktop PATH")
+    retained = upgrades()
 finally:
     wm.terminate()
     wm.wait(timeout=5)
-print("ok    menu, absolute and relative CLI overrides, stale PWD and restricted desktop PATH")
-
-before = app.stat().st_ino
-bad = lab / "damaged.tar.gz"
-bad.write_bytes(b"damaged")
-run(installer, "--archive", bad, "--workspace", other, reject="Archive differs")
-fail_before_rename()
-late_change("prepare")
-assert (app / "late-file").read_text() == "keep"
-(app / "late-file").unlink()
-assert before == app.stat().st_ino and all(path.exists() for path in paths)
-run(installer, "--workspace", other)
-assert before != app.stat().st_ino and json.loads((app / "install.json").read_text())["workspace"] == str(other)
-late_change("publish")
-assert any(path.read_text() == "keep" for path in data.glob(".bloodos-stage-*/bloodos-linux-x86_64/late-file"))
-print("ok    rejected damaged upgrade, preserved late writes, and switched the verified install")
+print("ok    preserved drafts and split layout across update and rollback")
 
 (app / "extra").write_text("foreign")
 run(uninstaller, reject="modified files")
@@ -207,5 +361,6 @@ host_file = runtime(project).parent / "preserve"
 host_file.write_text("history")
 run(uninstaller)
 assert not app.exists() and not any(os.path.lexists(path) for path in paths)
+assert all(path.read_bytes() == saved for path, saved in retained.items())
 assert marker.read_text() == "unsaved" and project.is_dir() and host_file.read_text() == "history"
 print("ok    protected foreign content, uninstalled owned files and preserved recovery")

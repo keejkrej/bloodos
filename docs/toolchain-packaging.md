@@ -38,7 +38,23 @@ The override applies to one launch. Pass the checkout as a separate argument aft
 
 The installer compares the archive byte for byte with the local release, checks its manifest and stages a private copy under `${XDG_DATA_HOME:-$HOME/.local/share}/io.github.keejkrej.BloodOS`. To install a relocated copy of the same archive, add `--archive /path/to/bloodos-linux-x86_64.tar.gz`. The app uses a private settings file for the two paths. The CLI, menu entry and icon are links to managed files. The installer does not change shell startup files.
 
-Quit BloodOS before upgrading. Rebuild, package and run the same install command. Linux must support exchanging directories atomically on the chosen filesystem. The installer refuses a damaged archive or an existing unrelated app or launcher. To remove an unchanged installation, use the same account and XDG settings and run this command in the source checkout.
+### Upgrade or roll back
+
+Save important edits and choose **Quit BloodOS** in each running instance. The current installer refuses to replace or remove a running desktop. Older installers may lack this check. Linux must support atomic directory exchange on the chosen filesystem.
+
+Keep the previous trusted source tree with its release build and archive in `out/`. Build and package the new revision in a separate directory, then run its install command with the same account, XDG settings and desired checkout. The installer refuses a damaged archive or an unrelated app or launcher.
+
+To roll back, quit again. Run this command in the previous source tree with the original checkout path.
+
+```sh
+scripts/install-linux --workspace "/absolute/path/to/checkout"
+```
+
+Each installer checks the archive against its own local build. Keeping the archive alone is insufficient. Reinstalling changes the application and its launch settings. It leaves project files, host history and recovery data at their current versions. Verify checkpoint compatibility before relying on an older client to restore drafts.
+
+### Remove the app
+
+To remove an unchanged installation, quit the desktop and use the same account and XDG settings. Run this command in the source checkout.
 
 ```sh
 scripts/uninstall-linux
