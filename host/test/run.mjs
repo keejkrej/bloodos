@@ -62,6 +62,64 @@ function client(readOnly = false, preload) {
     return { rpc, take, async close() { child.stdin.end(); await once(child, "exit") } }
 }
 
+async function reattachDuringRefresh(chat) {
+    // The first attach reads history and starts the live subscription. Signal
+    // a refresh and fail its read with and without a superseding attach.
+    const shim = join(temp, "chat-refresh.mjs")
+    writeFileSync(shim, `
+globalThis.WebSocket = class extends WebSocket {
+    reads = 0
+    send(data) {
+        const { tag, id, _tag, requestId } = JSON.parse(data)
+        const emit = frame => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) }))
+        const mark = probe => process.stdout.write(JSON.stringify({ probe }) + "\\n")
+        if (tag === "orchestration.subscribeThread") {
+            if (++this.reads === 2) {
+                this.watch = id
+                setImmediate(() => emit({ _tag: "Chunk", requestId: id, values: [{ kind: "change" }] }))
+            } else if (this.reads === 3) {
+                this.held = id
+                mark("held")
+                return
+            } else if (this.reads > 3 && !this.held) mark("retry")
+        } else if (_tag === "Interrupt" && requestId === this.watch) {
+            mark("stopped")
+        } else if (tag === "projects.readFile" && this.held) {
+            emit({ _tag: "Exit", requestId: this.held, exit: { _tag: "Failure", cause: [] } })
+            this.held = undefined
+        }
+        super.send(data)
+    }
+}
+`)
+    const hold = async observer => {
+        await observer.take(m => m.event === "ready")
+        await observer.rpc("chat.attach", { ...chat, chatDeltas: true })
+        const { sequence, ...initial } = await observer.take(m => m.event === "chat.state")
+        assert.equal(sequence, 1)
+        await observer.take(m => m.probe === "held")
+        return initial
+    }
+    const result = m => m.probe || m.event === "chat.error"
+    const current = client(true, shim)
+    await hold(current)
+    await current.rpc("file.read", { path: "one.txt" })
+    assert.equal((await current.take(result)).probe, "stopped")
+    const error = await current.take(result)
+    assert.equal(error.event, "chat.error")
+    assert.equal(error.session, chat.session)
+    await current.close()
+
+    const observer = client(true, shim)
+    const initial = await hold(observer)
+    await observer.rpc("chat.attach", chat)
+    assert.deepEqual(await observer.take(m => m.event === "chat.state"), initial)
+    await observer.rpc("file.read", { path: "one.txt" })
+    const next = await observer.take(result)
+    assert.equal(next.probe, "retry", "a superseded read failure ended the fresh subscription")
+    return observer
+}
+
 async function checkTerminalInterruption() {
     // Interrupt a real viewer on resize without killing the PTY or the relay.
     // Reject one retry. Separate synthetic handles model failed PTY launches.
@@ -340,12 +398,17 @@ exec node "$(dirname "$0")/fixture.mjs" ${name} "$@"
     let transcript = await reader.take(m => m.event === "chat.state")
     assert.equal(transcript.sequence, 1)
     assert.deepEqual(transcript.approvals, [approval])
+    const recovered = await reattachDuringRefresh(chat)
     await c.rpc("chat.approve", answer)
     await c.take(m => m.event === "agent.end" && m.run === offer.run)
     const legacy = await c.take(m => m.status === "idle" && m.messages.some(x => x.role === "assistant"))
     assert.equal(legacy.event, "chat.state")
     assert.equal(legacy.model, "stand-in")
     assert.equal(legacy.sequence, undefined)
+    assert.deepEqual(await recovered.take(m => m.event === "chat.error" ||
+        (m.status === "idle" && m.messages.some(x => x.role === "assistant"))), legacy)
+    await recovered.close()
+    console.log("ok   late failed chat refresh preserves the new snapshot and live updates")
     do {
         transcript = applyChatFrame(transcript, await reader.take(m => m.event === "chat.delta"))
     } while (transcript.status !== "idle" || !transcript.messages.some(x => x.role === "assistant"))

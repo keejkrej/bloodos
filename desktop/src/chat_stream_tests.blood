@@ -6,33 +6,39 @@ priv fn stream_shell() -> App {
     a.chats[0].started = true
     a.chats[0].draft.set("typing during a stream")
     a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 1, status: "running",
-        messages: [Line { role: "user", text: "Which test?" }, Line { role: "assistant", text: "猫💡" }],
-        approvals: [Approval { requestId: "pending" }] }))
+        messages: .Some([Line { role: "user", text: "Which test?" }, Line { role: "assistant", text: "猫💡" }]),
+        approvals: .Some([Approval { requestId: "pending", title: "Review pending" }]) }))
     a
 }
 
 test "chat deltas preserve Unicode and apply tool rows, status and approvals atomically" {
     let a = stream_shell()
     let delta = Reply { event: "chat.delta", session: "view-1", sequence: 2, status: "running",
-        skip: 1, keep: 1, trimBytes: 3, append: " café", messages: [Line { role: "tool", text: "stdout\n" }] }
+        skip: 1, keep: 1, trimBytes: 3, append: " café", messages: .Some([Line { role: "tool", text: "stdout\n" }]),
+        approvals: .Some([]) }
     a.receive(std.json.encode(delta))
     assert a.chats[0].messages.len() == 2 && a.chats[0].approvals.is_empty()
     assert a.chats[0].messages[0].text == "💡 café" && a.chats[0].messages[1].role == "tool"
     a.receive(std.json.encode(delta))
-    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 1, status: "failed" }))
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 1, status: "failed",
+        approvals: .Some([]), messages: .Some([]) }))
     assert a.chats[0].messages[0].text == "💡 café" && a.is_busy(1) && a.out.is_empty()
     a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 3, status: "idle",
-        keep: 2, append: "ok", messages: [Line { role: "assistant", text: "Done" }] }))
+        keep: 2, append: "ok", messages: .Some([Line { role: "assistant", text: "Done" }]),
+        approvals: .Some([]) }))
     assert a.chats[0].messages[1].text == "stdout\nok" && a.chats[0].messages[2].text == "Done"
     assert !a.is_busy(1) && a.chats[0].draft.value == "typing during a stream"
 }
 
 test "chat labels follow the latest committed update and clear on legacy hosts" {
     let a = stream_shell()
-    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 2, model: "custom-model" }))
-    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 2, model: "stale" }))
+    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 2, model: "custom-model",
+        status: "idle", approvals: .Some([]), messages: .Some([]) }))
+    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 2, model: "stale",
+        status: "idle", approvals: .Some([]), messages: .Some([]) }))
     assert a.chats[0].model == "custom-model"
-    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 3 }))
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 3,
+        status: "idle", approvals: .Some([]), messages: .Some([]) }))
     assert a.chats[0].model == ""
 }
 
@@ -40,11 +46,13 @@ test "a long live transcript retains all 100 rows and slides in order" {
     let a = stream_shell()
     for i in 2u64..100 {
         a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: i, status: "running",
-            keep: i, messages: [Line { role: "assistant", text: "Offline message $i" }] }))
+            keep: i, messages: .Some([Line { role: "assistant", text: "Offline message $i" }]),
+            approvals: .Some([]) }))
     }
     assert a.chats[0].messages.len() == 100
     a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 100, status: "idle",
-        skip: 2, keep: 98, append: " complete", messages: [Line { role: "tool", text: "ok" }] }))
+        skip: 2, keep: 98, append: " complete", messages: .Some([Line { role: "tool", text: "ok" }]),
+        approvals: .Some([]) }))
     for i in 0u64..97 { assert a.chats[0].messages[i].text == "Offline message ${i + 2}" }
     assert a.chats[0].messages[97].text == "Offline message 99 complete"
     assert a.chats[0].messages[98].text == "ok" && a.out.is_empty()
@@ -56,6 +64,9 @@ test "a sequence gap or malformed slice requests one full state and never replay
         let a = stream_shell()
         let frame = bad.clone()
         frame.event = "chat.delta"
+        frame.status = "idle"
+        frame.messages = .Some([])
+        frame.approvals = .Some([])
         frame.session = "view-1"
         a.receive(std.json.encode(frame))
         a.receive(std.json.encode(frame))
@@ -65,27 +76,155 @@ test "a sequence gap or malformed slice requests one full state and never replay
         assert req.op == "chat.attach" && !req.chatDeltas && req.session == "view-1"
         assert a.chats[0].messages[1].text == "猫💡"
         a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", status: "idle",
-            messages: [Line { role: "assistant", text: "fresh" }] }))
-        a.receive(std.json.encode(Reply { op: "chat.attach", id: req.id, ok: true }))
+            messages: .Some([Line { role: "assistant", text: "fresh" }]),
+            approvals: .Some([]) }))
+        a.receive(std.json.encode(Reply { op: "chat.attach", session: "view-1", id: req.id, ok: true }))
         assert !a.chats[0].refreshing && a.chats[0].messages.len() == 1 && a.chats[0].messages[0].text == "fresh"
+        a.receive(std.json.encode(frame))
+        assert !a.chats[0].unavailable && a.can_send(1)
+        // An unnumbered delta cannot belong to the old incremental stream.
+        frame.sequence = 0
         a.receive(std.json.encode(frame))
         assert a.chats[0].unavailable && !a.can_send(1)
         assert a.out.len() == 1 && a.chats[0].draft.value == "typing during a stream"
     }
 }
 
+test "chat recovers a missing first snapshot before the send receipt without replay" {
+    for success in [true, false] {
+        let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+        a.start(.Chat)
+        a.chats[0].draft.set("First turn")
+        a.send_chat(1)
+        a.chats[0].draft.set("Next draft")
+        let gap = Reply { event: "chat.delta", session: "view-1", sequence: 2, status: "running",
+            approvals: .Some([]), messages: .Some([]) }
+        a.receive(std.json.encode(gap))
+        a.receive(std.json.encode(gap))
+        assert a.out.len() == 2 && a.chats[0].refreshing
+        let req: Request = std.json.decode(a.out[1])?
+        assert req.op == "chat.attach" && req.session == "view-1" && !req.chatDeltas
+        a.receive(std.json.encode(Reply { op: "chat.send", id: 1, session: "view-1", ok: success }))
+        assert !a.can_send(1) && a.out.len() == 2
+        a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", status: "running",
+            messages: .Some([Line { role: "user", text: "First turn" }]), approvals: .Some([Approval { requestId: "review", title: "Review review" }]) }))
+        a.receive(std.json.encode(Reply { op: "chat.attach", id: req.id, session: "view-1", ok: true }))
+        gap.sequence = 3
+        gap.status = "idle"
+        a.receive(std.json.encode(gap))
+        a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 1, status: "idle",
+            approvals: .Some([]), messages: .Some([]) }))
+        assert a.is_busy(1) && a.pending_approval(1) && !a.chats[0].unavailable
+        assert a.chats[0].messages.len() == 1 && a.chats[0].messages[0].text == "First turn"
+        assert a.chats[0].draft.value == "Next draft" && a.out.len() == 2
+        a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", status: "idle",
+            approvals: .Some([]), messages: .Some([]) }))
+        assert a.can_send(1) && !a.pending_approval(1)
+        a.send_chat(1)
+        let next: Request = std.json.decode(a.out[2])?
+        assert next.op == "chat.send" && !next.chatDeltas && next.text == "Next draft"
+    }
+}
+
+test "chat recovery needs an explicit transcript, approval list and valid run status" {
+    for fields in ["\"status\":\"idle\",\"messages\":[{}],\"approvals\":[]",
+        "\"status\":\"idle\",\"messages\":[{\"role\":\"assistant\"}],\"approvals\":[]",
+        "\"status\":\"idle\",\"messages\":[],\"approvals\":[{\"requestId\":\"missing-title\"}]",
+        "\"status\":\"idle\",\"messages\":[],\"approvals\":[{\"title\":\"No ID\"}]",
+        "\"status\":\"idle\",\"approvals\":[]", "\"status\":\"idle\",\"messages\":[]",
+        "\"messages\":[],\"approvals\":[]", "\"messages\":[],\"approvals\":[],\"status\":\"unknown\""] {
+        let a = stream_shell()
+        a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 3,
+            status: "idle", approvals: .Some([]), messages: .Some([]) }))
+        a.receive("{\"event\":\"chat.state\",\"session\":\"view-1\",$fields}")
+        a.receive(std.json.encode(Reply { op: "chat.attach", id: a.seq, session: "view-1", ok: true }))
+        assert a.chats[0].unavailable && !a.can_send(1) && a.out.len() == 1
+        assert a.chats[0].messages.len() == 2 && a.chats[0].draft.value == "typing during a stream"
+    }
+}
+
+test "chat recovery does not repeat the attach after a delayed failed approval" {
+    let a = stream_shell()
+    a.issue(1, Request { op: "chat.approve", session: "view-1", requestId: "pending" })
+    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 3,
+        status: "idle", approvals: .Some([]), messages: .Some([]) }))
+    a.receive(std.json.encode(Reply { op: "chat.approve", id: 1, session: "view-1", code: "timeout" }))
+    assert a.chats[0].refreshing && a.out.len() == 2
+    a.receive(std.json.encode(Reply { op: "chat.attach", id: 2, session: "view-1", ok: true }))
+    assert a.chats[0].unavailable && !a.can_send(1)
+}
+
+test "a completed recovery supersedes older failed reads and decisions" {
+    for op in ["chat.attach", "chat.approve"] {
+        let a = stream_shell()
+        if op == "chat.attach" {
+            a.attach(1)
+            a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 2,
+                status: "running", messages: .Some([]), approvals: .Some([]) }))
+        } else { a.issue(1, Request { op: op.clone(), session: "view-1", requestId: "pending" }) }
+        a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 4,
+            status: "running", messages: .Some([]), approvals: .Some([]) }))
+        a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", status: "idle",
+            messages: .Some([Line { role: "assistant", text: "Done" }]), approvals: .Some([]) }))
+        a.receive(std.json.encode(Reply { op: "chat.attach", session: "view-1", id: 2, ok: true }))
+        a.receive(std.json.encode(Reply { op: op.clone(), session: "view-1", id: 1, code: "timeout" }))
+        assert a.out.len() == 2 && a.can_send(1) && a.chats[0].messages[0].text == "Done"
+    }
+}
+
+test "a delayed failed decision restores only a still offered approval after recovery" {
+    for outcome in ["failed", "accepted", "withdrawn"] {
+        let a = stream_shell()
+        let decision = Request { op: "chat.approve", session: "view-1", requestId: "pending" }
+        a.issue(1, decision.clone())
+        a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 4,
+            status: "running", messages: .Some([]), approvals: .Some([]) }))
+        let state = Reply { event: "chat.state", session: "view-1", status: "running", messages: .Some([]),
+            approvals: .Some([Approval { requestId: "pending", title: "Fresh title" }]) }
+        a.receive(std.json.encode(state))
+        a.receive(std.json.encode(Reply { op: "chat.attach", session: "view-1", id: 2, ok: true }))
+        if outcome == "withdrawn" {
+            state.approvals = .Some([])
+            a.receive(std.json.encode(state))
+        }
+        assert !a.pending_approval(1)
+        a.issue(1, decision.clone())
+        a.receive(std.json.encode(Reply { op: "chat.approve", session: "view-1", id: 1, ok: outcome == "accepted" }))
+        assert a.out.len() == 2 && a.is_busy(1) && a.pending_approval(1) == (outcome == "failed")
+        if outcome == "failed" { assert a.chats[0].approvals[0].title == "Fresh title" }
+    }
+}
+
+test "a contradictory recovery receipt cannot authorize more chat actions" {
+    for ack in [Reply { session: "wrong" }, Reply { session: "view-1", code: "timeout" }] {
+        let a = stream_shell()
+        a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 3,
+            status: "running", messages: .Some([]), approvals: .Some([]) }))
+        a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", status: "idle",
+            messages: .Some([]), approvals: .Some([]) }))
+        let r = ack.clone()
+        r.op = "chat.attach"
+        r.id = a.seq
+        r.ok = true
+        a.receive(std.json.encode(r))
+        assert !a.can_send(1) && a.chats[0].unavailable && a.chats[0].draft.value == "typing during a stream"
+    }
+}
+
 test "chat rejects missing and excessive snapshots without erasing drafts" {
     let a = stream_shell()
     a.attach(1)
-    a.receive(std.json.encode(Reply { op: "chat.attach", id: a.seq, ok: true }))
+    a.receive(std.json.encode(Reply { op: "chat.attach", session: "view-1", id: a.seq, ok: true }))
     assert a.chats[0].unavailable && !a.chats[0].refreshing && !a.can_send(1)
     let b = stream_shell()
     let rows: Vec<Line> = []
-    for _ in 0..250u64 { rows.push(Line { text: "x" }) }
-    b.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 1, messages: rows.clone() }))
+    for _ in 0..250u64 { rows.push(Line { role: "user", text: "x" }) }
+    b.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 1, messages: .Some(rows.clone()),
+        status: "idle", approvals: .Some([]) }))
     assert b.chats[0].refreshing && b.chats[0].messages.len() == 2
-    rows.push(Line { text: "x" })
-    b.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", messages: rows }))
+    rows.push(Line { role: "user", text: "x" })
+    b.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", messages: .Some(rows),
+        status: "idle", approvals: .Some([]) }))
     assert b.chats[0].unavailable && b.chats[0].draft.value == "typing during a stream" && b.out.len() == 1
 }
 
@@ -100,7 +239,8 @@ test "chat reconnect forgets the old sequence, including when a legacy host only
         let req: Request = std.json.decode(a.out[1])?
         assert req.op == "chat.attach" && req.chatDeltas
         a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: number, status: "idle",
-            messages: [Line { role: "assistant", text: "restored $number" }] }))
+            messages: .Some([Line { role: "assistant", text: "restored $number" }]),
+            approvals: .Some([]) }))
         assert !a.chats[0].refreshing && a.chats[0].messages[0].text == "restored $number"
         assert a.chats[0].draft.value == "typing during a stream" && a.out.len() == 2
     }
@@ -110,12 +250,13 @@ test "chat decisions stay hidden across overlapping snapshots without losing oth
     let a = stream_shell()
     let answer = Request { op: "chat.approve", session: "view-1", requestId: "pending", allow: true }
     a.issue(1, answer.clone())
-    let both: Vec<Approval> = [Approval { requestId: "pending" }, Approval { requestId: "other" }]
+    let both: Vec<Approval> = [Approval { requestId: "pending", title: "Review pending" }, Approval { requestId: "other", title: "Review other" }]
     a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, status: "running",
-        keep: 2, append: "!", approvals: both.clone() }))
+        keep: 2, append: "!", approvals: .Some(both.clone()), messages: .Some([]) }))
     assert a.chats[0].approvals.len() == 1 && a.chats[0].approvals[0].requestId == "other"
     a.receive(std.json.encode(Reply { op: "chat.approve", session: "view-1", id: a.seq, ok: true }))
-    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 3, status: "running", approvals: both }))
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 3, status: "running", approvals: .Some(both),
+        messages: .Some([]) }))
     a.issue(1, move answer)
     assert a.out.len() == 1 && a.chats[0].approvals.len() == 1
     a.issue(1, Request { op: "chat.approve", session: "view-1", requestId: "other" })
@@ -123,7 +264,7 @@ test "chat decisions stay hidden across overlapping snapshots without losing oth
     a.receive(std.json.encode(Reply { op: "chat.approve", session: "view-1", id: a.seq, code: "timeout" }))
     assert a.out.len() == 3 && a.out[2].contains("chat.attach")
     a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 4, status: "running",
-        approvals: [Approval { requestId: "other" }] }))
+        approvals: .Some([Approval { requestId: "other", title: "Review other" }]), messages: .Some([]) }))
     a.issue(1, Request { op: "chat.approve", session: "view-1", requestId: "other" })
     assert a.out.len() == 3
     a.receive(std.json.encode(Reply { op: "chat.attach", session: "view-1", id: a.seq, ok: true }))
@@ -151,7 +292,7 @@ test "chat first prompt uncertainty checks only its own handle before accepting 
     a.send_chat(1)
     assert a.out.len() == 5 && a.out[4].contains("chat.attach") && a.chats[0].started
     a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", status: "running",
-        approvals: [Approval { requestId: "waiting" }] }))
+        approvals: .Some([Approval { requestId: "waiting", title: "Review waiting" }]), messages: .Some([]) }))
     a.receive(std.json.encode(Reply { op: "chat.attach", session: "view-1", id: a.seq, ok: true }))
     assert a.pending_approval(1) && !a.can_send(1) && a.can_send(2)
     assert a.out.len() == 5 && a.chats[0].draft.value == "New draft" && a.chats[1].draft.value == "New draft"
@@ -192,11 +333,13 @@ test "chat reconnect supersedes a pending first prompt lookup and never replays 
 
 test "chat established prompt uncertainty reattaches and requires a fresh snapshot" {
     let a = stream_shell()
-    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 2, status: "idle" }))
+    a.receive(std.json.encode(Reply { event: "chat.delta", session: "view-1", sequence: 2, keep: 2, status: "idle",
+        approvals: .Some([]), messages: .Some([]) }))
     a.send_chat(1)
     a.receive(std.json.encode(Reply { op: "chat.send", id: a.seq, session: "view-1", code: "operation_failed" }))
     assert !a.can_send(1) && a.out.len() == 2 && a.out[1].contains("chat.attach")
-    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 3, status: "idle" }))
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", sequence: 3, status: "idle",
+        approvals: .Some([]), messages: .Some([]) }))
     assert !a.can_send(1)
     a.receive(std.json.encode(Reply { op: "chat.attach", id: a.seq, session: "view-1", ok: true }))
     assert a.can_send(1) && a.chats[0].draft.value == "typing during a stream" && a.out.len() == 2

@@ -16,14 +16,15 @@ priv fn message_bytes(lines: Vec<Line>) -> u64 {
 
 priv fn apply_delta(mut chat: Chat, r: Reply) -> bool {
     if chat.sequence == 0 || r.sequence > MAX_SEQUENCE || r.sequence != chat.sequence + 1 { return false }
+    let .Some(messages) = r.messages else { return false }
     let n = chat.messages.len()
-    if r.skip > n || r.keep > n - r.skip || r.keep + r.messages.len() > MAX_CHAT_ROWS { return false }
+    if r.skip > n || r.keep > n - r.skip || r.keep + messages.len() > MAX_CHAT_ROWS { return false }
     if r.keep == 0 && (r.trimBytes != 0 || r.append != "") { return false }
     if r.trimBytes > 0 {
         let first = chat.messages[r.skip].text
         if r.trimBytes >= first.len() || first.floor_char_boundary(r.trimBytes) != r.trimBytes { return false }
     }
-    let bytes = message_bytes(r.messages) + r.append.len()
+    let bytes = message_bytes(messages) + r.append.len()
     for i in r.skip..(r.skip + r.keep) { bytes += chat.messages[i].text.len() }
     if bytes - r.trimBytes > MAX_CHAT_BYTES { return false }
 
@@ -36,7 +37,7 @@ priv fn apply_delta(mut chat: Chat, r: Reply) -> bool {
         chat.messages[0].text = chat.messages[0].text[r.trimBytes..end].clone()
     }
     if r.append != "" { chat.messages[r.keep - 1].text.push(r.append) }
-    for line in r.messages { chat.messages.push(line.clone()) }
+    for line in messages { chat.messages.push(line.clone()) }
     true
 }
 
@@ -60,19 +61,30 @@ priv fn Chat.receive_approvals(mut chat: Chat, offered: Vec<Approval>) {
     for request in chat.answered { chat.approvals.retain(|p| p.requestId != request) }
 }
 
+priv fn valid_chat_frame(r: Reply) -> bool {
+    if r.error != "" || r.code != "" { return false }
+    if r.status != "running" && r.status != "idle" && r.status != "failed" { return false }
+    let .Some(messages) = r.messages else { return false }
+    let .Some(approvals) = r.approvals else { return false }
+    !messages.any(|line| line.role == "" || line.text == "") && !approvals.any(|p| p.requestId == "" || p.title.trim() == "")
+}
+
 fn App.receive_chat(mut a: App, r: Reply) {
     let i = a.chats.find_index(|c| c.key == r.session) ?? return
     if a.loading_resources || a.chats[i].unavailable || a.chats[i].detached { return }
     let id = a.chats[i].id
-    // Older relays send full, unnumbered chat.state frames only.
-    if r.sequence != 0 && r.sequence <= a.chats[i].sequence { return }
+    if !a.chats[i].started && !a.chats[i].refreshing && !a.sending(id) { return }
+    // Full subscriptions (including older relays) send unnumbered snapshots.
+    // A numbered update after fallback belongs to the retired stream.
+    if r.sequence > 0 && r.sequence <= MAX_SEQUENCE
+        && (a.chats[i].full_only || r.sequence <= a.chats[i].sequence) { return }
     if r.event == "chat.delta" {
-        if a.chats[i].refreshing { return }
         if a.chats[i].full_only {
             a.stream_error(i, "The host kept sending invalid conversation updates. Check the host version.")
             return
         }
-        if !apply_delta(mut a.chats[i], r) {
+        if a.chats[i].refreshing { return }
+        if !valid_chat_frame(r) || !apply_delta(mut a.chats[i], r) {
             // Ask once for full snapshots until reconnect. Never loop on a
             // broken stream, and never replay a send or approval.
             a.chats[i].full_only = true
@@ -80,22 +92,33 @@ fn App.receive_chat(mut a: App, r: Reply) {
             return
         }
     } else {
-        if a.chats[i].full_only && r.sequence != 0 { return }
         if r.sequence == 0 && a.chats[i].sequence > 0 { return }
-        if r.sequence > MAX_SEQUENCE || r.messages.len() > MAX_CHAT_ROWS || message_bytes(r.messages) > MAX_CHAT_BYTES {
+        if !valid_chat_frame(r) {
+            a.stream_error(i, "Incomplete conversation snapshot. Reconnect to refresh.")
+            return
+        }
+        let .Some(messages) = r.messages else { return }
+        if r.sequence > MAX_SEQUENCE || messages.len() > MAX_CHAT_ROWS || message_bytes(messages) > MAX_CHAT_BYTES {
             a.stream_error(i, "Conversation snapshot exceeds the display limit. Check the host version.")
             return
         }
-        a.chats[i].messages = r.messages.clone()
+        a.chats[i].messages = messages.clone()
     }
     a.chats[i].started = true
     a.chats[i].sequence = r.sequence
     a.chats[i].refreshing = false
     a.chats[i].status = r.status.clone()
     a.chats[i].model = short(ui.field_single_line(r.model), 64)
-    a.chats[i].receive_approvals(r.approvals)
+    if r.approvals is .Some(offered) { a.chats[i].receive_approvals(offered) }
     if a.pending.find_index(|p| p.view == id && p.op == "chat.approve") is .Some(j) {
-        a.chats[i].hide_approval(a.pending[j].sent)
+        // Hide pending decisions, but remember the latest offer in case a
+        // recovery snapshot arrives before a failed decision receipt.
+        let request = a.pending[j].sent.clone()
+        a.pending[j].offered = .None
+        if a.chats[i].approvals.find_index(|p| p.requestId == request) is .Some(k) {
+            a.pending[j].offered = .Some(a.chats[i].approvals[k].clone())
+            a.chats[i].hide_approval(request)
+        }
     }
     a.detach_idle(id)
 }

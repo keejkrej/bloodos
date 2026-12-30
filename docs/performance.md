@@ -43,6 +43,16 @@ BLOODOS_SCENE_PROFILE=1 BLOOD_NO_VERDICT_CACHE=1 \
   scripts/blood test desktop --release --show-output -k 'typing workload' --timeout 120
 ```
 
+## Chat stream recovery
+
+Run `scripts/test-desktop --chat-stream` on a release build. The private X11 desktop reopens a populated thread and streams an offline reply. The fixture repeats one append and withholds the last until after the [fallback snapshot](../host/README.md#state-and-trust). Check that the approval and run status recover, the composer retains its draft and the completed answer matches the provider's text exactly. Count prompts and decisions separately from subscription requests.
+
+Count only the reopened thread's `chat.*` records on the [desktop–relay connection](spec.md#what-crosses-the-network). Count UTF-8 bytes including each newline, the duplicate and the delayed update. This excludes the first launch, other control traffic, provider traffic and SSH overhead.
+
+On 2026-12-30 a local release build with host `33d56af` reopened a thread containing a 32 KiB answer. In one run the desktop sent 1,030 bytes in four requests and received 206,861 bytes in events and replies, including 67,067 bytes for the recovery snapshot. The received total varies with how many later changes the relay combines into one snapshot.
+
+The 16 distinct reply updates used 36,723 bytes. Sending the full transcript at each of those steps would have used an estimated 815,202 bytes. This comparison counts each content update once and excludes the initial snapshot, approval and recovery. The [relay encoder benchmark](../host/test/chat.mjs) in `node host/test/run.mjs` uses a separate synthetic transcript without a desktop or transport.
+
 ## Browser lifecycle
 
 Run `scripts/test-desktop --browser-lifecycle` for the short [Linux CI test](../tests/browser_lifecycle.py) of two cycles with one-second idle samples. To extend it, supply the number of cycles (2–240) and seconds per sample (1–60). For example, `scripts/test-desktop --browser-lifecycle 160 60` takes over eight hours with three one-minute samples per cycle in the same desktop. Both runs use a local host, a loopback [import page](../tests/fixture/preview.html) and the private software display. Record the arguments with the results in the printed evidence directory.

@@ -75,6 +75,7 @@ xvfb-run -a dbus-run-session -- /usr/bin/python3 -I -B browser/test_webview.py
 /usr/bin/python3 -I browser/test_desktop.py out/bloodos
 scripts/test-desktop
 scripts/test-desktop --browser-lifecycle
+scripts/test-desktop --chat-stream
 scripts/test-desktop --search
 scripts/test-desktop --organization
 scripts/test-agent

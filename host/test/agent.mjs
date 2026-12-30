@@ -27,6 +27,36 @@ export function respond(message) {
 
 export async function exercise(send, tell, threadId, turnId, cwd) {
     try {
+        if (existsSync(file("stream.json"))) {
+            const { history, chunks, suffix } = JSON.parse(readFileSync(file("stream.json")))
+            const seed = !existsSync(file("turns"))
+            appendFileSync(file("turns"), "t")
+            const turn = { id: turnId, items: [], status: "inProgress", error: null }
+            const item = { type: "agentMessage", id: seed ? "history" : "reply", phase: "final_answer" }
+            tell("turn/started", { turn })
+            tell("item/started", { item: { ...item, text: "" } })
+            const append = delta => tell("item/agentMessage/delta", { itemId: item.id, delta })
+            if (seed) append(history)
+            else {
+                await wait("draft-ready")
+                for (const [i, chunk] of chunks.entries()) {
+                    append(chunk)
+                    // Pace the actual projection, independent of relay coalescing.
+                    await wait("projected-" + i)
+                    if (i === chunks.length - 2) await wait("prefix-checked")
+                }
+                const decision = new Promise(done => { answer = done })
+                send({ id: 919, method: "item/commandExecution/requestApproval", params: {
+                    itemId: "stream-approval", threadId, turnId, cwd, command: "echo fixture",
+                } })
+                assert.equal(await decision, "decline")
+                append(suffix)
+            }
+            const text = seed ? history : chunks.join("") + suffix
+            tell("item/completed", { item: { ...item, text } })
+            tell("turn/completed", { turn: { ...turn, status: "completed" } })
+            return true
+        }
         // A separate offline turn survives a lost SSH reply. Count actual
         // provider deliveries independently of attempts seen by the relay.
         if (existsSync(file("ssh-approval"))) {

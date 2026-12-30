@@ -632,7 +632,8 @@ test "recovery of a closed first draft accepts the first conversation after reop
     b.receive(std.json.encode(Reply { id: b.seq, op: "chat.send", session: "dev-1", ok: true }))
     b.receive(std.json.encode(Reply {
         event: "chat.state", session: "dev-1", sequence: 1, status: "idle"
-        messages: [Line { role: "user", text: "Follow this draft" }, Line { role: "assistant", text: "Ready" }]
+        messages: .Some([Line { role: "user", text: "Follow this draft" }, Line { role: "assistant", text: "Ready" }])
+        approvals: .Some([])
     }))
     assert b.chats[0].draft.value == "" && b.chats[0].status == "idle"
     assert b.chats[0].messages.len() == 2 && b.chats[0].messages[1].text == "Ready"
@@ -657,7 +658,8 @@ test "reopening a pending first prompt leaves Stop active and cancellation retur
     a.send_chat(1)
     a.receive(std.json.encode(Reply { id: a.seq, op: "chat.send", session: "dev-1", ok: true }))
     assert a.chats[0].started && a.chats[0].draft.value == ""
-    a.receive(std.json.encode(Reply { event: "chat.state", session: "dev-1", status: "idle" }))
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "dev-1", status: "idle",
+        approvals: .Some([]), messages: .Some([]) }))
     a.chats[0].draft.set("Follow-up")
     a.send_chat(1)
     a.close(1, false)

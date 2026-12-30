@@ -154,7 +154,7 @@ async function serve(workspace) {
         }
         const stream = chatStream(emit, incremental)
         let timer, busy = false, dirty = false
-        let newest = -1, state
+        let newest = -1, generation = 0, state
         const publish = ({ t, snapshotSequence }, reset, enable) => {
             // A reattach can finish while an earlier refresh is in flight.
             if (snapshotSequence > newest) {
@@ -163,16 +163,23 @@ async function serve(workspace) {
                 state = chatState(session, t)
             } else if (!reset) return
             stream(state, reset, enable)
+            if (reset) generation++
         }
         const refresh = async () => {
             if (busy) { dirty = true; return }
             busy = true
             dirty = false
+            const started = generation
+            let frame
             try {
-                const frame = await history(session)
+                frame = await history(session)
                 if (chats.get(session) === entry) publish(frame)
-            } catch (e) { lost(e) }
-            finally {
+            } catch (e) {
+                // A successful reattach supersedes an older read even if the
+                // sequence was unchanged. Recheck once for updates during it.
+                if (!frame && started !== generation) dirty = true
+                else lost(e)
+            } finally {
                 busy = false
                 if (dirty && chats.get(session) === entry) schedule()
             }

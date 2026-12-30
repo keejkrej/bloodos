@@ -210,7 +210,8 @@ test "restoring write access does not revive Find or Browser grants or queued ac
         a.receive(std.json.encode(Reply { event: "ready", workspace: "/repo", readOnly: read_only }))
         a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, terminals: .Some([]),
             chats: .Some([Resource { session: "chat-1" }]) }))
-        a.receive(std.json.encode(Reply { event: "chat.state", session: "chat-1", status: "running" }))
+        a.receive(std.json.encode(Reply { event: "chat.state", session: "chat-1", status: "running",
+            approvals: .Some([]), messages: .Some([]) }))
         a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", path: "a.txt", ok: true,
             text: .Some("one\ntwo\nthree\n"), revision: "r1" }))
         assert a.out.len() == 3 && a.out[1].contains("chat.attach") && a.out[2].contains("file.read")

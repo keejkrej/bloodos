@@ -16,6 +16,7 @@ struct Chat {
     refreshing: bool = false
     unavailable: bool = false
     sequence: u64 = 0
+    last_attach: u64 = 0
     full_only: bool = false
     draft: ui.TextField = ui.TextField {}
     messages: Vec<Line> = []

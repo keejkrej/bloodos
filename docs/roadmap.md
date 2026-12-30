@@ -45,6 +45,8 @@ The same desktop reconnected read-only, then regained write access. An active Br
 
 ## B. Work across apps without losing focus
 
+The [offline chat test](../host/test/chat_stream.py) reopened a thread with a 32 KiB answer, repeated one update and delayed another until after an approval arrived. One fresh snapshot recovered the reply and pending approval. The draft survived, the final reply matched the provider text byte for byte and the provider received one denial. Repeat this [traffic measurement](performance.md#chat-stream-recovery) with a real provider and devbox.
+
 | Available in the preview | What to verify on a candidate |
 | --- | --- |
 | [Keyboard navigation and session names](design.md#sidebar-grouping) | Run `scripts/test-desktop --organization`. Move and rename tabs across multiple windows. Use Back, Forward and the address field from inside a page. Repeat the [interaction checks](design.md#interaction-checks) at both display scales and in both themes. |
@@ -52,7 +54,7 @@ The same desktop reconnected read-only, then regained write access. An active Br
 | [Share an existing page](browser.md#share-a-page-you-already-opened) and supervise grants | Run `scripts/test-agent`, then repeat the [Browser acceptance run](browser.md#first-acceptance-run) with a real provider. Start with a partially filled form. Keep typing in the editor while the agent uses it. Pause and revoke from another app. Check late replies and stale references. |
 | [Recover from a rejected address or helper loss](../browser/README.md#integration-test) | Run `/usr/bin/python3 -I browser/test_desktop.py out/bloodos`. A refused first open leaves a blank tab available for retry. A rejected replacement preserves the existing page and its committed address. If the helper exits while a detached window is closing, the window must finish closing without replaying navigation. |
 | [Forward a devbox preview](../browser/README.md#remote-previews) | Put distinct fixtures on the same loopback port on both machines. Open the approved forward as a user and as an agent. Both must reach the devbox. Drop the tunnel and check that neither reaches the local fixture. Require a fresh mapping and permission to resume. |
-| [Incremental chat updates](../host/README.md#state-and-trust) | Run `node host/test/run.mjs`. Attach to a populated thread, stream a long response and measure bytes on the [control connection](spec.md#what-crosses-the-network). Drop an update and check that a fresh snapshot restores the conversation without duplicating text. |
+| [Incremental chat updates](../host/README.md#state-and-trust) | Run `node host/test/run.mjs` and `scripts/test-desktop --chat-stream`. Verify that a missing update triggers one refresh without duplicating text, losing the draft or repeating a decision. |
 
 ## C. Qualify a public Linux release
 

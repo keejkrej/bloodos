@@ -21,9 +21,11 @@ fn App.attach(mut a: App, id: u64, resync: bool = false) {
         a.issue(id, Request { op: if fresh { "terminal.open" } else { "terminal.attach" }, session: key, cols, rows })
     } else if a.chat(id) is .Some(i) {
         a.chats[i].detached = false
-        // A send subscribes on dispatch. Reopening its tab must not wait on
-        // an attach for a thread that might not exist yet, or disable Stop.
-        if !a.chats[i].started || (!resync && a.sending(id)) { return }
+        // A first turn can stream before its receipt. Only gap recovery may
+        // queue a read behind that send, never simply reopening the tab.
+        if a.sending(id) {
+            if !resync { return }
+        } else if !a.chats[i].started { return }
         let key = a.chats[i].key.clone()
         a.issue(id, Request { op: "chat.attach", session: key })
     } else if a.file(id) is .Some(i) {

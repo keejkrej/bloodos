@@ -41,13 +41,13 @@ struct Reply {
     truncated: bool = false
     paths: Vec<str> = []
     matches: Vec<SearchHit> = []
-    messages: Vec<Line> = []
+    messages: Option<Vec<Line>> = .None
     sequence: u64 = 0
     skip: u64 = 0
     keep: u64 = 0
     trimBytes: u64 = 0
     append: str = ""
-    approvals: Vec<Approval> = []
+    approvals: Option<Vec<Approval>> = .None
     status: str = ""
     model: str = ""
     workspace: str = ""
@@ -57,7 +57,11 @@ struct Reply {
     terminals: Option<Vec<Resource>> = .None
 }
 
-struct Pending { id: u64, view: u64, window: u64, op: str, path: str = "", sent: str = "", jump: Option<SearchHit> = .None }
+struct Pending {
+    id: u64, view: u64, window: u64, op: str
+    path: str = "", sent: str = "", jump: Option<SearchHit> = .None
+    offered: Option<Approval> = .None
+}
 
 // A preview has no usable revision. Every complete read and save needs an
 // opaque token that fits in a recovery checkpoint, even for an empty file.
@@ -120,7 +124,7 @@ fn App.chat_access(a: App, chat: Chat) -> str {
     // A pre-decision snapshot can race the requested base. The relay sends
     // that base before acknowledging the attach.
     else if a.connected && (chat.refreshing || a.pending.find_index(|p| p.view == chat.id
-        && (p.op == "chat.attach" || p.op == "sessions.list")) is .Some(_)) { "Refreshing…" }
+        && ((p.op == "chat.attach" && p.id == chat.last_attach) || p.op == "sessions.list")) is .Some(_)) { "Refreshing…" }
     else { a.connection_label() }
 }
 
@@ -182,6 +186,7 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
     }
     a.seq += 1
     r.id = a.seq
+    if r.op == "chat.attach" && a.chat(view) is .Some(i) { a.chats[i].last_attach = r.id }
     if (r.op == "terminal.attach" || r.op == "terminal.open") && a.term(view) is .Some(i) {
         a.terms[i].stream = r.id
         a.terms[i].refreshing = true
@@ -221,6 +226,7 @@ fn App.disconnect(mut a: App, why: str) {
         chat.diff_open = false
         chat.diff = ""
         chat.sequence = 0
+        chat.last_attach = 0
         chat.full_only = false
         chat.refreshing = false
         if chat.status == "running" { chat.status = "failed" }
@@ -506,6 +512,17 @@ priv fn App.reply(mut a: App, r: Reply) {
         a.disconnect("Invalid chat response from the host. Reconnect to refresh.")
         return
     }
+    if p.op == "chat.attach" {
+        let i = a.chat(id) ?? return
+        if p.id != a.chats[i].last_attach || a.chats[i].detached { return }
+        // Both the legacy and current relay send the base before the ACK.
+        if !r.ok || r.session != a.chats[i].key || r.error != "" || r.code != "" {
+            a.stream_error(i, if !r.ok && r.error != "" { r.error.clone() } else { "Could not refresh the conversation. Reconnect to retry." })
+        } else if a.chats[i].refreshing {
+            a.stream_error(i, "The host sent no conversation snapshot. Reconnect to refresh.")
+        }
+        return
+    }
     if p.op == "sessions.list" { a.restore_resources(id, r); return }
     if p.op == "terminal.open" || p.op == "terminal.attach" || p.op == "terminal.close" {
         let i = a.term(id) ?? return
@@ -530,6 +547,16 @@ priv fn App.reply(mut a: App, r: Reply) {
         if a.window != p.window || a.sessions.active != a.search.origin || a.modal != .None { return }
     }
     if !r.ok {
+        // A gap can already have queued a fresh snapshot behind this
+        // mutation. Its response is authoritative for the same thread.
+        if (p.op == "chat.send" || p.op == "chat.approve")
+            && a.chat(id) is .Some(i) && p.id < a.chats[i].last_attach {
+            if p.op == "chat.send" { a.checkpoint() }
+            if !a.chats[i].unavailable && !a.chats[i].detached && !a.chats[i].refreshing
+                && p.offered is .Some(offer) { a.chats[i].approvals.push(offer.clone()) }
+            a.warning = if r.error != "" { r.error.clone() } else { "Could not complete ${p.op}" }
+            return
+        }
         if p.op == "file.read" && a.file(id) is .Some(i) {
             a.files[i].refreshing = false
             a.files[i].unavailable = true
@@ -548,9 +575,6 @@ priv fn App.reply(mut a: App, r: Reply) {
                 a.checkpoint()
             }
         }
-        if p.op == "chat.attach" && a.chat(id) is .Some(i) {
-            a.stream_error(i, r.error)
-        }
         if p.op == "chat.send" && a.chat(id) is .Some(i) {
             a.chats[i].status = if r.code == "send_cancelled" { "idle" } else { "failed" }
             a.checkpoint()
@@ -566,13 +590,6 @@ priv fn App.reply(mut a: App, r: Reply) {
     }
     if p.op == "file.read" || p.op == "file.write" || p.op == "chat.send" { a.checkpoint() }
     match p.op {
-        "chat.attach" => {
-            // Both the legacy and current relay send the base before the ACK.
-            if a.chat(id) is .Some(i) && a.chats[i].refreshing && !a.chats[i].detached
-                && a.pending.find_index(|other| other.op == "chat.attach" && other.view == id) is .None {
-                a.stream_error(i, "The host sent no conversation snapshot. Reconnect to refresh.")
-            }
-        }
         "chat.approve" => if a.chat(id) is .Some(i) { a.chats[i].answered.push(p.sent.clone()) }
         "chat.send" => if a.chat(id) is .Some(i) {
             a.chats[i].started = true
