@@ -70,10 +70,13 @@ Use a trusted checkout. Terminal runs with the host account's privileges. WebKit
 
 BloodOS keeps **plain-text, owner-only checkpoints** in `${XDG_STATE_HOME:-$HOME/.local/state}/bloodos/device/`. They can contain checkout paths, names, layouts, unsent prompts and unsaved edits, including drafts for remote projects. Save important work explicitly. A crash can lose recent keystrokes.
 
-- Reopen the same host and checkout to restore the last checkpoint. Use `Ctrl+Shift+K` to return to sessions in other windows and hidden workspaces. Browser tabs start blank. Web profiles, navigation history and agent permissions stay out of checkpoints.
+- Reopen the same checkout to restore the last checkpoint. For remote work, use the same SSH alias. Two aliases for the same canonical checkout share [host chat history](host/README.md#state-and-trust) but keep separate drafts and window layouts on this device.
+- Use `Ctrl+Shift+K` to return to sessions in other windows and hidden workspaces. Browser tabs start blank. Web profiles, navigation history and agent permissions stay out of checkpoints.
 - If the final checkpoint fails, choose **Cancel** to stay open or fix the storage issue and choose **Retry** to save local recovery data and quit. **Quit anyway** can lose recent changes or bring back older drafts on restart.
 - Run `scripts/run --fresh --workspace "$PWD"` to skip reading and writing checkpoints for one launch. Existing checkpoints, host chat history and running terminals remain in place.
 - Use `BLOODOS_READ_ONLY=1 scripts/run --workspace "$PWD"` to inspect files and chats. You can draft locally. This connection cannot save, send prompts, approve actions or use terminals. Add `--fresh` to skip local recovery as well.
+
+If the quit dialog says **Recovery file changed**, choose **Cancel** and copy your drafts somewhere private. **Retry** checks the file again. If the original was moved aside, preserve the replacement and move the original back unchanged. A copy has a different file identity. If no checkpoint existed before, move the new file aside before retrying.
 
 ## Use a devbox
 

@@ -22,6 +22,8 @@ LAB = Path.home().parent
 DEV = LAB / "devbox"
 CHECKOUT = DEV / "checkout"
 ALIAS = "bloodos-fixture"
+OTHER_ALIAS = "bloodos-other"
+PROMPT = "Check approval recovery"
 SSH = Path("/usr/bin/ssh")
 SSHD = Path("/usr/sbin/sshd")
 FORWARDS = []
@@ -118,7 +120,7 @@ finish() {
     (LAB / "known").write_text(f"[127.0.0.1]:{port} " + (LAB / "server.pub").read_text())
     shutil.copyfile(LAB / "client.pub", keys / "client.pub")
     user = pwd.getpwuid(os.getuid()).pw_name
-    (LAB / "client.conf").write_text(f"""Host {ALIAS}
+    (LAB / "client.conf").write_text(f"""Host {ALIAS} {OTHER_ALIAS}
     HostName 127.0.0.1
     Port {port}
     User {user}
@@ -318,10 +320,14 @@ def transport(pid):
             if not Path(f"/proc/{child}/exe").samefile(SSH):
                 continue
             args = Path(f"/proc/{child}/cmdline").read_bytes().decode().split("\0")
-            if ALIAS in args and str(LAB / "client.conf") in args and "-L" in args:
+            if os.environ["BLOODOS_SSH"] in args and str(LAB / "client.conf") in args and "-L" in args:
                 return child, int(args[args.index("-L") + 1].split(":")[1])
         except (FileNotFoundError, ProcessLookupError):
             pass
+
+
+def wait_for_teardown(client):
+    ui.wait("desktop SSH teardown", lambda: not Path(f"/proc/{client}/exe").exists(), timeout=5)
 
 
 def disconnect(app, w, connection):
@@ -513,7 +519,7 @@ def interrupted_chat(app, w, connection):
 
     (DEV / "ssh-approval").touch()
     (DEV / "hold-chat.send").touch()
-    prompt = "Check approval recovery"
+    prompt = PROMPT
     recovery.new_draft(prompt)
     ui.key("Return")
     ui.wait("withheld prompt receipt", (DEV / "held-chat.send").exists)
@@ -680,14 +686,89 @@ def desktop(app):
             (DEV / "stand-in.log").read_text())
     print("PASS granted WebKit preview via OpenSSH, disconnect, no replay, explicit reopen")
     connection, title = interrupted_chat(app, w, (other, mapped))
-    return interrupted_terminal(app, w, connection, title)
+    client = interrupted_terminal(app, w, connection, title)
+    ui.command(PROMPT)
+    recovery.copy_all(PROMPT)
+    alias_checkpoint(ALIAS, PROMPT, split=False)
+    return client
+
+
+def alias_checkpoint(alias, draft, split):
+    thread = (DEV / "thread").read_text()
+
+    def saved():
+        for path in recovery.STORE.glob("*.json"):
+            state = json.loads(path.read_text())
+            if state["scope"] != f"ssh:{alias}:{CHECKOUT}":
+                continue
+            window, = state["windows"]
+            if bool(window["secondary"]) != split:
+                continue
+            if any(t["key"] == thread and t["id"] == window["active"] and t["draft"] == draft
+                   for t in state["tabs"]):
+                return path, state
+
+    return ui.wait("alias-scoped draft and layout", saved)
+
+
+def alias_recovery(log):
+    # One device, SSH daemon, canonical checkout and live host thread. Only
+    # the SSH alias changes. Local drafts and tiling must remain independent.
+    first, _ = alias_checkpoint(ALIAS, PROMPT, split=False)
+    original = first.read_bytes()
+    other = "Second alias draft"
+    os.environ["BLOODOS_SSH"] = OTHER_ALIAS
+    check_persistence(log)
+    with recovery.launch(log) as (app, _):
+        client, _ = ui.wait("second alias SSH connection", lambda: transport(app.pid))
+        ui.command("Reopen a session")
+        ui.type_text(PROMPT)
+        ui.key("Return")
+        second, state = alias_checkpoint(OTHER_ALIAS, "", split=False)
+        assert second != first and len(state["tabs"]) == 1
+        ui.type_text(other)
+        ui.key("ctrl+t")
+        ui.wait("blank browser", lambda: len(recovery.snapshot(second)) == 2)
+        ui.command("tile right")
+        recovery.copy_all(other)
+        alias_checkpoint(OTHER_ALIAS, other, split=True)
+        recovery.close(app)
+    wait_for_teardown(client)
+    assert first.read_bytes() == original
+
+    for alias, text, peer in [(ALIAS, PROMPT, second), (OTHER_ALIAS, other, first)]:
+        split = alias == OTHER_ALIAS
+        os.environ["BLOODOS_SSH"] = alias
+        untouched = peer.read_bytes()
+        path, before = alias_checkpoint(alias, text, split)
+        (DEV / "resolved").unlink()
+        with recovery.launch(log) as (app, w):
+            client, _ = ui.wait("restored SSH connection", lambda: transport(app.pid))
+            ui.wait("fresh host snapshot of shared chat", (DEV / "resolved").exists)
+            recovery.copy_all(text)
+            ui.evidence(w, "12-second-alias" if split else "11-first-alias")
+            # Require a fresh write before comparing handles and window layout.
+            ui.key("End")
+            ui.type_text(" edited")
+            restored, after = alias_checkpoint(alias, text + " edited", split)
+            assert restored == path and before["windows"] == after["windows"]
+            for old, new in zip(before["tabs"], after["tabs"], strict=True):
+                assert all(old[k] == new[k] for k in ("id", "key", "app", "window", "path", "dirty"))
+                if old["id"] != before["windows"][0]["active"]:
+                    assert old["draft"] == new["draft"]
+            recovery.crash(app)
+        wait_for_teardown(client)
+        assert peer.read_bytes() == untouched
+    assert len(FORWARDS) == 2, "Restored preview navigated automatically"
+    print("PASS two SSH aliases share host chat history but restore separate drafts and layouts")
 
 
 with ui.workspace(Preview) as (log, port), authorization_dir() as keys, devbox(log, port, keys):
     with ui.client(log, ui.PROJECT) as app:
         client = desktop(app)
-    ui.wait("desktop SSH teardown", lambda: not Path(f"/proc/{client}/exe").exists(), timeout=5)
+    wait_for_teardown(client)
     check_persistence(log)
+    alias_recovery(log)
     assert (DEV / "shell-attempts").read_text() == "oaaaa" and (DEV / "snapshots").read_text() == "sssss"
     assert not (DEV / "reader-mutations").exists()
     assert (DEV / "submissions").read_text() == "ss" and (DEV / "keys").stat().st_size == len("probe\rfinish\r")

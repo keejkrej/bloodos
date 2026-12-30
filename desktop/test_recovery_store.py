@@ -34,8 +34,11 @@ class RecoveryStore(unittest.TestCase):
         path = bytes(self.directory)
         return self.store.bos_device_recovery_open(path, len(path), scope, len(scope))
 
+    def write_result(self, data):
+        return self.store.bos_device_recovery_write(data, len(data))
+
     def write(self, data):
-        return bool(self.store.bos_device_recovery_write(data, len(data)))
+        return self.write_result(data) == 1
 
     def read(self, size):
         buffer = ctypes.create_string_buffer(size)
@@ -78,9 +81,61 @@ class RecoveryStore(unittest.TestCase):
             self.assertFalse(self.write(b"wrong writer"))
         self.assertEqual(self.acquire(), 5)
         self.assertFalse(self.write(b"before read"))
+        self.assertEqual(self.store.bos_device_recovery_read(ctypes.create_string_buffer(4), 4), 0)
+        self.assertFalse(self.write(b"after short read"))
         self.assertEqual(self.read(5), b"draft")
         self.assertFalse(self.write(b""))
         self.assertEqual(path.read_bytes(), b"draft")
+
+    def test_change_during_load_does_not_enable_writes(self):
+        path = self.seed()
+        self.assertEqual(self.acquire(), 5)
+        path.write_bytes(b"edited")
+        self.assertEqual(self.store.bos_device_recovery_read(ctypes.create_string_buffer(5), 5), 0)
+        self.assertFalse(self.write(b"new"))
+        self.assertEqual(path.read_bytes(), b"edited")
+
+    def test_swapped_alias_checkpoint_survives_until_original_returns(self):
+        first, second = b"ssh:first:/work", b"ssh:second:/work"
+        self.assertEqual(self.acquire(first), 0)
+        self.assertTrue(self.write(b"first"))
+        self.store.bos_device_recovery_close()
+        path = next(self.directory.glob("*.json"))
+        self.assertEqual(self.acquire(second), 0)
+        self.assertTrue(self.write(b"other"))
+        self.store.bos_device_recovery_close()
+        peer, = set(self.directory.glob("*.json")) - {path}
+        self.assertEqual(self.acquire(first), 5)
+        self.assertEqual(self.read(5), b"first")
+        original = path.rename(path.with_suffix(".backup"))
+        self.assertEqual(self.write_result(b"new"), -1)
+        self.assertFalse(path.exists())
+        peer.rename(path)
+        self.assertEqual(self.write_result(b"new"), -1)
+        self.assertEqual(path.read_bytes(), b"other")
+        self.assertFalse(path.with_suffix(".tmp").exists())
+        path.rename(peer)
+        original.rename(path)
+        self.assertTrue(self.write(b"retry"))
+        self.assertTrue(self.write(b"latest"))
+        self.assertEqual(path.read_bytes(), b"latest")
+        self.assertEqual(peer.read_bytes(), b"other")
+
+    def test_new_and_edited_destinations_survive_autosave(self):
+        self.assertEqual(self.acquire(), 0)
+        path = next(self.directory.glob("*.lock")).with_suffix(".json")
+        path.touch(mode=0o600)
+        path.write_bytes(b"restored")
+        self.assertEqual(self.write_result(b"new"), -1)
+        self.assertEqual(path.read_bytes(), b"restored")
+        path.unlink()
+        self.assertTrue(self.write(b"draft"))
+        # Same inode and size, different timestamp even on coarse filesystems.
+        path.write_bytes(b"other")
+        os.utime(path, (1, 1))
+        self.assertEqual(self.write_result(b"new"), -1)
+        self.assertEqual(path.read_bytes(), b"other")
+        self.assertFalse(path.with_suffix(".tmp").exists())
 
     def test_reject_unsafe_paths_and_non_regular_files(self):
         path = self.seed()

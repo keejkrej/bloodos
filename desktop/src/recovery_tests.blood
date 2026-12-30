@@ -104,6 +104,43 @@ test "recovery distinguishes a missing dirty draft from an intentional empty fil
     assert desktop.editor.text(b.files[0].buffer) == "" && desktop.editor.can_save(b.files[0].buffer)
 }
 
+test "remote recovery scopes follow the SSH alias and canonical path" {
+    let a = recovery_fixture()
+    a.remote = true
+    a.host = "first"
+    a.recovery.scope = a.recovery_scope()
+    a.start(.Chat)
+    a.chats[0].draft.set("private")
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let raw = std.json.encode(s)
+    let b = recovery_fixture()
+    b.remote = true
+    b.host = "second"
+    b.recovery.scope = b.recovery_scope()
+    assert !b.restore_checkpoint(raw)
+    b.host = "first"
+    b.verified_project = "/another"
+    b.recovery.scope = b.recovery_scope()
+    assert !b.restore_checkpoint(raw)
+    assert b.chats.is_empty() && b.windows.is_empty()
+    b.project = "/another-alias"
+    b.verified_project = "/src"
+    b.recovery.scope = b.recovery_scope()
+    assert b.restore_checkpoint(raw)
+    assert b.chats[0].draft.value == "private"
+}
+
+test "a missing tab list is not an explicitly empty workspace" {
+    let a = recovery_fixture()
+    let .Some(s) = a.snapshot() else { assert false; return }
+    let raw = std.json.encode(s)
+    let missing = raw.replace(",\"tabs\":[]", "")
+    assert missing != raw
+    assert !a.restore_checkpoint(missing)
+    assert a.windows.is_empty()
+    assert a.restore_checkpoint(raw)
+}
+
 test "recovery rejects incompatible, corrupt, cross-workspace and late checkpoints without partial restoration" {
     let a = recovery_fixture()
     a.start(.Chat)

@@ -12,7 +12,13 @@ The preview includes [device checkpoints](../README.md#recovery-and-privacy), re
 
 After a forced stop on X11, the [restart test](../tests/recovery.py) recovered three windows across two workspaces. The tiled editor regained keyboard focus and its text selection. Both chat drafts survived, one in a detached window and one in the hidden workspace. Quitting from the detached window brought the unsaved file forward. Canceling preserved the edit without writing it to disk.
 
-The [checkpoint tests](../desktop/src/recovery_tests.blood) also distinguish a missing draft field from an intentional empty file. BloodOS rejects the incomplete checkpoint and leaves it untouched.
+The [checkpoint tests](../desktop/src/recovery_tests.blood) distinguish missing tab lists and draft fields from intentional empty values. BloodOS rejects an incomplete checkpoint and leaves it untouched.
+
+Before replacing a [device checkpoint](../desktop/src/device/recovery.c), BloodOS checks whether the file still exists and compares its device, inode, size and modification time with the last known state. A detected change blocks the write, including on **Retry**. This check can miss edits that preserve those attributes and changes between the check and the final rename.
+
+The restart test swapped in another checkout's checkpoint while the desktop was open. Autosave and Quit preserved the replacement. **Cancel** kept the unsent draft available. After the test moved the original file back, **Retry** saved the draft to the correct checkpoint.
+
+Two SSH aliases for the same loopback checkout opened the same host chat. Each alias restored its own unsent draft and layout after restart. One used a split and the other a single pane. Neither launch changed the other alias's checkpoint. Repeat this check on a real devbox.
 
 The loopback SSH test withheld two successful save replies. Reconnecting preserved later edits in the first case and kept both versions for review after a competing write in the second. Neither save was replayed.
 

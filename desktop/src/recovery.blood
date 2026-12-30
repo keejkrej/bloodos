@@ -12,6 +12,7 @@ struct Recovery {
     due: u64 = 0
     limit: u64 = 0
     failed: bool = false
+    conflict: bool = false
     notice: str = ""
     detail: str = ""
     quitting: bool = false
@@ -66,7 +67,8 @@ struct Checkpoint {
     collapsed: Vec<str> = []
     workspace_names: Vec<WorkspaceName> = []
     windows: Vec<SavedWindow> = []
-    tabs: Vec<SavedTab> = []
+    // Closed chat drafts can be the only entries in an inactive window.
+    tabs: Vec<SavedTab>
 }
 
 priv fn app_key(k: desktop.sessions.Kind) -> str {
@@ -136,7 +138,7 @@ priv fn App.saved_tab(a: App, row: desktop.sessions.Row) -> Option<SavedTab> {
 }
 
 fn App.snapshot(a: App) -> Option<Checkpoint> {
-    let s = Checkpoint { version: 1, scope: a.recovery.scope.clone(), window: a.window, dark: a.dark, grouped: a.sessions.grouped }
+    let s = Checkpoint { version: 1, scope: a.recovery.scope.clone(), window: a.window, dark: a.dark, grouped: a.sessions.grouped, tabs: [] }
     s.workspace_names = a.workspace_names.clone()
     for k in a.sessions.collapsed { s.collapsed.push(app_key(k)) }
     if a.windows.is_empty() { s.windows.push(saved_window(a.profile(a.window), true)) }
@@ -359,14 +361,16 @@ fn App.flush_recovery(mut a: App, force: bool) -> bool needs { desktop.device.St
     if !a.recovery.writable || a.recovery.due == 0 || !force && a.now_ms < a.recovery.due { return false }
     a.recovery.due = 0
     a.recovery.limit = 0
-    let ok = false
+    let result: i32 = 0
     if a.snapshot() is .Some(s) && valid_checkpoint(s, a.recovery.scope) {
         let raw = std.json.encode(s)
-        ok = desktop.device.Store.write(std.bytes.of_str(raw)) == 1
+        result = desktop.device.Store.write(std.bytes.of_str(raw))
     }
-    if !ok {
+    a.recovery.conflict = result == -1
+    if result != 1 {
         a.recovery.notice = "Recovery failed"
-        a.recovery.detail = "Check disk space and the size of your drafts."
+        a.recovery.detail = if a.recovery.conflict { "Recovery file changed. Copy unsaved drafts before quitting." }
+            else { "Check disk space and the size of your drafts." }
         a.recovery.failed = true
     } else if a.recovery.failed {
         a.recovery.failed = false
@@ -374,5 +378,5 @@ fn App.flush_recovery(mut a: App, force: bool) -> bool needs { desktop.device.St
         a.recovery.detail = "Local draft recovery is working again."
         return true
     }
-    !ok
+    result != 1
 }

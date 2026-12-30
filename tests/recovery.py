@@ -413,6 +413,39 @@ def failed_quit(log, blank):
     assert path.read_bytes() == previous, "Quit anyway replaced the last good checkpoint"
 
 
+def replaced_checkpoint(log, project, path, foreign):
+    text = "Keep this local draft"
+    scope = json.loads(path.read_bytes())["scope"]
+    assert scope != json.loads(foreign)["scope"]
+    original = path.with_suffix(".original")
+    incoming = path.with_suffix(".incoming")
+    incoming.touch(mode=0o600)
+    incoming.write_bytes(foreign)
+    with launch(log, project) as (app, w):
+        # Simulate a backup restore while the client holds the workspace lock.
+        path.rename(original)
+        incoming.replace(path)
+        new_draft(text)
+        time.sleep(2.2)  # Allow the coalesced autosave to run before forcing Quit.
+        assert path.read_bytes() == foreign, "Autosave replaced another workspace's checkpoint"
+        ui.key("ctrl+shift+q")
+        ui.wait("quit blocked by external replacement", lambda: primary(w))
+        ui.evidence(w, "11-replaced-checkpoint")
+        ui.key("Escape")
+        ui.wait("cancel blocked quit", lambda: not primary(w))
+        copy_all(text)
+        ui.key("ctrl+shift+q")
+        ui.wait("retry after external replacement", lambda: primary(w))
+        assert path.read_bytes() == foreign
+        path.rename(incoming)
+        original.replace(path)
+        ui.x("mousemove", "--window", w, 825, 221, "click", 1)  # Retry
+        assert app.wait(timeout=5) == 0
+    restored = json.loads(path.read_bytes())
+    assert restored["scope"] == scope and draft(restored["tabs"], text)
+    assert incoming.read_bytes() == foreign
+
+
 def other_checkout(log, path, blank):
     project = ui.PROJECT.parent / "other" / ui.PROJECT.name
     project.mkdir(parents=True)
@@ -437,6 +470,7 @@ def other_checkout(log, path, blank):
         ui.x("mousemove", "--window", w, 746, 221, "click", 1)  # Discard
         assert app.wait(timeout=5) == 0
         assert second.read_text() == "Second"
+    replaced_checkpoint(log, project, other, original)
     other.write_text('{"version":')
     with launch(log, project) as (app, w):
         new_draft("Recovered from broken state")

@@ -40,7 +40,8 @@ priv fn confirm(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
             let note = if save { "Discarding will lose your unsaved edits." } else { "Save unavailable. Cancel to keep editing." }
             label(mut v, "note", note, t.muted, 13.0, true)
         } else if a.modal == .Unstored {
-            let note = if a.recovery.writable { "Older drafts may return. Recent changes may be lost." }
+            let note = if a.recovery.conflict { a.recovery.detail }
+                else if a.recovery.writable { "Older drafts may return. Recent changes may be lost." }
                 else { "Recovery unavailable. Unsent drafts will be lost." }
             label(mut v, "note", note, t.muted, 13.0, true)
         } else if a.modal == .Paste {
