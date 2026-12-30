@@ -211,15 +211,37 @@ def scenario(folder, binary, decoy, first, second, local=False):
         del env["BLOODOS_SSH"], env["BLOODOS_FORWARD_PORT"]
     app = sp.Popen([binary, "--workspace", "/fixture"], cwd=folder, env=env)
     try:
-        w = wait("BloodOS", lambda: x("search", "--onlyvisible", "--name", "^BloodOS$"))
-        x("windowactivate", "--sync", w)
-        # Mapping precedes the first frame and Openbox can reposition the
-        # client. Wait for the connected dot before sending any shortcuts.
+        w = wait("BloodOS", lambda: x("search", "--onlyvisible", "--all", "--pid", app.pid,
+                                       "--name", "^BloodOS$"))
+
         def connected():
             info = sp.check_output(["xwininfo", "-id", w], text=True, timeout=4)
+            if "Map State: IsViewable" not in info:
+                return None
+            if not re.search(r"Width:\s+1200\b", info) or not re.search(r"Height:\s+780\b", info):
+                return None
             left, top = (int(re.search(rf"Absolute upper-left {axis}:\s+(-?\d+)", info)[1]) for axis in "XY")
             r, g, b = ImageGrab.grab(bbox=(left+27, top+756, left+28, top+757)).getpixel((0, 0))
             return (left, top) if g > max(r, b) + 32 else None
+
+        # Openbox can change focus while mapping and positioning the first
+        # frame. Settle on the same connected client across two polls before
+        # sending Ctrl+N once. Never force focus during the Ctrl+T test.
+        previous = None
+
+        def ready():
+            nonlocal previous
+            assert app.poll() is None, "Desktop exited before startup"
+            position = connected()
+            if x("getactivewindow") != w:
+                x("windowactivate", w)
+                position = None
+            elif x("getwindowfocus", "-f") != w:
+                x("windowfocus", w)
+                position = None
+            stable = position is not None and position == previous
+            previous = position
+            return stable
 
         # Give each scenario an empty private state directory so that its
         # checkpoint proves each shortcut took effect without
@@ -242,7 +264,7 @@ def scenario(folder, binary, decoy, first, second, local=False):
             except AssertionError as error:
                 raise AssertionError(f"{error}. Tabs: {observed}, foreground: {x('getactivewindow') == w}") from error
 
-        wait("connected desktop", connected)
+        wait("focused connected desktop", ready)
         key("ctrl+n")
         wait_tabs(["chat"])
         key("ctrl+t")
