@@ -64,6 +64,60 @@ test "read only reconnect retains local edits but cannot start commands or reuse
     assert a.out.len() == 1 && a.out[0].contains("file.read")
 }
 
+test "access changes discard terminal paste and resize work but keep local clipboard actions" {
+    let a = relay_fixture()
+    a.start(.Terminal)
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true }))
+    a.start(.Terminal)
+    a.term_action(2, .Resize { cols: 120, rows: 60 })
+    a.term_action(1, .Paste)
+    a.effects.push(.Paste { id: 3, terminal: false })
+    assert a.terms[1].resize_due && a.effects.len() == 2
+    a.disconnect("lost")
+    assert a.effects.len() == 1 && a.effects[0] is .Paste { id: 3, terminal: false }
+    assert !a.terms[1].resize_due
+    a.effects = []
+    for read_only in [true, false] {
+        a.connection_error = ""
+        a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: read_only }))
+        a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, chats: .Some([]),
+            terminals: .Some([Resource { session: "view-1" }, Resource { session: "view-2" }]) }))
+        if read_only {
+            a.term_action(1, .Paste)
+            assert a.effects.is_empty() && a.out.len() == 1
+            a.disconnect("access restored")
+        }
+    }
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true }))
+    assert a.term_active(0) && a.out.len() == 3 && a.effects.is_empty()
+    let cmds = ui.Cmds.new<Msg>()
+    a.show(.Commands)
+    update(mut a, .ConfirmPaste, mut cmds)
+    assert a.modal == .Commands && a.out.len() == 3
+}
+
+test "read only reconnect invalidates the old chat diff and keeps the draft" {
+    let a = relay_fixture()
+    a.start(.Chat)
+    a.chats[0].draft.set("keep me")
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut a, .Diff(1), mut cmds)
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.diff", ok: true, diff: "old" }))
+    assert a.chats[0].diff_open && a.chats[0].diff == "old"
+    a.disconnect("lost")
+    a.connection_error = ""
+    a.receive(std.json.encode(Reply { event: "ready", workspace: "/canonical", readOnly: true }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true,
+        chats: .Some([Resource { session: "view-1" }]), terminals: .Some([]) }))
+    a.receive(std.json.encode(Reply { event: "chat.state", session: "view-1", status: "idle" }))
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.attach", ok: true }))
+    assert a.chats[0].draft.value == "keep me" && !a.chats[0].diff_open && a.chats[0].diff == ""
+    update(mut a, .Diff(1), mut cmds)
+    assert a.out.len() == 3 && a.out[2].contains("chat.diff")
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.diff", ok: true, diff: "fresh" }))
+    assert a.chats[0].diff_open && a.chats[0].diff == "fresh"
+}
+
 test "only live emulator answers are tagged as terminal replies" {
     let a = relay_fixture()
     a.start(.Terminal)

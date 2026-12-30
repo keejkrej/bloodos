@@ -193,6 +193,36 @@ test "agent control clears Find indicators on takeover, revocation and editing w
     }
 }
 
+test "restoring write access does not revive Find or Browser grants or queued actions" {
+    let a = control_fixture()
+    control_call(mut a, "computer.list", AgentArgs { path: "a.txt" })
+    a.modal = .None
+    control_answer(mut a, true)
+    control_apply(mut a)
+    simulated_open(mut a, "control")
+    control_call(mut a, "browser.observe", AgentArgs { target: 3 })
+    assert a.control.rights.len() == 2 && a.control.pending.step == .Send
+
+    for read_only in [true, false] {
+        a.disconnect("lost")
+        assert a.control.rights.is_empty() && a.control.pending.step == .Idle && a.out.is_empty()
+        a.connection_error = ""
+        a.receive(std.json.encode(Reply { event: "ready", workspace: "/repo", readOnly: read_only }))
+        a.receive(std.json.encode(Reply { id: a.seq, op: "sessions.list", ok: true, terminals: .Some([]),
+            chats: .Some([Resource { session: "chat-1" }]) }))
+        a.receive(std.json.encode(Reply { event: "chat.state", session: "chat-1", status: "running" }))
+        a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", path: "a.txt", ok: true,
+            text: .Some("one\ntwo\nthree\n"), revision: "r1" }))
+        assert a.out.len() == 3 && a.out[1].contains("chat.attach") && a.out[2].contains("file.read")
+        a.out = []
+        control_call(mut a, "computer.observe", AgentArgs { target: 2 })
+        control_call(mut a, "browser.observe", AgentArgs { target: 3 })
+        if read_only { assert a.out.is_empty() }
+        else { assert a.out.len() == 2 && a.out[0].contains("access_denied") && a.out[1].contains("access_denied") }
+        assert a.control.pending.step == .Idle && a.control.rights.is_empty()
+    }
+}
+
 test "read only and refreshing connections cannot issue a device grant" {
     let a = control_fixture()
     a.read_only = true

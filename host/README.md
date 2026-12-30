@@ -43,6 +43,10 @@ Open the workspace menu to check the error, resolved checkout and access level. 
 
 The desktop refreshes the session list and each attached resource before allowing changes. A missing shell stays stopped. Verify the last command, prompt or approval with the host before retrying. A lost reply can mean the host already acted.
 
+If the host now reports **Read only**, you can keep editing local drafts and inspecting files and chats. You cannot save, send prompts, approve requests or use terminals. Restoring write access does not replay blocked actions or renew agent grants.
+
+Disconnecting clears the displayed chat diff and cancels pending terminal pastes and queued resizes. Choose **View changes** after reconnecting to fetch the latest diff, even with read-only access. Paste again only after confirming the terminal has reattached.
+
 If one tab shows **Terminal unavailable**, choose **Retry** to reattach to that shell. Scrollback stays visible. Until a fresh snapshot arrives, BloodOS discards new keystrokes and pastes, defers size changes and disables **End terminal process**. If the shell exited or failed to start, the tab shows **Process ended**. Choose **New terminal** to start a separate shell.
 
 If the first prompt times out, BloodOS keeps the draft and checks the host session list before enabling another send. If the thread exists, BloodOS reattaches to it. The desktop hides an answered approval even if an incoming update still lists it as pending. If the decision fails, BloodOS refreshes the thread to check which requests still need an answer.

@@ -29,6 +29,11 @@ priv fn App.connect(mut a: App) needs { boshost.Raw } {
 }
 
 priv fn read_clip(mut a: App, handle: u64, id: u64, terminal: bool) needs { ui.WindowHost } {
+    // A reconnect can run earlier in this same batch of deferred effects.
+    if terminal {
+        let i = a.term(id) ?? return
+        if !a.term_active(i) { return }
+    }
     let text = desktop.device.read(handle) ?? return
     if terminal {
         let confirm = a.remote

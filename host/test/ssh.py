@@ -174,6 +174,9 @@ globalThis.WebSocket = class extends WebSocket {
 let muted, heldInput
 createInterface({ input: process.stdin }).on("line", line => {
     const { op, query, path, session, id, data, reply } = JSON.parse(line)
+    if (process.env.BLOODOS_READ_ONLY === "1" &&
+        !["sessions.list", "file.read", "file.search", "file.searchContents", "chat.attach", "chat.detach", "chat.diff"].includes(op))
+        appendFileSync("reader-mutations", "m")
     if (op === "file.searchContents" && query === "oregano") writeFileSync("searched", "")
     if (op === "file.read" && path === "remote.txt") writeFileSync("read", "")
     if (op === "file.write") appendFileSync("writes", "w")
@@ -199,7 +202,8 @@ createInterface({ input: process.stdin }).on("line", line => {
 })
 const send = process.stdout.write.bind(process.stdout)
 process.stdout.write = (line, ...args) => {
-    const { op, path, ok, session, event, approvals, messages, status, id, reset, terminals } = JSON.parse(line)
+    const { op, path, ok, session, event, approvals, messages, status, id, reset, terminals, readOnly } = JSON.parse(line)
+    if (event === "ready") writeFileSync("access", readOnly ? "reader" : "writer")
     if (op === "terminal.input" && ok && id === heldInput) {
         renameSync("hold-input", "held-input")
         return true
@@ -239,7 +243,10 @@ process.stdout.write = (line, ...args) => {
     executable(LAB / "relay", f'''cd {DEV}
 [ "$HOME" = "{DEV}" ]
 [ "$SSH_ORIGINAL_COMMAND" = "{command}" ]
+reader=0
+if [ -f read-only ]; then reader=1; fi
 exec env -i HOME={DEV} USER=fixture LOGNAME=fixture PATH={LAB}/bin:/usr/bin:/bin \\
+  BLOODOS_READ_ONLY=$reader \\
   BLOODOS_HOME={DEV}/state BLOODOS_MODEL=stand-in LANG=C.UTF-8 SHELL=/bin/bash \\
   node --import ./observe.mjs {install}/host/client.mjs --remote-root {encoded}
 ''')
@@ -395,6 +402,103 @@ def interrupted_saves(app, w, connection):
     return connection
 
 
+def reconnect_as(app, w, mode):
+    # Keep sending the same desktop SSH command. Only the fixture host
+    # changes the new connection's effective access.
+    if mode == "reader":
+        (DEV / "read-only").touch()
+    else:
+        (DEV / "read-only").unlink()
+    (DEV / "read").unlink()
+    (DEV / "access").unlink()
+    ui.command("Reconnect workspace")
+    ui.wait(mode + " handshake and refreshed file", lambda: (DEV / "read").exists() and recovery.online(w))
+    assert (DEV / "access").read_text() == mode
+    return ui.wait("replacement SSH connection", lambda: transport(app.pid))
+
+
+def access_change(app, w, connection, prompt, approval_visible):
+    # Keep an approval pending and a shell running throughout. Only the
+    # devbox changes the effective access of the next connection.
+    editor, followup = "Unsaved local edit", "Local followup"
+    prior = (CHECKOUT / "remote.txt").read_bytes()
+    ui.command("remote.txt")
+    ui.key("ctrl+a")
+    ui.type_text(editor)
+    recovery.copy_all(editor)
+    ui.command("Verify the workspace service")
+    ui.type_text(followup)
+    recovery.copy_all(followup)
+    ui.command("new terminal")
+    ui.wait("ready remote PTY", lambda: (DEV / "snapshots").exists() and ui.screen(w).getpixel((265, 74)) == COLOR)
+    key = (DEV / "shell").read_text()
+    path = recovery.checkpoint("live terminal", lambda tabs: any(t.get("key") == key for t in tabs))
+    terminal = next(t for t in recovery.snapshot(path) if t.get("key") == key)
+    title = f"Terminal {terminal['id']}"
+    status = (45, 746, 212, 767)
+    writable = ui.screen(w).crop(status)
+
+    def paste_dialog():
+        # The confirmation title sits over a blank part of this fixture PTY.
+        return ui.screen(w).crop((337, 140, 605, 174)).getextrema()[0][1] > 120
+
+    ui.key("ctrl+shift+v")
+    ui.wait("writable SSH paste confirmation", paste_dialog)
+    ui.evidence(w, "07-writable-paste")
+    ui.key("Escape")
+    ui.wait("paste cancelled", lambda: not paste_dialog())
+
+    def reconnect(mode):
+        disconnect(app, w, connection)
+        (DEV / "pending").unlink()
+        replacement = reconnect_as(app, w, mode)
+        ui.wait("refreshed pending approval", (DEV / "pending").exists)
+        image = ui.screen(w)
+        assert len(FORWARDS) == 2 and image.getpixel((27, 728)) != image.getpixel((27, 756))
+        return replacement
+
+    connection = reconnect("reader")
+    ui.wait("read-only status above retained terminal output", lambda:
+            ui.screen(w).getpixel((265, 110)) == COLOR and ui.screen(w).crop(status) != writable)
+    ui.evidence(w, "07-reader-terminal")
+    ui.key("ctrl+shift+v")
+    time.sleep(.25)
+    assert not paste_dialog() and ui.screen(w).getpixel((265, 110)) == COLOR
+    ui.type_text("blocked")
+    ui.key("Return")
+    ui.key("ctrl+shift+t")
+    ui.command("remote.txt")
+    recovery.copy_all(editor)
+    ui.key("ctrl+s")
+    ui.command("Verify the workspace service")
+    recovery.copy_all(followup)
+    ui.key("Return")
+    recovery.copy_all(followup)
+    ui.command(prompt)
+    recovery.copy_all(prompt)
+    assert not approval_visible()
+    ui.evidence(w, "07-reader-approval")
+    ui.x("mousemove", "--window", w, 1010, 640, "click", 1)  # former Allow once
+    # Require the relay to receive another read after the attempted mutations.
+    (DEV / "searched").unlink()
+    ui.key("ctrl+shift+f")
+    ui.type_text("oregano")
+    ui.wait("read-only search", (DEV / "searched").exists)
+    ui.key("Escape")
+    assert (DEV / "snapshots").read_text() == "s" and not (DEV / "reader-mutations").exists()
+    connection = reconnect("writer")
+    ui.wait("same PTY restored after access change", lambda: (DEV / "snapshots").read_text() == "ss")
+    for tab, text in (("remote.txt", editor), ("Verify the workspace service", followup), (prompt, prompt)):
+        ui.command(tab)
+        recovery.copy_all(text)
+    ui.wait("restored writable approval", lambda: approval_visible() and ui.screen(w).crop(status) == writable)
+    assert all(recovery.draft(recovery.snapshot(path), text) for text in (editor, followup, prompt))
+    assert (CHECKOUT / "remote.txt").read_bytes() == prior and not (DEV / "keys").exists()
+    assert (DEV / "chat-attempts").read_text() == "ss" and not (DEV / "reader-mutations").exists()
+    print("PASS read-only SSH reconnect, local drafts retained, no blocked actions replayed")
+    return connection, title
+
+
 def interrupted_chat(app, w, connection):
     def reconnect(connection, marker):
         disconnect(app, w, connection)
@@ -418,6 +522,7 @@ def interrupted_chat(app, w, connection):
     ui.wait("approval controls restored", approval_visible)
     recovery.copy_all(prompt)
     ui.evidence(w, "07-pending")
+    connection, title = access_change(app, w, connection, prompt, approval_visible)
     (DEV / "hold-chat.approve").touch()
     ui.x("mousemove", "--window", w, 940, 640, "click", 1)  # Deny
     ui.wait("withheld decision receipt", (DEV / "held-chat.approve").exists)
@@ -434,10 +539,10 @@ def interrupted_chat(app, w, connection):
     assert not approval_visible(), "Resolved approval shown again"
     ui.evidence(w, "08-resolved")
     print("PASS lost SSH prompt and approval replies, reattached same chat, draft retained")
-    return connection
+    return connection, title
 
 
-def interrupted_terminal(app, w, connection):
+def interrupted_terminal(app, w, connection, title):
     def reconnect():
         ui.command("Reconnect workspace")
         ui.wait("restored SSH workspace", lambda: recovery.online(w))
@@ -446,8 +551,8 @@ def interrupted_terminal(app, w, connection):
     def painted(color):
         return color in ui.screen(w).crop((260, 56, 485, 210)).getdata()
 
-    ui.command("new terminal")
-    ui.wait("ready remote PTY", lambda: (DEV / "snapshots").exists() and painted(COLOR))
+    ui.command(title)
+    ui.wait("ready remote PTY", lambda: (DEV / "snapshots").read_text() == "sss" and painted(COLOR))
     (DEV / "hold-input").touch()
     ui.type_text("probe")
     ui.key("Return")
@@ -462,7 +567,7 @@ def interrupted_terminal(app, w, connection):
     ui.wait("command completed offline", (CHECKOUT / "completed").exists)
     connection = reconnect()
     ui.wait("same PTY restored with offline output", lambda:
-            (DEV / "snapshots").read_text() == "ss" and painted((70, 90, 160)))
+            (DEV / "snapshots").read_text() == "ssss" and painted((70, 90, 160)))
     assert (DEV / "submissions").read_text() == "s"
     ui.evidence(w, "09-reattached")
 
@@ -484,7 +589,7 @@ def interrupted_terminal(app, w, connection):
     (DEV / "resume-stream").touch()
     # The Ready marker returns to its first row only after the banner clears.
     ui.wait("resumed same PTY", lambda:
-            (DEV / "snapshots").read_text() == "sss" and ui.screen(w).getpixel((265, 74)) == COLOR)
+            (DEV / "snapshots").read_text() == "sssss" and ui.screen(w).getpixel((265, 74)) == COLOR)
     assert transport(app.pid) == connection, "Retry replaced SSH connection"
     ui.evidence(w, "09-resumed")
 
@@ -550,8 +655,12 @@ def desktop(app):
     ui.command("Agent access")
     ui.evidence(w, "04-revoked")
     ui.key("Escape")
-    ui.command("Reconnect workspace")
-    other, mapped = ui.wait("replacement connection", lambda: transport(app.pid))
+    reader = reconnect_as(app, w, "reader")
+    restricted = ui.evidence(w, "04-reader-reconnected")
+    assert restricted.getpixel((27, 728)) == lost.getpixel((27, 728))
+    assert not visible() and len(FORWARDS) == 1, "Replayed a retired preview on read-only reconnect"
+    disconnect(app, w, reader)
+    other, mapped = reconnect_as(app, w, "writer")
     assert other != pid
     ui.wait("restored remote host", lambda: ui.screen(w).getpixel((27, 756)) == indicator)
     time.sleep(.65)
@@ -570,8 +679,8 @@ def desktop(app):
     ui.wait("offline provider finished on devbox", lambda: "The stand-in ran its command (one two)." in
             (DEV / "stand-in.log").read_text())
     print("PASS granted WebKit preview via OpenSSH, disconnect, no replay, explicit reopen")
-    connection = interrupted_chat(app, w, (other, mapped))
-    return interrupted_terminal(app, w, connection)
+    connection, title = interrupted_chat(app, w, (other, mapped))
+    return interrupted_terminal(app, w, connection, title)
 
 
 with ui.workspace(Preview) as (log, port), authorization_dir() as keys, devbox(log, port, keys):
@@ -579,7 +688,8 @@ with ui.workspace(Preview) as (log, port), authorization_dir() as keys, devbox(l
         client = desktop(app)
     ui.wait("desktop SSH teardown", lambda: not Path(f"/proc/{client}/exe").exists(), timeout=5)
     check_persistence(log)
-    assert (DEV / "shell-attempts").read_text() == "oaa" and (DEV / "snapshots").read_text() == "sss"
+    assert (DEV / "shell-attempts").read_text() == "oaaaa" and (DEV / "snapshots").read_text() == "sssss"
+    assert not (DEV / "reader-mutations").exists()
     assert (DEV / "submissions").read_text() == "ss" and (DEV / "keys").stat().st_size == len("probe\rfinish\r")
     assert (DEV / "writes").read_text() == "www", "Unexpected write after conflict resolution"
     assert (DEV / "chat-attempts").read_text() == "ssa", "Unexpected prompt or decision replay"

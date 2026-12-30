@@ -211,10 +211,15 @@ fn App.disconnect(mut a: App, why: str) {
     a.recovery.quitting = false
     if a.modal == .Unstored { a.modal = .None; a.want_focus = true }
     a.host_fd = -1
-    if a.modal == .Paste { a.modal = .None; a.paste = "" }
+    if a.modal == .Paste { a.modal = .None; a.want_focus = true }
+    a.paste = ""
+    a.effects.retain(|fx| !(fx is .Paste { terminal: true, .. }))
     for chat in mut a.chats {
         chat.approvals = []
         chat.answered = []
+        // A fresh transcript does not refresh the separate changes view.
+        chat.diff_open = false
+        chat.diff = ""
         chat.sequence = 0
         chat.full_only = false
         chat.refreshing = false
@@ -223,6 +228,7 @@ fn App.disconnect(mut a: App, why: str) {
     for term in mut a.terms {
         term.stream = 0
         term.refreshing = false
+        term.resize_due = false
         // An open requested during a failed handshake must not be replayed.
         if !term.started { term.ended = true }
     }
