@@ -83,7 +83,9 @@ Run `scripts/test-desktop --stress` for the [local workload](../tests/stress.py)
 
 In one [lavapipe run](performance.md#local-sidebar-measurements) with three and 63 sessions, p95 visible echo stayed at or below 15.10 ms in chat and 17.67 ms in BloodEdit across all three sidebar states. Terminal echo reached 40.14 ms. Desktop PSS grew by 33.1 MiB and idle CPU stayed below 1% of one core. The test verified that the active session, caret and selection anchor survived sidebar changes.
 
-The [RTX 5090 run](performance.md#hardware-gpu-on-private-x11) met the typing and memory targets on Xvfb. Desktop idle CPU exceeded the budget in both workloads, reaching 1.03% of one core at three sessions and 1.05% at 63. Repeat the idle measurements on hardware and profile the desktop threads. Physical display latency remains unverified.
+The [RTX 5090 run](performance.md#hardware-gpu-on-private-x11) met the typing and memory targets on Xvfb. Desktop idle CPU exceeded the budget in both workloads, reaching 1.03% of one core at three sessions and 1.05% at 63.
+
+BloodOS now refreshes the scale for one-pixel borders on window changes. [Idle traces](performance.md#idle-cpu-by-thread) showed 12 synchronous X11 requests per turn, down from 18. One repeat RTX 5090 run narrowly met the desktop CPU budget at 0.98% and 0.97% respectively. Repeat the 60-second samples on a physical display and verify border thickness when moving windows between monitors with different scales. Physical display latency remains unverified.
 
 Run `scripts/test-desktop --browser-lifecycle` for the short WebKit check. A [ten-cycle release run](performance.md#local-webkit-baseline) on Xvfb with lavapipe preserved the first page, released all observed WebKit processes and restored the desktop descriptor count each cycle. One open fixture page added 224–314 MiB of client PSS. Measure the cost of multiple live pages on a hardware GPU and check for growth over a full workday.
 

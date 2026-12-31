@@ -44,6 +44,8 @@ At each session count, the test visits BloodEdit, Terminal and the chat composer
 
 [Process accounting](../tests/desktop.py) reports the desktop separately. Host totals include the Node relay, native BloodCode server, PTY shells and any live provider processes, wrappers and log copies. Xvfb and the test driver are outside both groups. The stress run requires the original server and the same process IDs, start times and groups at both ends of each CPU interval. If the process tree changes or a reading is unavailable, check access to `/proc` and rerun on an idle host. A process that starts and exits entirely between the samples can escape detection.
 
+[Thread diagnostics](../tests/thread_usage.py) bracket the same interval. They match desktop threads by ID and start time under `/proc/PID/task`, report unmatched or unreadable entries and show the main thread and busiest workers. CPU uses scheduled time from `schedstat` when available, otherwise user and system ticks from each thread's `stat`. The two snapshots can miss short-lived threads. Use the process total for the budget.
+
 The host can release an idle Codex process 20 seconds after the last activity for a clean, text-only BloodOS device turn with a resumable provider thread. Tools, approvals, failures, child agents, pending work or uncertain state keep the normal 30-minute idle policy. The provider count can drop during settling while all chats and PTYs stay open. Report the measured process count with host PSS and CPU. A live provider may use different resources from the offline fixture.
 
 ### Local sidebar measurements
@@ -78,7 +80,24 @@ On 2026-12-31, release `780a1300` with host `33d56af` ran the same workload on t
 
 The separate full-screen comparison recorded p95 values of 30.0–31.8 ms in chat, 29.3–30.7 ms in BloodEdit and 42.9–45.9 ms in Terminal.
 
-Desktop PSS was 201.9 MiB at three sessions and 234.1 MiB at 63, a 32.3 MiB increase measured before rounding. **Both idle samples missed the target of under 1% of one core.** The desktop used 1.03% and 1.05% respectively. The host used 107.0 MiB across four processes and 132.8 MiB across 24 processes, with 0.13% CPU in both intervals. Repeat the 60-second samples and profile desktop CPU by thread before drawing conclusions about the cause.
+Desktop PSS was 201.9 MiB at three sessions and 234.1 MiB at 63, a 32.3 MiB increase measured before rounding. **Both idle samples missed the target of under 1% of one core.** The desktop used 1.03% and 1.05% respectively. The host used 107.0 MiB across four processes and 132.8 MiB across 24 processes, with 0.13% CPU in both intervals.
+
+### Idle CPU by thread
+
+The [desktop](../desktop/src/main.blood) now checks the display scale for one-pixel borders at startup, when applying a window profile and on native window changes. With BloodEdit focused, each of the last 39 complete idle intervals in the X11 traces included 18 synchronous requests on `780a1300` and 12 on `4de3b4f6`. The idle poll timeout stayed at 100 ms.
+
+A three-session probe skipped the typing passes and allowed 60 seconds to settle. On the RTX 5090, the first 60-second interval on `780a1300` recorded 1.00% of one core for the desktop, including 0.388% on the main thread. A second interval overlapped other probes. Two intervals on `4de3b4f6` recorded 0.98% and 0.95%, including 0.324% and 0.319% on the main thread.
+
+With lavapipe, `780a1300` used 0.38% and 0.42% in two intervals, almost entirely on the main thread. On the RTX 5090 a worker accounted for over half the desktop CPU time. In a separate probe, a stack trace showed a worker scheduled about 98 times per second waiting inside the NVIDIA driver. Thread names alone cannot identify the driver.
+
+One full stress run on `4de3b4f6` used the same host, RTX 5090 driver and private X11 display setup. Each 60-second sample matched all seven desktop threads. CPU percentages refer to one core.
+
+| Sessions | Desktop CPU | Main thread | Busiest worker | Desktop PSS | Host CPU | Host PSS | Host processes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 0.98% | 0.320% | 0.580% | 201.8 MiB | 0.13% | 100.0 MiB | 4 |
+| 63 | 0.97% | 0.326% | 0.577% | 234.2 MiB | 0.15% | 131.9 MiB | 24 |
+
+Desktop PSS grew by 32.3 MiB before rounding. Across all layouts, the highest p95 visible echo was 7.17 ms in chat, 7.05 ms in BloodEdit and 19.81 ms in Terminal. Both idle samples narrowly met the target. Repeat the workload to measure run-to-run variation before attributing the CPU difference to the scale change.
 
 ### Scene costs
 

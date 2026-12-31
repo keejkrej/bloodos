@@ -47,6 +47,7 @@ jobs:
           scripts/blood check --all-errors
           scripts/blood lint
           scripts/blood test --all-errors
+          /usr/bin/python3 -I -B tests/test_thread_usage.py
           node host/test/run.mjs
 
       - name: Exercise WebKit and native desktop with the offline provider

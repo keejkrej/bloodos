@@ -252,9 +252,9 @@ priv fn run(args: Vec<str>) -> u8 needs {
                 dirty = true
             }
         }
-        if r.window(a.window) is .Some(info) && info.scale > 0.0 {
-            let px = 1.0 / info.scale
-            if a.hairline != px { a.hairline = px; dirty = true }
+        // Runner.window queries the display synchronously on X11.
+        if a.scale_due && r.window(a.window) is .Some(info) {
+            if a.set_scale(info.scale) { dirty = true }
         }
         if a.news {
             a.news = false

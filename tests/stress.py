@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import desktop as ui
 import organization
 import stress_history
+import thread_usage
 import x11_echo
 
 
@@ -142,7 +143,8 @@ def scenario(pid, start, port):
             print("Settling for 60s")
             time.sleep(60)
             # The budget compares PSS at the start of the idle CPU interval.
-            groups, _ = ui.sample(pid, label, 60, stable_host=server)
+            with thread_usage.profile(pid):
+                groups, _ = ui.sample(pid, label, 60, stable_host=server)
             memory = groups["desktop"][pid].pss_kib / 1024
             print(f"{label} after 60s idle, desktop {memory:.1f} MiB PSS")
             if initial is None:

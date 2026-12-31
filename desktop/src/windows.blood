@@ -64,6 +64,8 @@ fn App.enter(mut a: App, id: u64) {
 
 fn App.apply_profile(mut a: App, p: Profile) {
     a.window = p.id
+    // Hidden windows can change scale while their callbacks are ignored.
+    a.scale_due = true
     a.workspace = p.workspace
     a.width = p.width
     a.height = p.height
@@ -77,6 +79,15 @@ fn App.apply_profile(mut a: App, p: Profile) {
     a.sessions.ratio = p.ratio
     a.sessions.focused = p.focused
     a.sessions.fullscreen = p.fullscreen
+}
+
+fn App.set_scale(mut a: App, scale: f32) -> bool {
+    if !(scale > 0.0) { return false }
+    a.scale_due = false
+    let px = 1.0 / scale
+    if a.hairline == px { return false }
+    a.hairline = px
+    true
 }
 
 fn App.window_ids(a: App) -> Vec<u64> {
@@ -289,6 +300,8 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
     let p = a.profile(id)
     if p.id == 0 || p.workspace != a.workspace { return }
     if r.msg is .Size { w, h } {
+        // Shell.on_change includes scale changes even at the same logical size.
+        if id == a.window { a.scale_due = true }
         if w <= 0.0 || h <= 0.0 { return }
         a.sync_window = id
         if id == a.window { a.width = w; a.height = h }
@@ -317,6 +330,24 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
     }
     update(mut a, move r.msg, mut sub)
     sub.drain { move e => cmds.push(e.map(|move m| Routed { id, msg: move m })) }
+}
+
+test "window scale refreshes on native changes and workspace switches but not idle turns" {
+    let a = App { project: "proj", host: "local", prefix: "dev" }
+    let cmds = ui.Cmds.new<Routed>()
+    assert a.scale_due
+    assert !a.set_scale(1.0) && !a.scale_due
+    route(mut a, Routed { id: 1, msg: .Size { w: 1200.0, h: 780.0 } }, mut cmds)
+    assert a.scale_due
+    assert a.set_scale(2.0) && a.hairline == 0.5 && !a.scale_due
+    a.switch_workspace(0)
+    assert a.scale_due
+    assert !a.set_scale(0.0) && a.scale_due
+    assert a.set_scale(1.0) && !a.scale_due
+    route(mut a, Routed { id: 1, msg: .Size { w: 940.0, h: 700.0 } }, mut cmds)
+    assert !a.scale_due
+    a.switch_workspace(1)
+    assert a.scale_due
 }
 
 test "dragging a tile out preserves its ID, dirty state and the original window's geometry" {
