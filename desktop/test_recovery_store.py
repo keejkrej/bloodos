@@ -8,6 +8,38 @@ import tempfile
 import unittest
 
 
+# Deliver an external checkpoint at the last possible moment, after all
+# userspace checks. Wrap both publication calls so a plain rename regresses.
+PUBLISH_RACE = """
+#include <errno.h>
+
+int __real_renameat(int, const char *, int, const char *);
+int __real_renameat2(int, const char *, int, const char *, unsigned);
+int inject_incoming, unsupported;
+
+static void deliver(int to, const char *dst) {
+    if (inject_incoming) {
+        inject_incoming = 0;
+        __real_renameat(to, "incoming", to, dst);
+    }
+}
+
+int __wrap_renameat(int from, const char *src, int to, const char *dst) {
+    deliver(to, dst);
+    return __real_renameat(from, src, to, dst);
+}
+
+int __wrap_renameat2(int from, const char *src, int to, const char *dst, unsigned flags) {
+    deliver(to, dst);
+    if (unsupported) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    return __real_renameat2(from, src, to, dst, flags);
+}
+"""
+
+
 class RecoveryStore(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -16,7 +48,8 @@ class RecoveryStore(unittest.TestCase):
         cls.addClassCleanup(build.cleanup)
         lib = Path(build.name) / "store.so"
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC",
-                        "-shared", source, "-o", lib], check=True)
+                        "-shared", source, "-x", "c", "-", "-Wl,--wrap=renameat,--wrap=renameat2",
+                        "-o", lib], input=PUBLISH_RACE, text=True, check=True)
         cls.store = ctypes.CDLL(str(lib))
         pair = [ctypes.c_char_p, ctypes.c_size_t]
         cls.store.bos_device_recovery_open.argtypes = pair * 2
@@ -120,6 +153,37 @@ class RecoveryStore(unittest.TestCase):
         self.assertTrue(self.write(b"latest"))
         self.assertEqual(path.read_bytes(), b"latest")
         self.assertEqual(peer.read_bytes(), b"other")
+
+    def test_checkpoint_arriving_at_first_publish_survives(self):
+        self.assertEqual(self.acquire(), 0)
+        path = next(self.directory.glob("*.lock")).with_suffix(".json")
+        incoming = self.directory / "incoming"
+        incoming.touch(mode=0o600)
+        incoming.write_bytes(b"restored")
+        ctypes.c_int.in_dll(self.store, "inject_incoming").value = 1
+        result = self.write_result(b"draft")
+        self.assertFalse(incoming.exists())
+        self.assertEqual(path.read_bytes(), b"restored")
+        self.assertEqual(result, -1)
+        self.assertFalse(path.with_suffix(".tmp").exists())
+        path.unlink()
+        self.assertTrue(self.write(b"retry"))
+        self.assertTrue(self.write(b"updated"))
+        self.assertEqual(path.read_bytes(), b"updated")
+
+    def test_first_publish_unsupported_fails_closed(self):
+        self.assertEqual(self.acquire(), 0)
+        path = next(self.directory.glob("*.lock")).with_suffix(".json")
+        unsupported = ctypes.c_int.in_dll(self.store, "unsupported")
+        unsupported.value = 1
+        try:
+            self.assertEqual(self.write_result(b"draft"), 0)
+        finally:
+            unsupported.value = 0
+        self.assertFalse(path.exists())
+        self.assertFalse(path.with_suffix(".tmp").exists())
+        self.assertTrue(self.write(b"retry"))
+        self.assertEqual(path.read_bytes(), b"retry")
 
     def test_new_and_edited_destinations_survive_autosave(self):
         self.assertEqual(self.acquire(), 0)

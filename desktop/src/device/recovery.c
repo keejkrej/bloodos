@@ -1,6 +1,6 @@
 // Device checkpoints are process-local. Only the UI loop uses this store.
 // Keep the lock on a separate inode so it survives replacement of the JSON.
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -144,9 +144,9 @@ static int compare_contents(int fd, const struct stat *scan) {
     return same_file(&st, scan, 1) ? 1 : -1;
 }
 
-// The lock coordinates desktops. Recheck both names after the scan, but
-// concurrent changes by other programs can still escape detection.
-static int check_replacement(const struct stat *staged) {
+// The lock coordinates desktops. When replacing an existing checkpoint,
+// another program can still change it between the final check and rename.
+static int publish_checkpoint(const struct stat *staged) {
     struct stat scan, current;
     if (baseline) {
         if (fstatat(directory, checkpoint, &scan, AT_SYMLINK_NOFOLLOW))
@@ -162,9 +162,14 @@ static int check_replacement(const struct stat *staged) {
         !same_file(&current, staged, 1)) return 0;
     if (fstatat(directory, checkpoint, &current, AT_SYMLINK_NOFOLLOW)) {
         if (errno != ENOENT) return 0;
-        return baseline ? -1 : 1;
+        if (baseline) return -1;
+        // A first save must never replace a file created after this check.
+        if (renameat2(directory, temporary, directory, checkpoint, RENAME_NOREPLACE))
+            return errno == EEXIST ? -1 : 0;
+        return 1;
     }
-    return baseline && same_file(&current, &scan, 1) ? 1 : -1;
+    if (!baseline || !same_file(&current, &scan, 1)) return -1;
+    return renameat(directory, temporary, directory, checkpoint) == 0;
 }
 
 // Returns 1 for success, -1 if the destination changed and 0 for I/O errors.
@@ -186,11 +191,11 @@ int32_t bos_device_recovery_write(const uint8_t *data, size_t n) {
     // Reserve space before committing so allocation failure remains retryable.
     uint8_t *next = baseline;
     if (ok && n != baseline_size) next = malloc(n);
-    int result = ok && next ? check_replacement(&staged) : 0;
-    if (result != 1 || renameat(directory, temporary, directory, checkpoint)) {
+    int result = ok && next ? publish_checkpoint(&staged) : 0;
+    if (result != 1) {
         if (next != baseline) free(next);
         unlinkat(directory, temporary, 0);
-        return result == -1 ? -1 : 0;
+        return result;
     }
     // The name has already changed even if directory sync needs a retry.
     if (next != baseline) free(baseline);

@@ -16,7 +16,9 @@ The same suite quit with two files named `notes.txt` in different workspaces. Ea
 
 The [checkpoint tests](../desktop/src/recovery_tests.blood) distinguish missing tab lists and draft fields from intentional empty values. BloodOS rejects an incomplete checkpoint and leaves it untouched.
 
-Before saving a [device checkpoint](../desktop/src/device/recovery.c), BloodOS checks whether the file appeared or disappeared. For an existing file, it compares the device, inode, size, modification time and [exact bytes](performance.md#checkpoint-writes) with the last version it read or saved. A detected change blocks the write, including on **Retry**. The lock coordinates BloodOS desktops. Another program can still create or change the file between the final check and rename.
+BloodOS creates the first [device checkpoint](../desktop/src/device/recovery.c) atomically with Linux `renameat2` and `RENAME_NOREPLACE`. The [native tests](../desktop/test_recovery_store.py) put another file in place just before the rename. BloodOS reported a conflict, preserved that file and saved successfully after its removal. When the tests simulated an unsupported filesystem, the save returned a storage error and left no checkpoint or temporary file.
+
+Before replacing an existing checkpoint, BloodOS compares the device, inode, size, modification time and [exact bytes](performance.md#checkpoint-writes) with the last version it read or saved. A missing file or detected change blocks the write, including on **Retry**. The lock coordinates BloodOS desktops. Another program can still change an existing file between the final check and rename.
 
 The restart test swapped in another checkout's checkpoint, then separately edited a draft in place while preserving the inode, size and exact modification time. In both cases, autosave and Quit left the external changes intact. **Cancel** kept the unsent draft available. Once the test restored the original file and contents, **Retry** saved the draft to the correct checkpoint.
 
