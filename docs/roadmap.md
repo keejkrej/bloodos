@@ -93,7 +93,9 @@ The [RTX 5090 run](performance.md#hardware-gpu-on-private-x11) met the typing an
 
 [Idle traces](performance.md#idle-cpu-by-thread) showed 12 synchronous X11 requests per turn on `4de3b4f6`, down from 18. One repeat RTX 5090 run narrowly met the desktop CPU budget at 0.98% and 0.97% respectively. Repeat the 60-second samples on a physical display and verify border thickness when moving windows between monitors with different scales. Physical display latency remains unverified.
 
-Run `scripts/test-desktop --browser-lifecycle` for the short WebKit check. A [ten-cycle release run](performance.md#local-webkit-baseline) on Xvfb with lavapipe preserved the first page, released all observed WebKit processes and restored the desktop descriptor count each cycle. One open fixture page added 224–314 MiB of client PSS. Measure the cost of multiple live pages on a hardware GPU and check for growth over a full workday.
+Run `scripts/test-desktop --browser-lifecycle` for the short WebKit check. A [ten-cycle release run](performance.md#local-webkit-baseline) on Xvfb with lavapipe preserved the first page, released all observed WebKit processes and restored the desktop descriptor count each cycle. One open fixture page added 224–314 MiB of client PSS.
+
+In [two cycles with the desktop on an RTX 5090](performance.md#two-live-browser-pages), the second tab added 142.8 and 67.8 MiB of client PSS. Both pages kept their state through tiling and switching. After the helper exited, client PSS was 2.6 MiB above baseline in each cycle. Check for growth over a full workday with real pages, window moves and suspend.
 
 Compare measurements against the [performance budget](mvp.md#performance-budget) on local and remote hosts. Record launch times, input latency, idle CPU and memory separately for the desktop, host and WebView processes. Report both the software renderer and a hardware GPU. Repeat with live inference and a long conversation to catch stalls during streaming.
 

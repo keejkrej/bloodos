@@ -263,10 +263,10 @@ test "window hairlines remain independent across a tear-off and return" {
     check_window_border(a, 1, 1.0)
     check_window_border(a, 2, 0.5)
     a.enter(1)
-    assert a.window == 1 && a.hairline == 1.0
+    assert a.window == 1 && a.scale == 1.0
     check_window_border(a, 2, 0.5)
     route(mut a, Routed { id: 2, msg: .Size { w: 1200.0, h: 780.0, scale: 0.0 } }, mut cmds)
-    assert a.profile(2).hairline == 0.5
+    assert a.profile(2).scale == 2.0
     route(mut a, Routed { id: 2, msg: .Size { w: 1200.0, h: 780.0, scale: 1.0 } }, mut cmds)
     check_window_border(a, 2, 1.0)
     assert a.window == 1 && a.sessions.active == 1 && a.recovery.due == 0
@@ -278,9 +278,9 @@ test "a hidden workspace can change scale without replacing its saved dimensions
     a.recovery.writable = true
     let cmds = ui.Cmds.new<Routed>()
     route(mut a, Routed { id: 1, msg: .Size { w: 420.0, h: 320.0, scale: 2.0 } }, mut cmds)
-    assert a.window == 2 && a.hairline == 1.0 && a.recovery.due == 0
+    assert a.window == 2 && a.scale == 1.0 && a.recovery.due == 0
     a.switch_workspace(1)
-    assert a.width == 1200.0 && a.height == 780.0 && a.hairline == 0.5
+    assert a.width == 1200.0 && a.height == 780.0 && a.scale == 2.0
     check_window_border(a, 1, 0.5)
 }
 

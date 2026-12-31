@@ -93,6 +93,38 @@ test "narrow forwarded browser and control rows reserve full native child bounds
     assert address.w >= 200.0 && address.h == 30.0
     let bar = browser_height(a, a.pages[0], place.w)
     assert bar == 104.0 && child.y == place.y + bar && child.h == place.h - bar
+    a.window_changed(1, a.width, a.height, 2.0)
+    let .Some(bounds) = a.browser_bounds(a.pages[0], 1) else { assert false; return }
+    assert bounds.x == child.x * 2.0 && bounds.y == child.y * 2.0
+    assert bounds.w == child.w * 2.0 && bounds.h == child.h * 2.0
+}
+
+test "native browser bounds follow the owning window across scale changes" {
+    let a = App { project: "/work", host: "Local", prefix: "view" }
+    a.new_page("")
+    a.new_page("")
+    a.move_window(2, 0)
+    a.window_changed(2, 1200.0, 780.0, 2.0)
+    let .Some(first) = a.browser_bounds(a.pages[0], 1) else { assert false; return }
+    let .Some(second) = a.browser_bounds(a.pages[1], 2) else { assert false; return }
+    assert first.x == 248.0 && first.y == 100.0 && first.w == 944.0 && first.h == 672.0
+    assert second.x == 496.0 && second.y == 200.0 && second.w == 1888.0 && second.h == 1344.0
+
+    // At 1.75x the reciprocal of the f32 hairline falls just below 1.75.
+    // The bridge floors sizes, so a round trip would lose a pixel.
+    a.window_changed(1, 1200.0, 780.0, 1.75)
+    a.show(.Commands)
+    assert a.window == 2 && a.browser_bounds(a.pages[1], 2) is .None
+    let .Some(scaled) = a.browser_bounds(a.pages[0], 1) else { assert false; return }
+    assert scaled.w == 1652.0 && scaled.h == 1176.0
+    a.modal = .None
+    a.sessions.fullscreen = true
+    let .Some(full) = a.browser_bounds(a.pages[1], 2) else { assert false; return }
+    assert full.x == 0.0 && full.y == 88.0 && full.w == 2400.0 && full.h == 1472.0
+    a.pages[1].error = "Disconnected"
+    assert a.browser_bounds(a.pages[1], 2) is .None
+    a.switch_workspace(0)
+    assert a.browser_bounds(a.pages[0], 1) is .None
 }
 
 test "the address follows committed navigation and returning to WebKit cancels edits" {

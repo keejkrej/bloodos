@@ -146,13 +146,13 @@ The 16 distinct reply updates used 36,723 bytes. Sending the full transcript at 
 
 ## Browser lifecycle
 
-Run `scripts/test-desktop --browser-lifecycle` for the short [Linux CI test](../tests/browser_lifecycle.py) of two cycles with one-second idle samples. To extend it, supply the number of cycles (2–240) and seconds per sample (1–60). For example, `scripts/test-desktop --browser-lifecycle 160 60` takes over eight hours with three one-minute samples per cycle in the same desktop. Both runs use a local host, a loopback [import page](../tests/fixture/preview.html) and the private software display. Record the arguments with the results in the printed evidence directory.
+Run `scripts/test-desktop --browser-lifecycle` for the short [Linux CI test](../tests/browser_lifecycle.py) of two cycles with one-second idle samples. To extend it, supply the number of cycles (2–240) and seconds per sample (1–60). For example, `scripts/test-desktop --browser-lifecycle 96 60` takes over eight hours with five one-minute samples per cycle, an initial baseline and time for opening and closing pages. Each run uses a local host, a loopback [import page](../tests/fixture/preview.html) and private X11. Record the arguments with the results in the printed evidence directory.
 
 Each cycle opens the fixture with a fresh helper (cold), clicks **Import 3 contacts** and opens a second tab with the same helper (warm). Enter-to-paint starts just before xdotool submits the address and ends when a persistent GDK connection detects the fixture background at one pixel, polling every 5 ms. The cold run also times Enter to the visible response to the click. This upper bound on time to usable input includes the driver, click and screen polling. The desktop and host stay running and filesystem caches can be warm.
 
-Closing the second tab must reveal the original **Imported** state and release the extra WebKit processes. Hidden views keep the [helper](../browser/README.md#shell-contract) alive. Its five-second idle timer starts after the last view is destroyed. The test allows up to 12 seconds per cleanup check for the observed processes to disappear from `/proc`, matching both PID and start time so reparented processes and zombies count as survivors.
+The test tiles the two tabs and checks that one still shows **Imported** while the other is ready for input. Removing the split and switching tabs must preserve the page states and WebKit processes. Closing the second tab must reveal the original **Imported** state and release the extra processes. Hidden views keep the [helper](../browser/README.md#shell-contract) alive. Its five-second idle timer starts after the last view is destroyed. The test allows up to 12 seconds per cleanup check for the observed processes to disappear from `/proc`, matching both PID and start time so reparented processes and zombies count as survivors.
 
-Compare PSS, idle CPU and process counts separately for the desktop, local host and helper tree before the first open, with one page, after closing its peer and after the helper exits. The client PSS delta combines desktop and helper memory relative to the initial baseline. The test reports file descriptor counts for the desktop and helper tree and requires the desktop count to return to or below baseline after each cycle.
+The test measures PSS, idle CPU and process counts separately for the desktop, local host and helper tree. After the initial baseline, each cycle samples one page, two tabs with one hidden, both pages tiled, the surviving page and the desktop after helper exit. Client PSS combines desktop and helper memory. The test reports how much it changes when opening the second tab and when tiling. It also reports desktop and helper file descriptor counts and requires the desktop count to return to or below baseline after each cycle.
 
 ### Local WebKit baseline
 
@@ -166,6 +166,23 @@ On 2026-12-30 a release build with host `33d56af` passed `scripts/test-desktop -
 | Client PSS above the 147.4 MiB baseline | One page added 314.1 MiB in the first cycle and 223.7–224.3 MiB in later cycles. The residual was 0.4 MiB after each helper exit. Host PSS stayed at 60.3–60.5 MiB. |
 
 With one page open, desktop and host CPU each stayed below 1% of one core and the helper tree reached 0.49%. After helper exit, desktop CPU reached 3.48% in one sample. These two-second intervals are too short to assess the 60-second CPU target.
+
+### Two live browser pages
+
+The [desktop](../desktop/src/main.blood) now positions each WebView using the scale reported by its window. In separate X11 traces, each layout had 39 complete idle intervals with the same 100 ms poll timeout. Build `a83173ac` issued 18 synchronous requests per interval with one page open, 18 with a second tab hidden and 24 with both pages tiled. Build `7bf167c1` issued 12 in all three layouts. Request counts alone cannot establish CPU savings.
+
+Release `7bf167c1` with host `33d56af` passed `scripts/test-desktop --browser-lifecycle 2 60` on Xvfb. The Vulkan loader confirmed an RTX 5090 with driver 595.112.07 for the desktop. The test did not identify WebKit's renderer. Each row gives the client PSS change from the 187.2 MiB baseline and WebKit helper tree PSS at the end of a 60-second sample.
+
+| Phase | Client change, cycle 1 | Client change, cycle 2 | Helper tree, cycle 1 | Helper tree, cycle 2 |
+| --- | ---: | ---: | ---: | ---: |
+| One page | +314.7 MiB | +227.0 MiB | 344.4 MiB | 250.4 MiB |
+| Two tabs, one hidden | +457.5 MiB | +294.8 MiB | 492.8 MiB | 322.3 MiB |
+| Both pages tiled | +455.1 MiB | +290.4 MiB | 490.1 MiB | 317.9 MiB |
+| After helper exit | +2.6 MiB | +2.6 MiB | 0 MiB | 0 MiB |
+
+The second tab added 142.8 MiB in the first cycle and 67.8 MiB in the second. These two observations cannot establish a fixed cost per tab. Idle CPU ranged from 0.95% to 0.98% of one core for the desktop, 0.05% to 0.15% for the running helper tree and 0.08% to 0.12% for the three host processes. Host PSS stayed at 69.9–70.1 MiB.
+
+Within each cycle, all 15 processes in the helper tree retained their identities through tiling and tab switches. Closing the second tab left the original eight processes and the **Imported** state intact. All observed WebView processes exited within 5.3 seconds of the last close. Desktop file descriptors rose from 53 to 54 and returned to 53 each time.
 
 ## Remaining release measurements
 

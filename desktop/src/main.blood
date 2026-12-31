@@ -8,7 +8,7 @@ pub fn main() -> u8 {
 }
 
 priv fn headless(a: App, path: str, inter: str, mono: str, medium: str) -> bool needs { ui.WindowHost } {
-    let win = ui.Window.open(a.width, a.height, "BloodOS", if a.dark { .Dark } else { .Light }, .Headless { scale: if a.hairline == 1.0 { .Scale1x } else { .Retina2x } })
+    let win = ui.Window.open(a.width, a.height, "BloodOS", if a.dark { .Dark } else { .Light }, .Headless { scale: if a.scale == 1.0 { .Scale1x } else { .Retina2x } })
     if !win.is_open() { return false }
     defer win.close()
     let _ = win.font(16u8, inter, 0u8)
@@ -149,6 +149,17 @@ priv fn web_events(mut a: App, mut r: ui.app.Runner<u64, Routed>) needs { browse
     a.web_fd = browser.fd()
 }
 
+// Use the owning window's scale from Shell.on_change. Runner.window would
+// synchronously query the display for every visible page on each idle turn.
+fn App.browser_bounds(a: App, page: Web, win: u64) -> Option<ui.Rect> {
+    if page.error != "" || a.modal_visible(win) { return .None }
+    let profile = a.profile(win)
+    let p = a.placement_in(page.id, profile) ?? return .None
+    let bar = browser_height(a, page, p.w)
+    let s = profile.scale
+    .Some(ui.Rect { x: p.x * s, y: (p.y + bar) * s, w: p.w * s, h: (p.h - bar) * s })
+}
+
 /// Set native child bounds and PTY grids after a turn commits. Detached and
 /// hidden sessions keep their own state but produce no view tree.
 priv fn fit(mut a: App, r: ui.app.Runner<u64, Routed>) -> bool needs { ui.WindowHost, browser.Native } {
@@ -168,10 +179,8 @@ priv fn fit(mut a: App, r: ui.app.Runner<u64, Routed>) -> bool needs { ui.Window
         if !a.pages[i].live { continue }
         let id = a.pages[i].id
         let win = a.window_of(id)
-        if !a.modal_visible(win) && a.placement(id) is .Some(p) && r.window(win) is .Some(info) && a.pages[i].error == "" {
-            let s = info.scale
-            let bar = browser_height(a, a.pages[i], p.w)
-            let _ = browser.place_in(id, window_title(win), p.x * s, (p.y + bar) * s, p.w * s, (p.h - bar) * s)
+        if a.browser_bounds(a.pages[i], win) is .Some(p) && r.is_open(win) {
+            let _ = browser.place_in(id, window_title(win), p.x, p.y, p.w, p.h)
         } else { let _ = browser.place(id, 0.0, 0.0, 0.0, 0.0) }
     }
     changed
@@ -217,7 +226,7 @@ priv fn run(args: Vec<str>) -> u8 needs {
         height: if options.height == 0 { 780.0 } else { std.num.clamp(options.height, 400, 8192).to_f32() }
     }
     if options.render != "" {
-        a.hairline = if options.scale_1x { 1.0 } else { 0.5 }
+        a.scale = if options.scale_1x { 1.0 } else { 2.0 }
         return if headless(a, options.render, inter, mono, medium) { 0u8 } else { 1u8 }
     }
     let r = ui.app.Runner.open<u64, Routed>()

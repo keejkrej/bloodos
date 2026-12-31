@@ -53,7 +53,7 @@ fn draw_window(a: App, p: Profile, mut v: ui.View<Msg>) {
         }
         if a.warning != "" && a.window == p.id {
             v.col("alerts", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(14.0) }) }) { mut v =>
-                v.row("alert", ui.Box { w: .Fixed { pt: std.num.min(p.width - 30.0, 480.0) }, h: .Fixed { pt: 42.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(t.selected), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), border: .Some(t.edge), border_w: p.hairline }) }) { mut v =>
+                v.row("alert", ui.Box { w: .Fixed { pt: std.num.min(p.width - 30.0, 480.0) }, h: .Fixed { pt: 42.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(t.selected), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), border: .Some(t.edge), border_w: p.hairline() }) }) { mut v =>
                     label(mut v, "warning", a.warning, t.fg, 13.0, true)
                     icon_button(mut v, "dismiss", "x", "Dismiss", t, .Clear)
                 }
@@ -79,7 +79,7 @@ priv fn project_badge(a: App, p: Profile, t: Palette, mut v: ui.View<Msg>) {
     let initial = if name == "" { "•" } else { name[0..std.text.next_grapheme(name, 0)].clone() }
     let bg = ui.Color.from_rgb(if a.dark { 0x5c5c5c } else { 0xdbdbdb }, 1.0)
     v.col("project", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center,
-        style: v.style(ui.Style { bg: .Some(bg), radius: 4.0, border: .Some(t.ring), border_w: p.hairline }) }) { mut v =>
+        style: v.style(ui.Style { bg: .Some(bg), radius: 4.0, border: .Some(t.ring), border_w: p.hairline() }) }) { mut v =>
         label(mut v, "name", initial, t.fg, 11.0)
     }
 }
@@ -214,7 +214,7 @@ fn welcome(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
                 }
             }
             v.col("session-list", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-                v.col("search-panel", ui.Box { h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.edge), border_w: p.hairline, radius: 7.0 }) }) { mut v =>
+                v.col("search-panel", ui.Box { h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.edge), border_w: p.hairline(), radius: 7.0 }) }) { mut v =>
                     item(mut v, "search", "search", "Search sessions and commands", "Ctrl Shift P", t, false, .Do(.Show(.Commands)), 36.0, 0, true)
                 }
                 pad(mut v, "top", 12.0)

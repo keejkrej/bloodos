@@ -11,7 +11,7 @@ struct Profile {
     restore: bool = false
     width: f32 = 1200.0
     height: f32 = 780.0
-    hairline: f32 = 1.0
+    scale: f32 = 1.0
     sidebar: bool = true
     side_w: f32 = 240.0
     active: u64 = 0
@@ -23,6 +23,10 @@ struct Profile {
     fullscreen: bool = false
 }
 
+// Keep the original display scale for native bounds. Inverting a rounded
+// hairline can move a fractional-scale WebView edge by a whole pixel.
+fn Profile.hairline(p: Profile) -> f32 { 1.0 / p.scale }
+
 @derive(Copy)
 struct Parking { window: u64, page: u64, sent: bool = false }
 
@@ -33,7 +37,7 @@ fn window_title(id: u64) -> str {
 fn App.profile(a: App, id: u64) -> Profile {
     if id == a.window {
         return Profile {
-            id, workspace: a.workspace, width: a.width, height: a.height, hairline: a.hairline, sidebar: a.sidebar, side_w: a.side_w,
+            id, workspace: a.workspace, width: a.width, height: a.height, scale: a.scale, sidebar: a.sidebar, side_w: a.side_w,
             active: a.sessions.active, primary: a.sessions.primary, secondary: a.sessions.secondary,
             stacked: a.sessions.stacked, ratio: a.sessions.ratio, focused: a.sessions.focused, fullscreen: a.sessions.fullscreen
         }
@@ -65,7 +69,7 @@ fn App.enter(mut a: App, id: u64) {
 
 fn App.apply_profile(mut a: App, p: Profile) {
     a.window = p.id
-    a.hairline = p.hairline
+    a.scale = p.scale
     a.workspace = p.workspace
     a.width = p.width
     a.height = p.height
@@ -86,15 +90,15 @@ fn App.apply_profile(mut a: App, p: Profile) {
 fn App.window_changed(mut a: App, id: u64, w: f32, h: f32, scale: f32) {
     let p = a.profile(id)
     if p.id == 0 { return }
-    let px = if scale > 0.0 && std.f32.is_finite(scale) { 1.0 / scale } else { p.hairline }
+    let next_scale = if scale > 0.0 && std.f32.is_finite(scale) { scale } else { p.scale }
     let visible = p.workspace == a.workspace && w > 0.0 && h > 0.0
     if visible { a.sync_window = id }
     let resized = visible && (w != p.width || h != p.height)
     if id == a.window {
-        a.hairline = px
+        a.scale = next_scale
         if resized { a.width = w; a.height = h }
     } else if a.windows.find_index(|win| win.id == id) is .Some(i) {
-        a.windows[i].hairline = px
+        a.windows[i].scale = next_scale
         if resized { a.windows[i].width = w; a.windows[i].height = h }
     }
     if resized { a.checkpoint() }
@@ -125,9 +129,10 @@ fn App.window_of(a: App, id: u64) -> u64 {
 }
 
 fn App.placement(a: App, id: u64) -> Option<Placement> {
-    let win = a.window_of(id)
-    if win == 0 { return .None }
-    let p = a.profile(win)
+    a.placement_in(id, a.profile(a.window_of(id)))
+}
+
+fn App.placement_in(a: App, id: u64, p: Profile) -> Option<Placement> {
     if p.id == 0 || p.workspace != a.workspace { return .None }
     let l = geometry(p)
     if l.first.id == id { return .Some(l.first) }
@@ -139,7 +144,7 @@ priv fn App.new_window(mut a: App, workspace: u64) -> u64 {
     a.remember()
     let id = a.next_window
     a.next_window += 1
-    a.windows.push(Profile { id, workspace, width: a.width, height: a.height, hairline: a.hairline, sidebar: a.sidebar, side_w: a.side_w })
+    a.windows.push(Profile { id, workspace, width: a.width, height: a.height, scale: a.scale, sidebar: a.sidebar, side_w: a.side_w })
     id
 }
 
@@ -337,7 +342,7 @@ test "recovery keeps the live scale of the already mapped window" {
     let b = App { project: "proj", host: "local", prefix: "dev" }
     b.window_changed(1, b.width, b.height, 2.0)
     assert b.restore_checkpoint(std.json.encode(snapshot))
-    assert b.window == 2 && b.hairline == 1.0 && b.profile(1).hairline == 0.5
+    assert b.window == 2 && b.scale == 1.0 && b.profile(1).scale == 2.0
 }
 
 test "dragging a tile out preserves its ID, dirty state and the original window's geometry" {

@@ -267,7 +267,7 @@ fn App.restore_checkpoint(mut a: App, raw: str) -> bool {
         a.windows.push(Profile {
             id: w.id, workspace: w.workspace, restore: w.restore, width: w.width.to_f32(), height: w.height.to_f32(),
             // Window 1 may have reported its scale before the host was ready.
-            hairline: if w.id == a.window { a.hairline } else { 1.0 },
+            scale: if w.id == a.window { a.scale } else { 1.0 },
             sidebar: w.sidebar, side_w: w.side.to_f32(), active: w.active, primary: w.primary, secondary: w.secondary,
             stacked: w.stacked, ratio: w.ratio.to_f64() / 1_000_000.0, focused: w.focused
         })

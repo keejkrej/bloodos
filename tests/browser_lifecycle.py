@@ -87,6 +87,11 @@ def exercise(pid, w, port, cycles, idle):
         # One pixel in the fixture's background, on a persistent connection.
         return tuple(Gdk.pixbuf_get_from_window(root, left + 850, top + 600, 1, 1).get_pixels()[:3])
 
+    def backgrounds():
+        # Sample both pane backgrounds in the same frame below the form.
+        shot = ui.screen(w)
+        return shot.getpixel((450, 695)), shot.getpixel((880, 695))
+
     runtime, = ui.STATE.glob("workspaces/*/userdata/server-runtime.json")
     server = json.loads(runtime.read_text())["pid"]
 
@@ -104,11 +109,29 @@ def exercise(pid, w, port, cycles, idle):
         print(f"  Client PSS vs before first open: {memory - initial:+.1f} MiB")
         open_page(w, color, port, cold=False)
         time.sleep(.5)
-        pair = ui.usage(pid, stable_host=server, expect_web=True)
-        print("Two pages")
-        report(pair)
+        pair = sample("Two pages", web=True)
+        pair_memory, _ = report(pair)
+        print(f"  Client PSS vs before first open: {pair_memory - initial:+.1f} MiB")
+        print(f"  Client PSS vs one page: {pair_memory - memory:+.1f} MiB")
         first, both = identities(single), identities(pair)
         assert first < both, "The new tab did not preserve the first page and add its own processes"
+        assert color() == READY, "Second page changed while idle"
+        ui.command("tile right")
+        ui.wait("both tiled pages", lambda: backgrounds() == (READY, IMPORTED))
+        tiled = sample("Two tiled pages", web=True)
+        tiled_memory, _ = report(tiled)
+        print(f"  Client PSS vs before first open: {tiled_memory - initial:+.1f} MiB")
+        print(f"  Client PSS vs two tabs: {tiled_memory - pair_memory:+.1f} MiB")
+        assert identities(tiled) == both, "Tiling changed WebView processes"
+        assert backgrounds() == (READY, IMPORTED), "Tiled pages lost their state"
+        if cycle == 1:
+            ui.evidence(w, "00-tiled")
+        ui.command("remove split")
+        ui.wait("original page restored", lambda: backgrounds() == (IMPORTED, IMPORTED))
+        ui.key("ctrl+Tab")
+        ui.wait("unchanged second page", lambda: backgrounds() == (READY, READY))
+        switched = ui.usage(pid, stable_host=server, expect_web=True)
+        assert identities(switched) == both, "Switching tabs changed WebView processes"
         ui.key("ctrl+w")
         ui.wait("preserved import after closing peer", lambda: color() == IMPORTED)
         retired(both - first)
