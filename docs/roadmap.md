@@ -18,9 +18,11 @@ The [checkpoint tests](../desktop/src/recovery_tests.blood) distinguish missing 
 
 BloodOS creates the first [device checkpoint](../desktop/src/device/recovery.c) atomically with Linux `renameat2` and `RENAME_NOREPLACE`. The [native tests](../desktop/test_recovery_store.py) put another file in place just before the rename. BloodOS reported a conflict, preserved that file and saved successfully after its removal. When the tests simulated an unsupported filesystem, the save returned a storage error and left no checkpoint or temporary file.
 
-Before replacing an existing checkpoint, BloodOS compares the device, inode, size, modification time and [exact bytes](performance.md#checkpoint-writes) with the last version it read or saved. A missing file or detected change blocks the write, including on **Retry**. The lock coordinates BloodOS desktops. Another program can still change an existing file between the final check and rename.
+Before replacing an existing checkpoint, BloodOS compares the device, inode, size, modification time and [exact bytes](performance.md#checkpoint-writes) with the last version it read or saved. A missing file or detected change blocks the write, including on **Retry**.
 
-The restart test swapped in another checkout's checkpoint, then separately edited a draft in place while preserving the inode, size and exact modification time. In both cases, autosave and Quit left the external changes intact. **Cancel** kept the unsent draft available. Once the test restored the original file and contents, **Retry** saved the draft to the correct checkpoint.
+BloodOS verifies the recovery directory and workspace lock before staging a checkpoint and again before renaming it. In native tests, moving or replacing the directory, substituting a separately held lock and removing the lock during staging each blocked the save. Another program can still change the directory, lock or existing checkpoint between the final check and rename.
+
+In separate runs, the restart test swapped in another checkout's checkpoint, edited a draft in place while preserving the inode, size and exact modification time, and replaced the recovery directory. Each time, autosave and Quit left the external changes intact. **Cancel** kept the unsent draft available. Once the test restored the original file or directory, **Retry** saved the draft. In the directory test, the draft survived restart and the replacement checkpoint stayed untouched.
 
 Two SSH aliases for the same loopback checkout opened the same host chat. Each alias restored its own unsent draft and layout after restart. One used a split and the other a single pane. Neither launch changed the other alias's checkpoint. Repeat this check on a real devbox.
 

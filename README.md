@@ -77,9 +77,11 @@ BloodOS keeps **plain-text, owner-only checkpoints** in `${XDG_STATE_HOME:-$HOME
 - Run `scripts/run --fresh --workspace "$PWD"` to skip reading and writing checkpoints for one launch. Existing checkpoints, host chat history and running terminals remain in place.
 - Use `BLOODOS_READ_ONLY=1 scripts/run --workspace "$PWD"` to inspect files and chats. You can draft locally. This connection cannot save, send prompts, approve actions or use terminals. Add `--fresh` to skip local recovery as well.
 
-If the quit dialog says **Recovery file changed**, choose **Cancel** and copy your drafts somewhere private. If another file appeared during the first save, BloodOS leaves it intact. Move it aside before choosing **Retry**.
+If the quit dialog says **Recovery file changed**, choose **Cancel** and copy your drafts somewhere private. Check whether another BloodOS desktop is using the same checkout. Never delete or replace a live `.lock` file to force a save.
 
-For an existing checkpoint, **Retry** checks the file's identity, size, modification time and contents again. If the original was moved aside, preserve the replacement and move the original back unchanged. A copy has a different file identity. Avoid editing checkpoints while BloodOS is running. Changes made during replacement can still be lost.
+If the recovery directory or lock moved or was replaced, **Retry** can save only once the original is back in place. If another checkpoint appeared during the first save, BloodOS leaves it intact. Move it somewhere private before retrying.
+
+For an existing checkpoint, BloodOS checks the file's identity, size, modification time and contents again. If the original was moved aside, preserve the replacement and move the original back unchanged. A copy has a different file identity. Avoid editing recovery data while BloodOS is running. Changes during a save can still be lost.
 
 ## Use a devbox
 

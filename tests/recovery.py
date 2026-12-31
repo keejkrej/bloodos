@@ -580,6 +580,26 @@ def edited_checkpoint(log, project, path):
     assert draft(snapshot(path), "Other checkout")
 
 
+def moved_store(log, project, path, foreign):
+    original = STORE.with_name("original")
+    replacement = STORE.with_name("replacement")
+    text = "Keep this draft after moving the store"
+    with launch(log, project) as (app, w):
+        STORE.rename(original)
+        previous = (original / path.name).read_bytes()
+        STORE.mkdir(mode=0o700)
+        path.touch(mode=0o600)
+        path.write_bytes(foreign)
+        with blocked_quit(app, w, path, foreign, text, "11-moved-store"):
+            assert (original / path.name).read_bytes() == previous, "Saved into a detached directory"
+            STORE.rename(replacement)
+            original.rename(STORE)
+    with launch(log, project) as (app, w):
+        copy_all(text)
+        close(app)
+    assert (replacement / path.name).read_bytes() == foreign
+
+
 def other_checkout(log, path, blank):
     project = ui.PROJECT.parent / "other" / ui.PROJECT.name
     project.mkdir(parents=True)
@@ -606,6 +626,7 @@ def other_checkout(log, path, blank):
         assert second.read_text() == "Second"
     replaced_checkpoint(log, project, other, original)
     edited_checkpoint(log, project, other)
+    moved_store(log, project, other, original)
     other.write_text('{"version":')
     with launch(log, project) as (app, w):
         new_draft("Recovered from broken state")

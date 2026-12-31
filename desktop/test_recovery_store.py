@@ -8,14 +8,27 @@ import tempfile
 import unittest
 
 
-# Deliver an external checkpoint at the last possible moment, after all
-# userspace checks. Wrap both publication calls so a plain rename regresses.
+# Change the lock during staging or deliver an external checkpoint at the
+# last possible moment. Wrap both publication calls so a plain rename regresses.
 PUBLISH_RACE = """
 #include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
 
+int __real_fsync(int);
 int __real_renameat(int, const char *, int, const char *);
 int __real_renameat2(int, const char *, int, const char *, unsigned);
 int inject_incoming, unsupported;
+const char *drop_lock, *peer, *stage;
+
+int __wrap_fsync(int fd) {
+    if (drop_lock) {
+        unlink(drop_lock);
+        drop_lock = NULL;
+        if (peer) rename(peer, stage);
+    }
+    return __real_fsync(fd);
+}
 
 static void deliver(int to, const char *dst) {
     if (inject_incoming) {
@@ -48,8 +61,9 @@ class RecoveryStore(unittest.TestCase):
         cls.addClassCleanup(build.cleanup)
         lib = Path(build.name) / "store.so"
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC",
-                        "-shared", source, "-x", "c", "-", "-Wl,--wrap=renameat,--wrap=renameat2",
-                        "-o", lib], input=PUBLISH_RACE, text=True, check=True)
+                        "-shared", source, "-x", "c", "-",
+                        "-Wl,--wrap=fsync,--wrap=renameat,--wrap=renameat2", "-o", lib],
+                       input=PUBLISH_RACE, text=True, check=True)
         cls.store = ctypes.CDLL(str(lib))
         pair = [ctypes.c_char_p, ctypes.c_size_t]
         cls.store.bos_device_recovery_open.argtypes = pair * 2
@@ -119,6 +133,87 @@ class RecoveryStore(unittest.TestCase):
         self.assertEqual(self.read(5), b"draft")
         self.assertFalse(self.write(b""))
         self.assertEqual(path.read_bytes(), b"draft")
+
+    def test_missing_directory_blocks_first_save_without_recreating_it(self):
+        self.assertEqual(self.acquire(), 0)
+        moved = self.directory.rename(self.directory.with_name("moved"))
+        result = self.write_result(b"new")
+        self.assertFalse(self.directory.exists())
+        self.assertFalse(list(moved.glob("*.json")))
+        self.assertFalse(list(moved.glob("*.tmp")))
+        self.assertEqual(result, -1)
+        moved.rename(self.directory)
+        self.assertTrue(self.write(b"retry"))
+        self.assertEqual(next(self.directory.glob("*.json")).read_bytes(), b"retry")
+
+    def test_replaced_directory_blocks_save_until_original_returns(self):
+        path = self.seed()
+        self.assertEqual(self.acquire(), 5)
+        self.assertEqual(self.read(5), b"draft")
+        moved = self.directory.rename(self.directory.with_name("moved"))
+        self.directory.mkdir(mode=0o700)
+        result = self.write_result(b"new")
+        self.assertEqual((moved / path.name).read_bytes(), b"draft")
+        self.assertFalse(list(moved.glob("*.tmp")))
+        self.assertFalse(list(self.directory.iterdir()))
+        self.assertEqual(result, -1)
+        self.directory.rmdir()
+        moved.rename(self.directory)
+        self.assertTrue(self.write(b"retry"))
+        self.assertEqual(path.read_bytes(), b"retry")
+
+    def test_replaced_lock_blocks_save_until_original_returns(self):
+        path = self.seed()
+        self.assertEqual(self.acquire(), 5)
+        self.assertEqual(self.read(5), b"draft")
+        lock = path.with_suffix(".lock")
+        original = lock.rename(lock.with_suffix(".backup"))
+        lock.touch(mode=0o600)
+        with lock.open("rb") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.write_result(b"new")
+            self.assertEqual(path.read_bytes(), b"draft")
+            self.assertFalse(path.with_suffix(".tmp").exists())
+            self.assertEqual(result, -1)
+        lock.unlink()
+        original.rename(lock)
+        self.assertTrue(self.write(b"retry"))
+        self.assertEqual(path.read_bytes(), b"retry")
+
+    def check_lock_loss(self, replace_stage):
+        path = self.seed()
+        self.assertEqual(self.acquire(), 5)
+        self.assertEqual(self.read(5), b"draft")
+        lock = path.with_suffix(".lock")
+        temp = path.with_suffix(".tmp")
+        incoming = path.with_suffix(".peer")
+        drop_lock = ctypes.c_char_p.in_dll(self.store, "drop_lock")
+        peer = ctypes.c_char_p.in_dll(self.store, "peer")
+        stage = ctypes.c_char_p.in_dll(self.store, "stage")
+        try:
+            if replace_stage:
+                incoming.touch(mode=0o600)
+                incoming.write_bytes(b"peer")
+                peer.value, stage.value = bytes(incoming), bytes(temp)
+            drop_lock.value = bytes(lock)
+            result = self.write_result(b"new")
+        finally:
+            drop_lock.value = peer.value = stage.value = None
+        self.assertFalse(lock.exists())
+        self.assertEqual(path.read_bytes(), b"draft")
+        if replace_stage:
+            self.assertFalse(incoming.exists())
+            self.assertEqual(temp.read_bytes(), b"peer")
+            self.assertIn(result, (0, -1))
+        else:
+            self.assertFalse(temp.exists())
+            self.assertEqual(result, -1)
+
+    def test_lock_lost_during_staging_blocks_publication(self):
+        self.check_lock_loss(False)
+
+    def test_cleanup_preserves_peer_staging_after_lock_loss(self):
+        self.check_lock_loss(True)
 
     def test_change_during_load_does_not_enable_writes(self):
         path = self.seed()
