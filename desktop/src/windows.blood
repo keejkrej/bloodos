@@ -28,7 +28,13 @@ struct Profile {
 fn Profile.hairline(p: Profile) -> f32 { 1.0 / p.scale }
 
 @derive(Copy)
-struct Parking { window: u64, page: u64, sent: bool = false }
+struct Parking { window: u64, page: u64, queued: bool = true, pending: u64 = 0 }
+
+fn Parking.dispatched(mut p: Parking, sent: bool) {
+    if !sent { return }
+    p.queued = false
+    p.pending += 1
+}
 
 fn window_title(id: u64) -> str {
     if id == 1 { "BloodOS" } else { "BloodOS · Window $id" }
@@ -174,6 +180,7 @@ fn App.move_window(mut a: App, id: u64, window: u64) {
     if a.profile(source).id == 0 || a.profile(source).workspace != a.workspace { return }
     let target = if window == 0 { a.new_window(a.workspace) } else { window }
     a.enter(source)
+    a.park_before_move(id, source)
     desktop.sessions.transfer(mut a.sessions, id, target)
     a.enter(target)
     desktop.sessions.select(mut a.sessions, id)
@@ -187,10 +194,23 @@ fn App.drag_out(mut a: App, id: u64, x: f32, y: f32) -> bool {
     true
 }
 
-/// An X11 child dies with its old parent. Hide retiring windows until the
-/// browser confirms the WebView has been safely parked or reparented.
+/// The source may close before WebKit processes the move. Queue a park
+/// before the next placement, even when the source stays open for now.
+priv fn App.park_before_move(mut a: App, page: u64, source: u64) {
+    let i = a.page(page) ?? return
+    if !a.pages[i].live { return }
+    if a.parking.find_index(|p| p.page == page && p.window == source) is .Some(at) {
+        a.parking[at].queued = true
+    } else { a.parking.push(Parking { window: source, page }) }
+}
+
+/// A round trip can queue another placement in the same parent before
+/// the first park reply arrives. Each FIFO reply covers one sent park.
 fn App.parked(mut a: App, id: u64, source: u64) {
-    a.parking.retain(|p| p.page != id || p.window != source)
+    let i = a.parking.find_index(|p| p.page == id && p.window == source) ?? return
+    if a.parking[i].pending == 0 { return }
+    a.parking[i].pending -= 1
+    if a.parking[i].pending == 0 && !a.parking[i].queued { let _ = a.parking.remove(i) ?? return }
 }
 
 /// Recheck after deferred effects (such as a paste) and before accepting
@@ -263,7 +283,7 @@ fn App.close_window(mut a: App, mut cmds: ui.Cmds<Msg>) {
     for i in 0..a.sessions.rows.len() {
         if a.sessions.rows[i].window != source { continue }
         let page = a.sessions.rows[i].id
-        if a.page(page) is .Some(j) && a.pages[j].live { a.parking.push(Parking { window: source, page }) }
+        a.park_before_move(page, source)
         a.sessions.rows[i].window = target
     }
     a.enter(target)
@@ -287,13 +307,20 @@ priv fn declare_window(p: Profile, visible: bool, dark: bool, mut sh: ui.app.She
     sh.on_change { w => Routed { id, msg: .Size { w: w.w, h: w.h, scale: w.scale } } }
 }
 
+/// Open windows, including inactive workspaces, already have a declaration.
+/// Retain a closed X11 parent exactly once until its last child is safe.
+fn App.needs_hidden_parent(a: App, i: u64) -> bool {
+    let win = a.parking[i].window
+    if win == a.window || a.windows.any(|p| p.id == win) { return false }
+    a.parking.find_index(|p| p.window == win) == .Some(i)
+}
+
 fn declare(a: App, mut sh: ui.app.Shell<u64, Routed>) {
     if a.windows.is_empty() { declare_window(a.profile(a.window), true, a.dark, mut sh) }
     for p in a.windows { declare_window(a.profile(p.id), p.workspace == a.workspace, a.dark, mut sh) }
     for i in 0..a.parking.len() {
-        let win = a.parking[i].window
-        if a.parking.find_index(|p| p.window == win) is .Some(at) && i == at {
-            declare_window(Profile { id: win }, false, a.dark, mut sh)
+        if a.needs_hidden_parent(i) {
+            declare_window(Profile { id: a.parking[i].window }, false, a.dark, mut sh)
         }
     }
 }

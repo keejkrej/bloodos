@@ -150,9 +150,13 @@ Run `scripts/test-desktop --browser-lifecycle` for the short [Linux CI test](../
 
 Each cycle opens the fixture with a fresh helper (cold), clicks **Import 3 contacts** and opens a second tab with the same helper (warm). Enter-to-paint starts just before xdotool submits the address and ends when a persistent GDK connection detects the fixture background at one pixel, polling every 5 ms. The cold run also times Enter to the visible response to the click. This upper bound on time to usable input includes the driver, click and screen polling. The desktop and host stay running and filesystem caches can be warm.
 
-The test tiles the two tabs and checks that one still shows **Imported** while the other is ready for input. Removing the split and switching tabs must preserve the page states and WebKit processes. Closing the second tab must reveal the original **Imported** state and release the extra processes. Hidden views keep the [helper](../browser/README.md#shell-contract) alive. Its five-second idle timer starts after the last view is destroyed. The test allows up to 12 seconds per cleanup check for the observed processes to disappear from `/proc`, matching both PID and start time so reparented processes and zombies count as survivors.
+The test tiles the two tabs and checks that one still shows **Imported** while the other is ready for input. After the tiled sample it removes the split and tears off the first tab. It pauses the private [helper](../browser/README.md#shell-contract), moves the tab back and closes the empty window. The old X11 parent must stay hidden until the helper resumes, then disappear. Switching tabs must show both page states intact, with the same WebKit processes and just two requests for `/private` per cycle.
+
+Closing the second tab must reveal the original **Imported** state and release the extra processes. Hidden views keep the helper alive. Its five-second idle timer starts after the last view is destroyed. The test allows up to 12 seconds per cleanup check for the observed processes to disappear from `/proc`, matching both PID and start time so reparented processes and zombies count as survivors.
 
 The test measures PSS, idle CPU and process counts separately for the desktop, local host and helper tree. After the initial baseline, each cycle samples one page, two tabs with one hidden, both pages tiled, the surviving page and the desktop after helper exit. Client PSS combines desktop and helper memory. The test reports how much it changes when opening the second tab and when tiling. It also reports desktop and helper file descriptor counts and requires the desktop count to return to or below baseline after each cycle.
+
+The [local baseline](#local-webkit-baseline) and [two-page measurements](#two-live-browser-pages) predate the window transfer check. The extra move and deliberate helper pause add time between idle samples, outside the startup and final close timers.
 
 ### Local WebKit baseline
 
@@ -183,6 +187,10 @@ Release `7bf167c1` with host `33d56af` passed `scripts/test-desktop --browser-li
 The second tab added 142.8 MiB in the first cycle and 67.8 MiB in the second. These two observations cannot establish a fixed cost per tab. Idle CPU ranged from 0.95% to 0.98% of one core for the desktop, 0.05% to 0.15% for the running helper tree and 0.08% to 0.12% for the three host processes. Host PSS stayed at 69.9–70.1 MiB.
 
 Within each cycle, all 15 processes in the helper tree retained their identities through tiling and tab switches. Closing the second tab left the original eight processes and the **Imported** state intact. All observed WebView processes exited within 5.3 seconds of the last close. Desktop file descriptors rose from 53 to 54 and returned to 53 each time.
+
+### Live window transfers
+
+Release `5e87c0da` with helper `af0b7709` passed `scripts/test-desktop --browser-lifecycle 4 2` on private Xvfb. Both pages kept their state and the same helper processes through each move. The fixture received eight requests for `/private` across four cycles. Desktop file descriptors returned to 53 after each cycle. The Vulkan loader confirmed an RTX 5090 for the desktop only. These two-second samples verify behavior without establishing an idle CPU baseline.
 
 ## Remaining release measurements
 

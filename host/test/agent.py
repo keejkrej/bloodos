@@ -22,8 +22,9 @@ class Importer(ui.Preview):
                 <style>body{background:#285443;color:white;font:18px sans-serif;padding:2em}
                 input,button{font:18px sans-serif;padding:12px}</style>
                 <h1>Personal draft</h1><input autofocus placeholder="Test value">
+                <script>let checks = 0</script>
                 <button onclick="document.querySelector('p').textContent =
-                    document.querySelector('input').value === 'Keep me' ? 'Draft verified' : 'Missing draft'">
+                    document.querySelector('input').value === 'Keep me' ? 'Draft verified ' + ++checks : 'Missing draft'">
                     Check</button><p>Waiting</p>""")
             return
         self.wfile.write(b"""<!doctype html><title>Importer</title>
@@ -140,14 +141,21 @@ def scenario(pid, start, port):
     ui.command("Agent access")
     click(450, 380, peer)
     ui.wait("requesting chat window", lambda: ui.x("getactivewindow") == w)
+    ui.focus(peer)
+    ui.x("key", "alt+F4")
+    ui.wait("detached window closed", lambda: ui.windows() == [w])
+    ui.wait("shared draft returned", lambda: ui.screen(w).getpixel((850, 600)) == (40, 84, 67))
+    (Path.home() / "returned").touch()
+    stage("return-verified")
+    ui.evidence(w, "12-returned-draft")
     ui.command("Agent access")
     click(603, 380)
     (Path.home() / "end-handoff").touch()
     stage("handoff-ended")
     ui.wait("provider completion", lambda: "The stand-in ran its command (one two)." in
             (Path.home() / "stand-in.log").read_text())
-    ui.evidence(w, "12-access-ended")
-    print("PASS existing tab, denial, retained user form, pause/resume, switch, revoke")
+    ui.evidence(w, "13-access-ended")
+    print("PASS existing tab, denial, retained user form, pause/resume, switch, return with grant, revoke")
     print("PASS native Find line 3, background Browser, 2 rows ready, revoked access denied")
 
 

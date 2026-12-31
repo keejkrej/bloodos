@@ -265,7 +265,8 @@ test "helper loss ends browser authority and clears queued opens, parking and st
     simulated_open(mut a, "control")
     a.pages[0].live = true
     a.web_focused = 3
-    a.parking.push(Parking { page: 3, window: 2, sent: true })
+    a.move_window(3, 0)
+    a.parking[0].dispatched(true)
     a.new_page("")
     a.pages[1].opening = 1
     a.pages[1].invalidating = 1

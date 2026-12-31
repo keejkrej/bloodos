@@ -1,8 +1,10 @@
 """Measure real Browser tabs in one idle desktop on the private X11 display."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -61,7 +63,7 @@ def open_page(w, color, port, *, cold):
     expected = ["browser"] * (1 if cold else 2)
     ui.key("ctrl+t")
     recovery.checkpoint("new Browser tab", lambda tabs: [tab["app"] for tab in tabs] == expected)
-    url = f"http://127.0.0.1:{port}/"
+    url = f"http://127.0.0.1:{port}/private"
     ui.type_text(url)
     recovery.copy_all(url)
     assert color() != READY, "Already looking at a fresh page"
@@ -77,6 +79,62 @@ def open_page(w, color, port, *, cold):
         ui.x("mousemove", "--window", w, 446, 553, "click", 1)
         ui.wait("Import button response", lambda: color() == IMPORTED)
         print(f"  Enter to visible Import response: {time.monotonic() - start:.3f} s")
+
+
+@contextmanager
+def paused_helper(pid, both):
+    # Pin and recheck this private desktop's sampled Python child before
+    # delaying GTK. WebKit's workers and the desktop continue to run.
+    helper, = {p for p, _ in both}.intersection(ui.children(pid))
+    proc = Path(f"/proc/{helper}")
+    fd = os.pidfd_open(helper)
+    try:
+        fields = ui.process_fields(helper)
+        assert int(fields[1]) == pid and (helper, int(fields[19])) in both
+        assert (proc / "cwd").samefile(ui.PROJECT)
+        assert (proc / "exe").samefile("/usr/bin/python3")
+        assert (proc / "cmdline").read_bytes().split(b"\0")[:3] == [
+            b"/usr/bin/python3", b"-I", bytes(ui.ROOT / "out/bloodos-web.py")]
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        try:
+            ui.wait("paused WebView helper", lambda: ui.process_fields(helper)[0] == "T")
+            yield
+        finally:
+            signal.pidfd_send_signal(fd, signal.SIGCONT)
+    finally:
+        os.close(fd)
+
+
+def round_trip(pid, w, both):
+    path = recovery.checkpoint("Browser pair", lambda tabs: len(tabs) == 2)
+    original, peer = (t["id"] for t in recovery.snapshot(path))
+    ui.drag(w, 80, 329, ui.WIDTH + 85, 270)
+    child = ui.wait("detached Browser", lambda: next((win for win in ui.windows() if win != w), None))
+    ui.focus(child)
+    ui.wait("detached import", lambda: ui.screen(child).getpixel((850, 600)) == IMPORTED)
+    ui.wait("detached ownership", lambda: any(t["id"] == original and t["window"] != 1
+                                              for t in recovery.snapshot(path)))
+
+    def retired_window():
+        return child not in ui.x("search", "--name", "^BloodOS ", search=True).splitlines()
+
+    # Move the session first. Closing an occupied window would instead
+    # transfer and close together, missing the pending reparent race.
+    with paused_helper(pid, both):
+        # Opening the menu can park a visible page, so delay that too.
+        ui.x("mousemove", "--window", child, 220, 329, "click", 1)
+        time.sleep(.25)
+        ui.type_text("move to bloodos")
+        ui.key("Return")
+        ui.wait("both tabs returned", lambda: {t["id"]: t["window"] for t in recovery.snapshot(path)}
+                == {original: 1, peer: 1})
+        ui.focus(child)
+        ui.key("alt+F4")
+        ui.wait("empty window hidden", lambda: ui.windows() == [w])
+        assert not retired_window(), "Old parent destroyed before WebView reparent"
+    ui.wait("old parent released", retired_window)
+    ui.focus(w)
+    ui.wait("returned import", lambda: ui.screen(w).getpixel((850, 600)) == IMPORTED)
 
 
 def exercise(pid, w, port, cycles, idle):
@@ -128,10 +186,13 @@ def exercise(pid, w, port, cycles, idle):
             ui.evidence(w, "00-tiled")
         ui.command("remove split")
         ui.wait("original page restored", lambda: backgrounds() == (IMPORTED, IMPORTED))
+        round_trip(pid, w, both)
         ui.key("ctrl+Tab")
         ui.wait("unchanged second page", lambda: backgrounds() == (READY, READY))
         switched = ui.usage(pid, stable_host=server, expect_web=True)
-        assert identities(switched) == both, "Switching tabs changed WebView processes"
+        assert identities(switched) == both, "Moving or switching tabs changed WebView processes"
+        assert recovery.Preview.visits == 2 * cycle, "Browser navigation was replayed"
+        print("  Live tab returned, old parent retired, both pages preserved without reload")
         ui.key("ctrl+w")
         ui.wait("preserved import after closing peer", lambda: color() == IMPORTED)
         retired(both - first)
@@ -160,7 +221,7 @@ if __name__ == "__main__":
     args = parser.parse_args(sys.argv[3:])
     if not (2 <= args.cycles <= 240 and 1 <= args.idle_seconds <= 60):
         parser.error("Use 2–240 cycles and 1–60 idle seconds")
-    with ui.workspace() as (log, port), recovery.launch(log) as (app, window):
+    with ui.workspace(recovery.Preview) as (log, port), recovery.launch(log) as (app, window):
         exercise(app.pid, window, port, args.cycles, args.idle_seconds)
         recovery.close(app)
     print("PASS Browser isolation, peer close, process retirement and cold reopen")

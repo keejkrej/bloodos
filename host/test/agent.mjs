@@ -142,10 +142,14 @@ export async function exercise(send, tell, threadId, turnId, cwd) {
         assert.notEqual(tab.target, target)
         assert.equal(tab.access, "control")
         const existing = { target: tab.target }
-        const controls = (await call("browser_observe", existing)).controls
-        await call("browser_click", { ...existing, ref: controls.find(c => c.role === "button").ref })
-        const ready = await call("browser_wait", { ...existing, text: "Draft verified" })
-        assert.match(ready.text, /Draft verified/)
+        async function checkDraft(count) {
+            const controls = (await call("browser_observe", existing)).controls
+            await call("browser_click", { ...existing, ref: controls.find(c => c.role === "button").ref })
+            const text = "Draft verified " + count
+            const ready = await call("browser_wait", { ...existing, text })
+            assert.ok(ready.text.includes(text))
+        }
+        await checkDraft(1)
         mark("verified")
         await wait("paused")
         await call("browser_observe", existing, "paused")
@@ -153,6 +157,10 @@ export async function exercise(send, tell, threadId, turnId, cwd) {
         await wait("resumed")
         await call("browser_observe", existing)
         mark("resume-confirmed")
+        await wait("returned")
+        await checkDraft(2)
+        await call("browser_observe", { target }, "access_denied")
+        mark("return-verified")
         await wait("end-handoff")
         await call("browser_observe", existing, "access_denied")
         mark("handoff-ended")

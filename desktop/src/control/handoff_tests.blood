@@ -82,6 +82,41 @@ test "agent handoff preserves focus and allows only the user to visit a cross-wi
     assert a.control.rights.is_empty() && a.pages[0].live
 }
 
+test "agent handoff follows only the shared tab through tear-off and return until workspace exit" {
+    let a = handoff_fixture()
+    // Even the same URL and document number in another tab confer no access.
+    a.new_page("")
+    a.pages[1] = Web { id: 4, live: true, document: 88,
+        committed: "https://example.org/private", actual_origin: "https://example.org" }
+    request_handoff(mut a, "read")
+    assert process_browser(mut a, browser.Event { id: 3, kind: "granted", document: 88, data: "fresh" })
+    let scope = a.control.rights[0].scope.clone()
+    let cmds = ui.Cmds.new<Msg>()
+    for detached in [true, false, true, false] {
+        if detached { a.move_window(3, 0) } else { a.close_window(mut cmds) }
+        assert (a.window != 1) == detached && a.window_of(3) == a.window && a.window_of(4) == 1
+        provide { browser.Native } { control_effects(mut a) }
+        assert a.control.rights.len() == 1 && a.control.rights[0].scope == scope
+        let grant = a.control.rights[0]
+        assert grant.generation == "fresh" && grant.document == 88 && grant.level == "read"
+        assert shareable(a, a.pages[1])
+        let denied = a.out.len()
+        control_call(mut a, "browser.observe", AgentArgs { target: 4 })
+        assert a.out[denied].contains("access_denied")
+        control_call(mut a, "browser.observe", AgentArgs { target: 3 })
+        assert a.control.pending.step == .Send
+        control_drop(mut a, "cancelled")
+    }
+    a.switch_workspace(0)
+    provide { browser.Native } { control_effects(mut a) }
+    assert a.control.rights.is_empty()
+    a.switch_workspace(1)
+    assert shareable(a, a.pages[0]) && shareable(a, a.pages[1])
+    let denied = a.out.len()
+    control_call(mut a, "browser.observe", AgentArgs { target: 3 })
+    assert a.out[denied].contains("access_denied")
+}
+
 test "agent handoff requires current mapped service and a loaded, live tab" {
     let a = handoff_fixture()
     a.remote = true

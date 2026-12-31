@@ -52,6 +52,17 @@ x11.XReparentWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
                               ctypes.c_int, ctypes.c_int]
 
 
+def foreign_window(xid):
+    display = Gdk.Display.get_default()
+    if display is None:
+        sys.exit("Missing X11 display")
+    try:
+        return GdkX11.X11Window.foreign_new_for_display(display, xid)
+    except TypeError:
+        # PyGObject can raise for a NULL result when the window has closed.
+        return None
+
+
 def reparent(window, parent, x, y):
     x11.XReparentWindow(gdk.gdk_x11_get_default_xdisplay(), window.get_xid(), parent.get_xid(), x, y)
 
@@ -278,9 +289,7 @@ class Tab:
         show = w > 0 and h > 0
         target = self.owner.parking
         if show:
-            target = self.owner.parent
-            if xid:
-                target = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), xid)
+            target = foreign_window(xid) if xid else self.owner.parent
             if not target or target.is_destroyed():
                 self.send("error", "Missing target window")
                 return
@@ -650,8 +659,8 @@ class Browser:
 
 
 if __name__ == "__main__":
-    parent = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(sys.argv[1]))
-    if parent is None:
-        sys.exit("Missing X11 parent")
+    # Resolve the single-window fallback once. Named placements use their own
+    # destination even if this window already closed during helper startup.
+    parent = foreign_window(int(sys.argv[1]))
     Browser(socket.socket(fileno=3), parent)
     Gtk.main()

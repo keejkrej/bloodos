@@ -174,12 +174,69 @@ test "browser tiles share physical bounds with the declared scene" {
     }
 }
 
+test "closing an emptied browser window retains one hidden parent until both children park" {
+    let a = fixture()
+    a.new_page("")
+    a.new_page("")
+    for page in mut a.pages { page.live = true }
+    a.move_window(1, 0)
+    assert a.profile(1).active == 2 && !a.needs_hidden_parent(0)
+    a.move_window(2, 2)
+    assert a.profile(1).active == 0 && a.parking.len() == 2
+    for p in mut a.parking { p.dispatched(true) }
+    a.switch_workspace(0)
+    assert !a.needs_hidden_parent(0) && !a.needs_hidden_parent(1)
+    a.move_window(2, 0)
+    assert a.window_of(2) == 2 && a.parking.len() == 2
+    a.switch_workspace(1)
+    let cmds = ui.Cmds.new<Routed>()
+    route(mut a, Routed { id: 1, msg: .CloseWindow }, mut cmds)
+    assert a.window == 2 && a.sessions.active == 2 && a.profile(1).id == 0
+    assert a.needs_hidden_parent(0) && !a.needs_hidden_parent(1)
+    a.browser_event(browser.Event { id: 1, kind: "placed", data: "1" })
+    a.browser_event(browser.Event { id: 1, kind: "parked", data: "2" })
+    assert a.parking.len() == 2
+    a.browser_event(browser.Event { id: 1, kind: "parked", data: "1" })
+    assert a.parking.len() == 1 && a.parking[0].page == 2 && a.needs_hidden_parent(0)
+    a.browser_event(browser.Event { id: 2, kind: "parked", data: "1" })
+    assert a.parking.is_empty() && a.pages[0].live && a.pages[1].live && a.effects.is_empty()
+}
+
+test "a delayed park reply cannot release a browser window after a round trip" {
+    for sent in [true, false] {
+        let a = fixture()
+        a.new_page("")
+        a.pages[0].live = true
+        a.move_window(1, 0)
+        a.parking[0].dispatched(true)
+        a.move_window(1, 1)
+        a.parking[1].dispatched(true)
+        a.move_window(1, 2)
+        assert a.parking.len() == 2 && a.parking[0].queued
+        a.parking[0].dispatched(sent)
+        let cmds = ui.Cmds.new<Routed>()
+        route(mut a, Routed { id: 1, msg: .CloseWindow }, mut cmds)
+        a.browser_event(browser.Event { id: 1, kind: "parked", data: "1" })
+        a.browser_event(browser.Event { id: 1, kind: "parked", data: "2" })
+        assert a.parking.len() == 1 && a.needs_hidden_parent(0)
+        if !sent {
+            a.browser_event(browser.Event { id: 1, kind: "parked", data: "1" })
+            assert a.parking[0].queued && a.parking[0].pending == 0
+            a.parking[0].dispatched(true)
+        }
+        a.browser_event(browser.Event { id: 1, kind: "parked", data: "1" })
+        assert a.parking.is_empty() && a.window_of(1) == 2 && a.effects.is_empty()
+    }
+}
+
 test "a picker only covers its own window, and a late park ack retires a closed page" {
     let a = fixture()
     a.new_page("")
     a.new_page("")
     a.pages[1].live = true
     a.move_window(2, 0)
+    a.parking[0].dispatched(true)
+    a.browser_event(browser.Event { id: 2, kind: "parked", data: "1" })
     a.show(.Commands)
     assert a.modal_visible(2) && !a.modal_visible(1)
     assert a.placement(1) is .Some(_)
@@ -187,6 +244,7 @@ test "a picker only covers its own window, and a late park ack retires a closed 
     a.act(.Cancel, mut cmds)
     a.close_window(mut cmds)
     assert a.window == 1 && a.parking.len() == 1
+    a.parking[0].dispatched(true)
     a.close(2, false)
     assert a.page(2) is .None
     assert a.finish_parking(browser.Event { id: 2, kind: "parked", data: "2" })

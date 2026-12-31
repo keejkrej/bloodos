@@ -229,6 +229,9 @@ def test_idle():
     assert bridge.bos_web_fd() == -1
     assert send("open", url, ident=5)
     assert wait("loaded", 5) == url
+    # A live single-window fallback still works after a fresh start.
+    assert bridge.bos_web_place_in(5, b"", 0, 20, 40, 550, 380)
+    assert wait("placed", 5) == str(bridge.bos_web_named_parent(b"BloodOS", 7))
     assert send("close", ident=5)
 
 
@@ -270,6 +273,26 @@ def test_remote():
     assert send("close", ident=6)
 
 
+def test_closed_startup_parent(closed_xid, destination):
+    # Reproduce the fallback window closing between spawn and GTK startup.
+    helper = os.environ["BLOODOS_WEB_HELPER"]
+    launcher = Path(tmp) / "closed-parent.py"
+    launcher.write_text(f"import runpy, sys\nsys.argv[1] = '{closed_xid}'\n"
+                        f"runpy.run_path({helper!r}, run_name='__main__')\n")
+    os.environ["BLOODOS_WEB_HELPER"] = str(launcher)
+    try:
+        assert send("open", url)
+        assert wait("loaded") == url
+        assert bridge.bos_web_place_in(1, b"", 0, 20, 40, 550, 380)
+        assert wait("error") == "Missing target window"
+        assert send("place", [closed_xid, 20, 40, 550, 380])
+        assert wait("error") == "Missing target window"
+        place(destination)
+    finally:
+        bridge.bos_web_shutdown()
+        os.environ["BLOODOS_WEB_HELPER"] = helper
+
+
 def test():
     assert not send("open", url)  # No host window.
     first, second = window("BloodOS", 0), window("BloodOS · Window 2", 630)
@@ -277,8 +300,10 @@ def test():
     assert bridge.bos_web_named_parent(b"BloodOS", 7) == xid(first)
     duplicate = window("BloodOS", 0)
     assert not bridge.bos_web_named_parent(b"BloodOS", 7)
+    closed_xid = xid(duplicate)
     duplicate.destroy()
     duplicate.get_display().sync()
+    test_closed_startup_parent(closed_xid, second)
     x("windowfocus", xid(first))
     assert send("open_for_agent", url)
     assert wait("loaded") == url

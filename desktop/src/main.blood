@@ -172,8 +172,11 @@ priv fn fit(mut a: App, r: ui.app.Runner<u64, Routed>) -> bool needs { ui.Window
         if action is .Resize { .. } { changed = true }
         a.term_action(id, move action)
     }
-    for i in 0..a.parking.len() {
-        if !a.parking[i].sent { a.parking[i].sent = browser.park(a.parking[i].page, a.parking[i].window) }
+    for p in mut a.parking {
+        if p.queued {
+            let sent = browser.park(p.page, p.window)
+            p.dispatched(sent)
+        }
     }
     for i in 0..a.pages.len() {
         if !a.pages[i].live { continue }
