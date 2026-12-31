@@ -59,7 +59,16 @@ def check_clipboard(expected):
     key("ctrl+a")
     key("ctrl+c")
     time.sleep(.2)
-    assert clipboard() == expected
+    actual = clipboard()
+    if actual != expected:
+        first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                     min(len(actual), len(expected)))
+        lf = b"\n"
+        raise AssertionError(
+            f"Clipboard mismatch at byte index {first}. "
+            f"Actual bytes={len(actual)}, newlines={actual.count(lf)}. "
+            f"Expected bytes={len(expected)}, newlines={expected.count(lf)}."
+        )
 
 
 def cut_and_undo(w):

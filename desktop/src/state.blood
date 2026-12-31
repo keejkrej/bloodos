@@ -162,6 +162,7 @@ enum Msg {
     EditPath(str)
     Approval { id: u64, request: str, allow: bool }
     ChatInput { id: u64, change: ui.FieldChange }
+    ChatNewline(u64)
     WebInput { id: u64, change: ui.FieldChange }
     Region(i32)
     FocusRegion(Region)

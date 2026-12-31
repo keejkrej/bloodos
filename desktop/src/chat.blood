@@ -235,8 +235,14 @@ priv fn approval(a: App, chat: Chat, width: f32, t: Palette, mut v: ui.View<Msg>
 
 /// TextField owns one native line. Keep editing and undo in the complete
 /// draft and translate offsets from the currently displayed soft-wrapped line.
-priv fn draft_change(move change: ui.FieldChange, start: u64) -> ui.FieldChange {
+priv fn draft_change(move change: ui.FieldChange, start: u64, length: u64, total: u64) -> ui.FieldChange {
     let c = move change
+    // Native Select All targets the current visual line, which can be empty.
+    // Keep the native Select event so a repeated Ctrl+A also moves the caret.
+    if c.operation is .Select && c.selection.anchor == 0 && c.selection.caret == length {
+        c.selection.caret = total
+        return c
+    }
     c.selection.anchor += start
     c.selection.caret += start
     c
@@ -246,10 +252,10 @@ priv fn draft_change(move change: ui.FieldChange, start: u64) -> ui.FieldChange 
 /// normalizes LF to one space. Restore each explicit line break at the same
 /// byte offset in the backing draft after its native edit.
 fn apply_draft(mut field: ui.TextField, change: ui.FieldChange) {
-    let before = field.rev
-    let _ = field.apply_change(change)
-    if field.rev == before || !change.text.contains("\n") { return }
+    if !change.text.contains("\n") { let _ = field.apply_change(change); return }
+    if change.basis is .Some(rev) && rev != field.rev { return }
     let at = change.selection.start()
+    let end = change.selection.end()
     let inserted = ui.field_single_line(change.text)
     let parts = change.text.split("\n")
     let text = ""
@@ -260,9 +266,25 @@ fn apply_draft(mut field: ui.TextField, change: ui.FieldChange) {
             text.push(ui.field_single_line(part[0..part.len() - 1]))
         } else { text.push(ui.field_single_line(part)) }
     }
-    if text.len() != inserted.len() || at + text.len() > field.value.len() { return }
+    let before = field.rev
+    if end <= field.value.len() && field.value[at..end] == inserted {
+        // A normalized replacement identical to the selection would skip
+        // the widget's undo entry. Use a distinct byte for LF until restored.
+        let _ = field.apply_change(ui.FieldChange {
+            operation: change.operation, selection: change.selection, basis: change.basis,
+            time_ns: change.time_ns, text: text.replace("\n", "!")
+        })
+    } else { let _ = field.apply_change(change) }
+    if field.rev == before || text.len() != inserted.len() || at + text.len() > field.value.len() { return }
     let old = field.value
     field.value = "${old[0..at]}$text${old[at + text.len()..old.len()]}"
+}
+
+/// Resolve Shift+Enter when delivered. A text commit can change the draft
+/// after the shortcut is drawn, before the next frame is presented.
+fn draft_newline(mut field: ui.TextField) {
+    let change = ui.FieldChange { operation: .Paste, text: "\n", selection: field.selection, basis: .Some(field.rev) }
+    apply_draft(mut field, change)
 }
 
 priv fn jump_draft(chat: Chat, at: u64) -> Msg {
@@ -305,15 +327,9 @@ priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, fill: ui.Color,
             } else {
                 let part = ui.TextField { value: text.clone(), rev: chat.draft.rev }
                 part.select(caret - start, caret - start)
-                v.text_field("draft", hint, part, spec, { move ch => Msg.ChatInput { id, change: draft_change(move ch, start) } })
-                // Native Select All would only see this visual line. The next
-                // edit must replace the entire draft, including hidden lines.
-                v.on_key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .ChatInput {
-                    id, change: ui.FieldChange {
-                        operation: .Select, selection: ui.FieldSelection { anchor: 0, caret: chat.draft.value.len() }
-                        basis: .Some(chat.draft.rev)
-                    }
-                })
+                v.text_field("draft", hint, part, spec, { move ch => Msg.ChatInput {
+                    id, change: draft_change(move ch, start, text.len(), chat.draft.value.len())
+                } })
                 if i > 0 {
                     v.on_key(.Up, ui.Mods {}, jump_draft(chat, lines[i - 1].start))
                     if caret == start { v.on_key(.Left, ui.Mods {}, jump_draft(chat, std.text.prev_grapheme(chat.draft.value, start))) }
@@ -321,9 +337,7 @@ priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, fill: ui.Color,
                 if i + 1 < lines.len() { v.on_key(.Down, ui.Mods {}, jump_draft(chat, lines[i + 1].start)) }
             }
             v.on_key(.Enter, ui.Mods {}, .Send(id))
-            v.on_key(.Enter, ui.Mods { shift: true }, .ChatInput {
-                id, change: ui.FieldChange { operation: .Paste, text: "\n", selection: chat.draft.selection, basis: .Some(chat.draft.rev) }
-            })
+            v.on_key(.Enter, ui.Mods { shift: true }, .ChatNewline(id))
         } else {
             v.button_box("draft-$i", text, .Fill, .Fixed { pt: 21.0 }, st, jump_draft(chat, start))
         }
@@ -444,7 +458,7 @@ test "chat hard breaks, wrapped continuation and undo update the complete draft"
     let lines = draft_lines(c, 360.0)
     assert lines.len() == 2 && lines[1].start == 6 && lines[1].end == 6
     let write = ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "世界" }
-    apply_draft(mut c.draft, draft_change(move write, lines[1].start))
+    apply_draft(mut c.draft, draft_change(move write, lines[1].start, 0, 6))
     assert c.draft.value == "Hello\n世界"
     apply_draft(mut c.draft, ui.FieldChange { operation: .Undo, selection: c.draft.selection })
     assert c.draft.value == "Hello\n"
@@ -453,6 +467,31 @@ test "chat hard breaks, wrapped continuation and undo update the complete draft"
     let before = c.draft.value.clone()
     apply_draft(mut c.draft, ui.FieldChange { operation: .Paste, selection: c.draft.selection, text: "x\ny", basis: .Some(0) })
     assert c.draft.value == before
+}
+
+test "chat hard breaks replacing spaces remain undoable even when the normalized text matches" {
+    let c = Chat { id: 1, key: "test" }
+    c.draft.set("a b")
+    c.draft.select(1, 2)
+    let rev = c.draft.rev
+    draft_newline(mut c.draft)
+    assert c.draft.value == "a\nb"
+    assert c.draft.rev > rev && c.draft.selection.empty() && c.draft.selection.caret == 2
+    apply_draft(mut c.draft, ui.FieldChange { operation: .Undo, selection: c.draft.selection })
+    assert c.draft.value == "a b" && c.draft.selected() == " "
+    apply_draft(mut c.draft, ui.FieldChange { operation: .Redo, selection: c.draft.selection })
+    assert c.draft.value == "a\nb"
+
+    c.draft.set("one two")
+    c.draft.select_all()
+    let paste = ui.FieldChange { operation: .Paste, text: "one\r\ntwo", selection: c.draft.selection, basis: .Some(c.draft.rev) }
+    apply_draft(mut c.draft, paste)
+    assert c.draft.value == "one\ntwo"
+    apply_draft(mut c.draft, ui.FieldChange { operation: .Undo, selection: c.draft.selection })
+    apply_draft(mut c.draft, paste)
+    assert c.draft.value == "one two" && c.draft.selected() == "one two"
+    apply_draft(mut c.draft, ui.FieldChange { operation: .Redo, selection: c.draft.selection })
+    assert c.draft.value == "one\ntwo"
 }
 
 test "chat review links and wrapped code keep their original message offsets" {
@@ -483,7 +522,48 @@ priv fn draft_test_draw(chat: Chat, mut v: ui.View<Msg>) {
 
 priv fn draft_test_handle(mut chat: Chat, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     if m is .ChatInput { change, .. } { apply_draft(mut chat.draft, change) }
+    if m is .ChatNewline(_) { draft_newline(mut chat.draft) }
     cmds
+}
+
+priv fn selected_draft(mut c: Chat) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(128, 156.0, 250.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draft_test_draw)
+    w.input_with(mut c, .Focus { id: ui.key("dock").child("draft") }, draft_test_draw, draft_test_handle)
+    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draft_test_draw)
+    w.input_with(mut c, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draft_test_draw, draft_test_handle)
+    w
+}
+
+test "chat Ctrl+A reselects after Right collapses a previous selection" {
+    let c = Chat { id: 1, key: "test" }
+    c.draft.set("abc")
+    let w = selected_draft(mut c)
+    w.input_with(mut c, .Key { key: .Right }, draft_test_draw, draft_test_handle)
+    w.input_with(mut c, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draft_test_draw, draft_test_handle)
+    w.input_with(mut c, .Commit { text: "X" }, draft_test_draw, draft_test_handle)
+    assert c.draft.value == "X"
+}
+
+test "chat Right follows the native selection narrowed by Shift+Left" {
+    let c = Chat { id: 1, key: "test" }
+    c.draft.set("abc")
+    let w = selected_draft(mut c)
+    w.input_with(mut c, .Key { key: .Left, mods: ui.Mods { shift: true } }, draft_test_draw, draft_test_handle)
+    w.input_with(mut c, .Key { key: .Right }, draft_test_draw, draft_test_handle)
+    w.input_with(mut c, .Commit { text: "X" }, draft_test_draw, draft_test_handle)
+    assert c.draft.value == "abXc"
+}
+
+test "chat Ctrl+A on an empty final line copies the complete draft" {
+    let c = Chat { id: 1, key: "test" }
+    c.draft.set("abc")
+    draft_newline(mut c.draft)
+    let w = selected_draft(mut c)
+    assert c.draft.selected() == "abc\n"
+    w.input_with(mut c, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draft_test_draw, draft_test_handle)
+    assert w.clipboard == "abc\n"
 }
 
 test "Ctrl+A replaces the whole draft across soft wraps and hard breaks" {
@@ -492,12 +572,8 @@ test "Ctrl+A replaces the whole draft across soft wraps and hard breaks" {
     apply_draft(mut c.draft, ui.FieldChange { operation: .Paste, selection: c.draft.selection, text: "\nlast line" })
     let original = c.draft.value.clone()
     assert draft_lines(c, 156.0).len() > 2
-    let w = ui.Scene.open<Msg>(128, 156.0, 250.0)
+    let w = selected_draft(mut c)
     let sh = ui.FakeShell {}
-    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draft_test_draw)
-    w.input_with(mut c, .Focus { id: ui.key("dock").child("draft") }, draft_test_draw, draft_test_handle)
-    let _ = w.step_with(c, mut sh, ui.OutlineText {}, draft_test_draw)
-    w.input_with(mut c, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draft_test_draw, draft_test_handle)
     assert c.draft.selected() == original
     let _ = w.step_with(c, mut sh, ui.OutlineText {}, draft_test_draw)
     w.input_with(mut c, .Key { key: .Backspace }, draft_test_draw, draft_test_handle)

@@ -51,6 +51,10 @@ The same desktop reconnected read-only, then regained write access. An active Br
 
 [BloodEdit](../desktop/src/editor/input.blood) checks the active session, document revision and selection before cutting. A rejected clipboard write or a selection over the 1 MiB paste limit leaves the text intact. On private X11 the [desktop test](../tests/desktop.py) read the cut line with `xclip` and verified that one Undo restored the text and cleared the modified indicator. Clipboard acceptance cannot guarantee delivery to another app.
 
+The [chat composer](../desktop/src/chat.blood) now applies Shift+Enter to the latest draft when a typed character and the shortcut arrive together. Ctrl+A uses native selection across the whole draft. Arrow key handling and frame scheduling stay unchanged. On private X11, build `279b597a` copied all 38 bytes of the two-line draft after queued input.
+
+**Next priority.** After a caret movement or mouse click, Shift+Enter can still use the previous selection. Ctrl+A followed by Right and Shift+Enter can replace the whole draft with a newline. Read the current selection from Blood's scene when the shortcut arrives, before editing the draft.
+
 On private X11, [Ctrl+Shift+B](../tests/organization.py) hid and restored the sidebar while Terminal kept focus, the unfinished command and its caret position. Plain Ctrl+B still reaches the shell. The [row tests](../desktop/src/organization_tests.blood) verified 28-point targets and inactive three-point gaps in grouped and flat lists. The desktop checks also covered keyboard selection and dragging a session into its own window and back.
 
 Each [window](../desktop/src/windows.blood) uses its own display scale for shell borders. A scale change alone leaves focus and checkpoint data untouched. Recovery keeps the live scale of an already open window. [Scene tests](../desktop/src/organization_tests.blood) simulate simultaneous 1× and 2× windows, switching focus and returning to a hidden workspace.

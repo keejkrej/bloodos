@@ -140,6 +140,58 @@ test "untiled launch and explicit split keep distinct views" {
 
 priv fn test_stage(a: App, mut v: ui.View<Routed>) { draw_main(1, a, mut v) }
 
+priv fn test_route(mut a: App, move msg: Routed, move cmds: ui.Cmds<Routed>) -> ui.Cmds<Routed> {
+    route(mut a, move msg, mut cmds)
+    cmds
+}
+
+priv fn chat_scene(mut a: App, move text: str) -> ui.Scene<Routed> {
+    a.start(.Chat)
+    apply_draft(mut a.chats[0].draft, ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text })
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Focus { id: input_id(a, 1) }, test_stage, test_route)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    w
+}
+
+test "chat Shift+Enter uses the character committed before the next frame" {
+    let a = fixture()
+    let w = chat_scene(mut a, "Inspect the parse")
+    w.input_with(mut a, .Commit { text: "r" }, test_stage, test_route)
+    assert a.chats[0].draft.value == "Inspect the parser"
+    w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods { shift: true } }, test_stage, test_route)
+    assert a.chats[0].draft.value == "Inspect the parser\n"
+    w.input_with(mut a, .Commit { text: "Check its row limit" }, test_stage, test_route)
+    w.input_with(mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    w.input_with(mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    assert w.clipboard == "Inspect the parser\nCheck its row limit"
+}
+
+test "chat Ctrl+A includes text committed on the last line before the next frame" {
+    let a = fixture()
+    let w = chat_scene(mut a, "one\ntw")
+    w.input_with(mut a, .Commit { text: "o" }, test_stage, test_route)
+    assert a.chats[0].draft.value == "one\ntwo"
+    w.input_with(mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    assert a.chats[0].draft.selected() == "one\ntwo"
+    w.input_with(mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    assert w.clipboard == "one\ntwo"
+}
+
+test "chat Shift+Enter replaces the live selection and rejects stale field edits" {
+    let a = fixture()
+    let w = chat_scene(mut a, "one\ntwo")
+    let stale = ui.FieldChange { operation: .Paste, text: "late", selection: a.chats[0].draft.selection,
+        basis: .Some(a.chats[0].draft.rev) }
+    w.input_with(mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods { shift: true } }, test_stage, test_route)
+    assert a.chats[0].draft.value == "\n" && a.chats[0].draft.selection.caret == 1
+    route(mut a, Routed { id: 1, msg: .ChatInput { id: 1, change: stale } }, mut ui.Cmds.new<Routed>())
+    assert a.chats[0].draft.value == "\n" && a.out.is_empty()
+}
+
 test "native vertical shell implements OpenCode spacing and pane placement" {
     let a = fixture()
     a.width = 1280.0
