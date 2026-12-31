@@ -22,7 +22,7 @@ fn sidebar_key() -> ui.Id {
 }
 
 fn row_key(id: u64) -> ui.Id {
-    sidebar_key().child("sessions").child("row-$id").child("tab").child("hit")
+    sidebar_key().child("sessions").index(id).child("tab").child("hit")
 }
 
 /// In grouped mode rows can only move inside their own app. Arrow focus,

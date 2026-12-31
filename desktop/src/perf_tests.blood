@@ -41,6 +41,9 @@ priv fn workload(sets: u64, mode: str, panel: str) needs { std.sys.Stdio } {
     let target = input_id(a, current)
     scene.input_with(mut a, .Focus { id: target }, measure_view, measure_route)
     let _ = scene.step_with(a, mut sh, ui.OutlineText {}, measure_view)
+    assert a.sessions.rows.len() == sets * 3 && a.sessions.active == current
+    assert (scene.rect_of(sidebar_key()) is .Some(_)) == (mode != "hidden")
+    assert (scene.rect_of(row_key(current)) is .Some(_)) == (mode == "expanded")
     let routed = Vec.with_capacity<u64>(100)
     let painted = Vec.with_capacity<u64>(100)
     let allocations = Vec.with_capacity<u64>(100)
@@ -73,8 +76,9 @@ test "typing workload compares hidden, collapsed and expanded sessions" {
     }
     provide { std.sys.Host } {
         for panel in ["chat", "editor", "history"] {
-            workload(1, "expanded", panel)
-            for mode in ["hidden", "collapsed", "expanded"] { workload(21, mode, panel) }
+            for sets in [1u64, 21u64] {
+                for mode in ["hidden", "collapsed", "expanded"] { workload(sets, mode, panel) }
+            }
         }
     }
 }
@@ -104,8 +108,7 @@ test "session probes preserve history scroll, composer focus and sidebar drag af
     scene.input_with(mut a, .Key { key: .Char { ch: 'x' } }, measure_view, measure_route)
     assert a.chats[0].draft.value == "x"
     let _ = scene.step_with(a, mut sh, ui.OutlineText {}, measure_view)
-    let list = ui.key("window").child("root").child("desktop").child("sidebar").child("sessions")
-    let .Some(hit) = scene.rect_of(list.child("row-$id").child("tab").child("hit")) else { assert false; return }
+    let .Some(hit) = scene.rect_of(row_key(id)) else { assert false; return }
     scene.input_with(mut a, .Down { x: hit.x + 8.0, y: hit.y + 8.0 }, measure_view, measure_route)
     scene.input_with(mut a, .Move { x: -24.0, y: hit.y }, measure_view, measure_route)
     scene.input_with(mut a, .Up { x: -24.0, y: hit.y }, measure_view, measure_route)

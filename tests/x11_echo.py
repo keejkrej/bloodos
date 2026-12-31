@@ -13,7 +13,7 @@ def _bind(library, name, result, *args):
     return f
 
 
-def measure(window, screen, label):
+def measure(window, screen, panel, label, content_left):
     # Both libraries are dependencies of xdotool. Sample through the same X11
     # connection as the injected keys. No mirror renderer or app hooks.
     ptr, byte, integer, uint, ulong = C.c_void_p, C.c_ubyte, C.c_int, C.c_uint, C.c_ulong
@@ -62,13 +62,14 @@ def measure(window, screen, label):
         inject(delete_x)
         c = frame()
         signal = ImageChops.darker(ImageChops.difference(a, b), ImageChops.difference(b, c))
-        signal.paste(0, (0, 0, 260, signal.height))
+        if content_left:
+            signal.paste(0, (0, 0, content_left, signal.height))
         signal.paste(0, (0, 0, signal.width, 104))
         rect = signal.point(lambda level: 255 if level > 60 else 0).getbbox()
         assert rect, f"Could not calibrate {label} echo"
         x, y, right, bottom = rect
         # Reject the result if a lost shortcut left the previous app active.
-        lo, hi = {"Editor": (100, 145), "Chat": (650, 735), "Terminal": (735, 775)}[label]
+        lo, hi = {"Editor": (100, 145), "Chat": (650, 735), "Terminal": (735, 775)}[panel]
         assert lo <= y < hi, f"Unexpected {label} echo at {rect}"
         width, height = min(96, right - x), min(24, bottom - y)
         points = [(i, j) for j in range(height) for i in range(width)

@@ -16,16 +16,38 @@ from PIL import ImageChops, ImageGrab
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import desktop as ui
+import organization
 import stress_history
 import x11_echo
 
 
-def latency(w, label):
-    x11_echo.measure(w, ui.screen, label)
+def session(sets, panel, mode):
+    # Check persisted state outside the timer. A missed shortcut, scrolled
+    # header or dropped tab would otherwise silently change the workload.
+    def ready():
+        state = organization.state()
+        tabs = [t for t in state["tabs"] if t["open"]]
+        if [t["app"] for t in tabs] != ["chat", "terminal", "editor"] * sets:
+            return
+        window, = state["windows"]
+        active = next(t for t in reversed(tabs) if t["app"] == panel.lower())
+        groups = set() if mode == "expanded" else {"chat", "editor", "terminal", "browser"}
+        if (state["grouped"] and set(state["collapsed"]) == groups
+                and window["sidebar"] == (mode != "hidden") and window["active"] == active["id"]):
+            return active["id"], active["caret"], active["anchor"]
+
+    return ui.wait(f"{sets*3} sessions, {mode}, {panel}", ready)
+
+
+def latency(w, sets, panel, mode):
+    label = f"{sets*3} sessions {mode} {panel}"
+    content_left = 0 if mode == "hidden" else 260
+    ui.evidence(w, label)
+    x11_echo.measure(w, ui.screen, panel, label, content_left)
     # Preserve the original benchmark as an upper bound including xdotool,
     # full Xvfb screen readback and pixel comparison in the test driver.
     left, top, width, height = ui.bounds(w)
-    area = (left + 260, top + 60, left + width - 18, top + height - 15)
+    area = (left + content_left, top + 60, left + width - 18, top + height - 15)
 
     def pixels():
         return ImageGrab.grab(area, xdisplay=os.environ["DISPLAY"]).convert("L")
@@ -46,6 +68,26 @@ def latency(w, label):
                 raise AssertionError(f"No visible {label} echo for {char}")
         time.sleep(.015)
     print(f"{label} full-screen comparison, 100 keys, p95 {sorted(samples)[94]:.1f} ms")
+
+
+def compare(w, sets, panel):
+    active = session(sets, panel, "expanded")
+    latency(w, sets, panel, "expanded")
+    # Visiting a session expands its group and can scroll the list.
+    # Collapse top down, then toggle the sidebar to return input focus.
+    headers = (205, 236, 267, 298)
+    if sets > 1:
+        ui.x("mousemove", "--window", w, 80, 400, "click", "--repeat", 65, "--delay", 15, 4)
+        time.sleep(.25)
+    for y in headers:
+        ui.x("mousemove", "--window", w, 80, y, "click", 1)
+    for mode in ("hidden", "collapsed"):
+        ui.key("ctrl+shift+b")
+        assert session(sets, panel, mode) == active
+        latency(w, sets, panel, mode)
+    for y in reversed(headers):
+        ui.x("mousemove", "--window", w, 80, y, "click", 1)
+    assert session(sets, panel, "expanded") == active
 
 
 def scenario(pid, start, port):
@@ -85,17 +127,17 @@ def scenario(pid, start, port):
             stress_history.inspect(n + 1)
             # Finish opening every tab before timing any of the three. Walk
             # backwards through this set, then return to the editor for idle.
-            latency(w, "Editor")
+            compare(w, n + 1, "Editor")
             ui.key("ctrl+shift+Tab")
             time.sleep(.25)
-            latency(w, "Terminal")
+            compare(w, n + 1, "Terminal")
             ui.key("ctrl+shift+Tab")
             time.sleep(.25)
-            latency(w, "Chat")
+            compare(w, n + 1, "Chat")
             ui.key("ctrl+Tab")
             time.sleep(.25)
             ui.key("ctrl+Tab")
-            time.sleep(.25)
+            session(n + 1, "Editor", "expanded")
             ui.evidence(w, label)
             print("Settling for 60s")
             time.sleep(60)

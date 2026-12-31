@@ -130,7 +130,7 @@ priv fn key_input(t: Pane, key: ui.KeyIn, mods: ui.Mods, repeat: bool) -> Option
         .Char { ch } => {
             // Reserve shell shortcuts before VT mappings can edit the command line.
             if (mods.cmd || mods.ctrl) && mods.shift &&
-                (ch == 'f' || ch == 'F' || ch == 'k' || ch == 'K' || ch == 'p' || ch == 'P') { return .None }
+                (ch == 'b' || ch == 'B' || ch == 'f' || ch == 'F' || ch == 'k' || ch == 'K' || ch == 'p' || ch == 'P') { return .None }
             if ui.terminal.shortcut_from_host(ch.to_i32(), m, context) is .Some(shortcut) { return .Some(move shortcut) }
             // Printable keys arrive through Text.
             if !m.ctrl && !m.alt { return .None }

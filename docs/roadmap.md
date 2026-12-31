@@ -45,9 +45,11 @@ The same desktop reconnected read-only, then regained write access. An active Br
 | Reconnect safely | Drop SSH during a prompt, approval, terminal command and save. Verify each effect occurs at most once. Reattach to the surviving shell and thread. A stopped shell stays stopped. Repeat the lost save reply checks on a real devbox with newer local edits and a competing writer. |
 | Respect effective access | Reconnect to the same devbox read-only, then restore write access. Verify the host, checkout and access level each time. Keep editor and chat drafts local. Block saves, prompts, approvals and terminal input at both ends while read-only. Check that blocked actions never replay, agent grants stay revoked and forwarded previews require explicit reopening. |
 | Build from a fresh clone | Run [Linux CI](../.github/workflows/linux.yml) with an empty cache, no sibling checkout and no provider credentials. Build the pinned sources, run the [offline checks](../README.md#development) and reject a damaged download. |
-| Keep typing responsive | Profile the expanded, collapsed and hidden sidebar with the same sessions. Measure input handling separately from display and test-driver costs. Verify that optimizing hidden rows preserves focus, selection and tear-off. |
+| Keep typing responsive | Repeat the [sidebar measurements](performance.md#typing-and-idle-cost) on a hardware GPU. Record the refresh rate, compare visible echo with scene costs and check focus, selection and tear-off after changing layouts. |
 
 ## B. Work across apps without losing focus
+
+On private X11, [Ctrl+Shift+B](../tests/organization.py) hid and restored the sidebar while Terminal kept focus, the unfinished command and its caret position. Plain Ctrl+B still reaches the shell. The [row tests](../desktop/src/organization_tests.blood) verified 28-point targets and inactive three-point gaps in grouped and flat lists. The desktop checks also covered keyboard selection and dragging a session into its own window and back.
 
 The [offline chat test](../host/test/chat_stream.py) reopened a thread with a 32 KiB answer, repeated one update and delayed another until after an approval arrived. One fresh snapshot recovered the reply and pending approval. The draft survived, the final reply matched the provider text byte for byte and the provider received one denial. Repeat this [traffic measurement](performance.md#chat-stream-recovery) with a real provider and devbox.
 
@@ -75,7 +77,9 @@ In an isolated Linux home directory, the installer preserved files that replaced
 
 ### Performance evidence
 
-Run `scripts/test-desktop --stress` for the [local workload](../tests/stress.py). Compare three sessions with 63. Each set includes a 100-message offline chat, a 100 KiB file and a shell with 1,000 lines of scrollback. Keep older draft-only runs separate. Report the input driver and screen readback method alongside the results.
+Run `scripts/test-desktop --stress` for the [local workload](../tests/stress.py). Each set includes a 100-message offline chat, a 100 KiB file and a shell with 1,000 lines of scrollback. Keep older draft-only runs separate. Report the input driver and screen readback method alongside the results.
+
+In one [private X11 run](performance.md#local-sidebar-measurements) with three and 63 sessions, p95 visible echo stayed at or below 15.10 ms in chat and 17.67 ms in BloodEdit across all three sidebar states. Terminal echo reached 40.14 ms. Desktop PSS grew by 33.1 MiB and idle CPU stayed below 1% of one core. The test verified that the active session, caret and selection anchor survived sidebar changes.
 
 Run `scripts/test-desktop --browser-lifecycle` for the short WebKit check. A [ten-cycle release run](performance.md#local-webkit-baseline) on Xvfb with lavapipe preserved the first page, released all observed WebKit processes and restored the desktop descriptor count each cycle. One open fixture page added 224–314 MiB of client PSS. Measure the cost of multiple live pages on a hardware GPU and check for growth over a full workday.
 

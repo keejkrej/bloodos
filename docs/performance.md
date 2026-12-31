@@ -25,6 +25,8 @@ Timing starts immediately before launching `scripts/run`. The first timestamp re
 
 [Stress](../tests/stress.py) opens one set of three tabs and then adds 20 background sets. Each set has a 100 KiB text buffer, a live shell that printed 1,000 lines and a chat with an unsent draft. Before timing and again after the idle sample, an independent read-only connection [checks every conversation](../tests/stress_history.py) for one distinct prompt and 99 ordered offline replies. No inference or WebView runs. Keep earlier draft-only measurements separate.
 
+At each session count, the test visits BloodEdit, Terminal and the chat composer in turn. Each runs both 100-key passes with the sidebar expanded, then hidden, then visible with all groups collapsed. Outside the timer, the test checks the saved session list, active tab, caret, selection anchor and sidebar state. It recalibrates the glyph pixels for each layout, including the left edge of the window when the sidebar is hidden. Warm-up and accumulated edits can affect comparisons in this fixed order.
+
 | Output | How to interpret it |
 | --- | --- |
 | Visible echo on X11 | [XTest](../tests/x11_echo.py) sends 50 pairs of `x` and Backspace. A persistent connection polls a small calibrated region with `XGetImage` for the expected glyph pixels. The 95th sorted sample out of 100 must be **under 50 ms** in both chat and editor at each session count. Report terminal echo separately. |
@@ -36,12 +38,44 @@ Timing starts immediately before launching `scripts/run`. The first timestamp re
 
 The host can release an idle Codex process 20 seconds after the last activity for a clean, text-only BloodOS device turn with a resumable provider thread. Tools, approvals, failures, child agents, pending work or uncertain state keep the normal 30-minute idle policy. The provider count can drop during settling while all chats and PTYs stay open. Report the measured process count with host PSS and CPU. A live provider may use different resources from the offline fixture.
 
-To isolate scene work during development, use the following command. This test uses a fake shell and outline text, so its microseconds and allocation counts describe routing and drawing before presentation.
+### Local sidebar measurements
+
+On 2026-12-31, one complete stress run used release binary `670b5069` (SHA-256 prefix), host `33d56af`, Xvfb and lavapipe on a Ryzen 5 5600GT with 61.6 GiB RAM and Linux 7.0.0-48-generic x86-64. The table gives p95 visible echo in milliseconds. Terminal includes a round trip through the local shell.
+
+| Sessions | Sidebar | Composer | BloodEdit | Terminal |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | Expanded | 14.43 | 17.41 | 37.91 |
+| 3 | Hidden | 13.94 | 17.19 | 39.69 |
+| 3 | Collapsed | 14.35 | 17.00 | 37.73 |
+| 63 | Expanded | 15.10 | 17.67 | 38.61 |
+| 63 | Hidden | 13.90 | 17.28 | 40.14 |
+| 63 | Collapsed | 14.30 | 16.97 | 37.94 |
+
+The separate full-screen comparison recorded p95 values of 31.4–35.7 ms in chat, 32.5–40.5 ms in BloodEdit and 64.8–67.9 ms in Terminal. Use the calibrated glyph measurements above for the local typing target.
+
+With BloodEdit active and the sidebar expanded, desktop PSS grew from 169.9 to 203.0 MiB (+33.1 MiB). Idle CPU was 0.40% and 0.38% of one core respectively. The host used 105.0 MiB and 0.13% across four processes at three sessions, then 131.7 MiB and 0.15% across 24 processes at 63 sessions.
+
+### Scene costs
+
+The [scene test](../desktop/src/perf_tests.blood) uses a fake shell and outline text. It measures routing and drawing before presentation, without X11, WebGPU or screen readback.
 
 ```sh
 BLOODOS_SCENE_PROFILE=1 BLOOD_NO_VERDICT_CACHE=1 \
   scripts/blood test desktop --release --show-output -k 'typing workload' --timeout 120
 ```
+
+Each cell gives **input / draw** time in microseconds on the same machine. The figures are the median of three release runs' p95 values, each over 100 keys after ten warm-up keys. The composer runs with an empty thread and again with 100 synthetic messages.
+
+| Sessions | Sidebar | Empty thread | 100 messages | BloodEdit |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | Expanded | 76 / 54 | 155 / 61 | 163 / 50 |
+| 3 | Collapsed | 70 / 47 | 148 / 55 | 157 / 43 |
+| 3 | Hidden | 40 / 20 | 122 / 27 | 133 / 16 |
+| 63 | Expanded | 166 / 160 | 260 / 175 | 260 / 156 |
+| 63 | Collapsed | 68 / 48 | 149 / 54 | 157 / 42 |
+| 63 | Hidden | 41 / 20 | 122 / 27 | 131 / 16 |
+
+With 63 sessions expanded, one earlier run using separate spacers and text keys measured 278 / 173 µs in BloodEdit. Indexed rows with built-in spacing measured 251–262 / 152–156 µs across the three runs. The p95 heap allocation count stayed at 146 per key. A single baseline run limits the comparison.
 
 ## Checkpoint writes
 

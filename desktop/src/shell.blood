@@ -182,8 +182,8 @@ priv fn tab(a: App, p: Profile, r: desktop.sessions.Row, t: Palette, mut v: ui.V
     let active = r.id == p.active
     let icon = if a.pending_approval(r.id) || r.dirty { "dot" } else if a.is_busy(r.id) || control_label(a, r.id) != "" { "online" } else if a.sessions.grouped { "" } else { app_icon(r.kind) }
     let indent: f32 = if a.sessions.grouped { 24.0 } else { 0.0 }
-    pad(mut v, "gap-${r.id}", TAB_GAP)
-    v.row("row-${r.id}", ui.Box { w: .Fill, h: .Fixed { pt: TAB_HEIGHT }, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+    let inset = ui.Insets { left: indent, top: TAB_GAP }
+    v.row_ix(r.id, ui.Box { w: .Fill, h: .Fixed { pt: TAB_HEIGHT + TAB_GAP }, align: .Center, pad: inset }) { mut v =>
         let over = v.hover_within(v.scope_id())
         item(mut v, "tab", icon, r.label(), "", t, active, .Do(.Visit(r.id)), TAB_HEIGHT, r.id, false, a.insertion_mark)
         if over || active { icon_button(mut v, "menu", "more", "Session options", t, .Menu(r.id)) }

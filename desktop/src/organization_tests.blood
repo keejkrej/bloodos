@@ -144,6 +144,35 @@ priv fn organization_route(mut a: App, move msg: Routed, move cmds: ui.Cmds<Rout
     cmds
 }
 
+test "organization keeps the gap outside the session and menu hit targets" {
+    for grouped in [true, false] {
+        let a = organizer()
+        a.sessions.grouped = grouped
+        a.start(.Chat)
+        a.start(.Chat)
+        let scene = ui.Scene.open<Routed>(1024, a.width, a.height)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(a, mut shell, ui.OutlineText {}, organization_view)
+        let .Some(one) = scene.rect_of(row_key(1)) else { assert false; return }
+        let .Some(two) = scene.rect_of(row_key(2)) else { assert false; return }
+        assert one.y == SESSION_LIST_TOP + (if grouped { 28.0 } else { 0.0 }) + 3.0
+        assert one.h == 28.0 && two.h == 28.0 && two.y == one.y + 31.0
+        let menu = sidebar_key().child("sessions").index(1).child("menu").child("hit")
+        let x = one.x + 14.0
+        let y = one.y - 1.5
+        scene.input_with(mut a, .Move { x, y }, organization_view, organization_route)
+        let _ = scene.step_with(a, mut shell, ui.OutlineText {}, organization_view)
+        assert scene.rect_of(menu) is .None
+        scene.input_with(mut a, .Down { x, y }, organization_view, organization_route)
+        scene.input_with(mut a, .Up { x, y }, organization_view, organization_route)
+        assert a.sessions.active == 2
+        scene.input_with(mut a, .Move { x, y: one.y + 14.0 }, organization_view, organization_route)
+        let _ = scene.step_with(a, mut shell, ui.OutlineText {}, organization_view)
+        let .Some(hit) = scene.rect_of(menu) else { assert false; return }
+        assert hit.y == one.y && hit.h == one.h && hit.w == 28.0
+    }
+}
+
 test "organization restores the active sidebar row below the fold and keyboard focus does not activate" {
     let a = organizer()
     a.height = 440.0

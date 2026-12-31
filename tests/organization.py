@@ -63,9 +63,15 @@ def terminal_switch(w):
     ui.key("ctrl+shift+t")
     shell = ui.wait("terminal", lambda: next((t for t in state()["tabs"] if t["app"] == "terminal"), None))
     settle()
-    # Bash binds Ctrl+K to kill-line. The shifted chord must never alter
-    # the current command, including when that command is under the caret.
-    ui.type_text("touch preserved")
+    # Bash binds Ctrl+B to backward-char. Both toggles must leave the
+    # command and caret intact, with input focus still in the terminal.
+    ui.type_text("touch pre")
+    for visible in (False, True):
+        ui.key("ctrl+shift+b")
+        ui.wait(f"terminal sidebar visible={visible}", lambda: any(
+            win["active"] == shell["id"] and win["sidebar"] == visible for win in state()["windows"]))
+    ui.type_text("served")
+    # Ctrl+Shift+K must not trigger Bash's kill-line at the start of the command.
     ui.key("Home")
     switch("Delta")
     recovery.copy_all("Delta contents")
