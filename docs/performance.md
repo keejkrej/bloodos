@@ -13,7 +13,15 @@ scripts/test-desktop --startup
 scripts/test-desktop --stress
 ```
 
-Run the suites one at a time. Each prints a private evidence directory with results, screenshots and diagnostics. Record the CPU, RAM, display backend, renderer, refresh rate and any competing load alongside the source and host revisions. These commands create disposable checkouts, homes and local hosts. The client uses a 1200 × 780 window on a private Xvfb display with Mesa lavapipe. There is no physical display refresh or hardware GPU in this measurement.
+Run the suites one at a time. Each prints a private evidence directory with results, screenshots and diagnostics. Record the CPU, RAM, display backend, renderer, refresh rate and any competing load alongside the source and host revisions. These commands create disposable checkouts, homes and local hosts. The client uses a 1200 × 780 window on a private Xvfb display. Local tests and CI default to Mesa lavapipe.
+
+To try a hardware GPU, pass [the test launcher](../scripts/test-desktop) one absolute path to a trusted Vulkan driver manifest installed on the machine. For example, on a system with the NVIDIA driver installed at this path, run
+
+```sh
+BLOODOS_TEST_VK_DRIVER=/usr/share/vulkan/icd.d/nvidia_icd.json scripts/test-desktop --stress
+```
+
+In the evidence directory, check the Vulkan loader's `Using` line in `log` for the device and driver BloodOS actually used. A manifest alone cannot confirm hardware rendering. Xvfb has no physical refresh cycle, even with a GPU. The test measures when pixels become readable on X11. It cannot measure when they reach a monitor.
 
 ## Launch
 
@@ -54,6 +62,23 @@ On 2026-12-31, one complete stress run used release binary `670b5069` (SHA-256 p
 The separate full-screen comparison recorded p95 values of 31.4–35.7 ms in chat, 32.5–40.5 ms in BloodEdit and 64.8–67.9 ms in Terminal. Use the calibrated glyph measurements above for the local typing target.
 
 With BloodEdit active and the sidebar expanded, desktop PSS grew from 169.9 to 203.0 MiB (+33.1 MiB). Idle CPU was 0.40% and 0.38% of one core respectively. The host used 105.0 MiB and 0.13% across four processes at three sessions, then 131.7 MiB and 0.15% across 24 processes at 63 sessions.
+
+### Hardware GPU on private X11
+
+On 2026-12-31, release `780a1300` with host `33d56af` ran the same workload on the same machine. The Vulkan loader recorded an NVIDIA GeForce RTX 5090 with driver 595.112.07. Xvfb reported 0.00 Hz. These are p95 X11 echo times in milliseconds. Each renderer had one run on a different build, so the difference cannot be attributed to the GPU alone.
+
+| Sessions | Sidebar | Composer | BloodEdit | Terminal |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | Expanded | 6.65 | 6.63 | 18.67 |
+| 3 | Hidden | 6.61 | 6.35 | 19.01 |
+| 3 | Collapsed | 6.70 | 6.59 | 18.45 |
+| 63 | Expanded | 7.43 | 7.05 | 19.98 |
+| 63 | Hidden | 6.62 | 6.10 | 18.69 |
+| 63 | Collapsed | 6.93 | 6.66 | 19.18 |
+
+The separate full-screen comparison recorded p95 values of 30.0–31.8 ms in chat, 29.3–30.7 ms in BloodEdit and 42.9–45.9 ms in Terminal.
+
+Desktop PSS was 201.9 MiB at three sessions and 234.1 MiB at 63, a 32.3 MiB increase measured before rounding. **Both idle samples missed the target of under 1% of one core.** The desktop used 1.03% and 1.05% respectively. The host used 107.0 MiB across four processes and 132.8 MiB across 24 processes, with 0.13% CPU in both intervals. Repeat the 60-second samples and profile desktop CPU by thread before drawing conclusions about the cause.
 
 ### Scene costs
 
@@ -125,6 +150,6 @@ With one page open, desktop and host CPU each stayed below 1% of one core and th
 
 ## Remaining release measurements
 
-Repeat with a hardware GPU and record the actual display refresh rate. For a [devbox](../README.md#use-a-devbox), repeat the saved-thread launches and workload over SSH at a measured 100 ms round trip. Report remote host processes separately from the local desktop and SSH relay. The remote median target is **under 3 s**. The private suites always use a local host, even if the caller has an SSH alias configured.
+Repeat on a physical display with a hardware GPU and record the actual refresh rate. For a [devbox](../README.md#use-a-devbox), repeat the saved-thread launches and workload over SSH at a measured 100 ms round trip. Report remote host processes separately from the local desktop and SSH relay. The remote median target is **under 3 s**. The private suites always use a local host, even if the caller has an SSH alias configured.
 
 Repeat the Browser lifecycle measurements during a [full day of development](roadmap.md#c-qualify-a-public-linux-release) with real pages, window moves and suspend. Keep live streaming, long real conversations, remote reconnection and the final BloodEdit integration separate from these synthetic tests.

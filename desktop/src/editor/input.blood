@@ -1,6 +1,31 @@
 namespace desktop.editor
 
-pub enum Action { None, Save, Reload, Copy { data: str }, Paste }
+pub enum Action { None, Save, Reload, Copy { data: str }, Cut(Cut), CutTooLarge, Paste }
+
+// Clipboard access happens after input dispatch. A later event or a reload
+// in the same turn must not redirect a cut to another selection.
+pub struct Cut {
+    pub data: str
+    priv anchor: u64
+    priv caret: u64
+    priv edit: u64
+    priv revision: str
+}
+
+pub fn cut_current(b: Buffer, cut: Cut) -> bool {
+    if b.truncated || b.compare || b.confirm || b.pending is .Some(_)
+        || b.revision != cut.revision || edit_version(b) != cut.edit
+        || b.anchor != cut.anchor || b.caret != cut.caret { return false }
+    let lo = smaller(b.anchor, b.caret)
+    let hi = larger(b.anchor, b.caret)
+    lo < hi && b.value[lo..hi] == cut.data
+}
+
+pub fn finish_cut(mut b: Buffer, cut: Cut, copied: bool) -> bool {
+    if !copied || !cut_current(b, cut) { return false }
+    insert(mut b, "")
+    true
+}
 
 pub enum Msg {
     Input { event: ui.InputEvent, root: ui.Id, cell: f32 }
@@ -177,11 +202,15 @@ fn key_press(mut b: Buffer, key: ui.KeyIn, mods: ui.Mods) -> Action {
         .Char { ch } if cmd => match ch {
             'a' => { b.anchor = 0; b.caret = b.value.len(); reveal(mut b) }
             's' => if begin_save(mut b) { return .Save }
-            'c' | 'x' if hi > lo => {
-                let data = b.value[lo..hi].clone()
-                if ch == 'x' { insert(mut b, "") }
-                return .Copy { data: move data }
+            'x' if hi > lo && !b.truncated => {
+                // The native clipboard may accept more than the paste reader.
+                if hi - lo > ui.FIELD_HISTORY_BYTES { return .CutTooLarge }
+                return .Cut(Cut {
+                    data: b.value[lo..hi].clone(), anchor: b.anchor, caret: b.caret,
+                    edit: edit_version(b), revision: b.revision.clone()
+                })
             }
+            'c' | 'x' if hi > lo => return .Copy { data: b.value[lo..hi].clone() }
             'v' if !b.truncated => return .Paste
             'z' => change(mut b, if mods.shift { .Redo } else { .Undo })
             'y' => change(mut b, .Redo)

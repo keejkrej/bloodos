@@ -112,6 +112,7 @@ struct Snapshot { window: u64, path: str }
 
 enum Fx {
     Copy(str)
+    Cut { id: u64, cut: desktop.editor.Cut }
     Paste { id: u64, terminal: bool }
     Capture(Snapshot)
     WebOpen { id: u64, url: str, preview: Preview }

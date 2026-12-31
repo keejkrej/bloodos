@@ -28,6 +28,22 @@ priv fn App.connect(mut a: App) needs { boshost.Raw } {
     else { a.disconnect("Could not start the workspace host.") }
 }
 
+fn App.cut_clip(mut a: App, handle: u64, id: u64, cut: desktop.editor.Cut) needs { ui.WindowHost } {
+    let i = a.file(id) ?? return
+    if a.sessions.active != id || a.modal != .None || a.files[i].refreshing
+        || !desktop.editor.cut_current(a.files[i].buffer, cut) {
+        a.warning = "Cut canceled. Select the text and try again."
+        return
+    }
+    let copied = desktop.device.copy(handle, cut.data)
+    if !desktop.editor.finish_cut(mut a.files[i].buffer, cut, copied) {
+        a.warning = "Clipboard unavailable."
+        return
+    }
+    let dirty = a.files[i].buffer.dirty
+    desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+}
+
 priv fn read_clip(mut a: App, handle: u64, id: u64, terminal: bool) needs { ui.WindowHost } {
     // A reconnect can run earlier in this same batch of deferred effects.
     if terminal {
@@ -68,6 +84,7 @@ priv fn App.perform(mut a: App, handle: u64, capture_handle: u64) needs { ui.Win
     for e in move effects {
         match move e {
             .Copy(s) => { if !desktop.device.copy(handle, s) { a.warning = "Clipboard unavailable." } }
+            .Cut { id, cut } => a.cut_clip(handle, id, cut)
             .Paste { id, terminal } => read_clip(mut a, handle, id, terminal)
             .Capture(snapshot) => a.capture_due = .Some(snapshot)
             .WebInvalidate(id) => browser.invalidate(id)

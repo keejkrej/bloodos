@@ -193,6 +193,33 @@ test "a picker only covers its own window, and a late park ack retires a closed 
     assert a.parking.is_empty()
 }
 
+test "Cut keeps the editor intact on clipboard failure or a session switch" {
+    let a = fixture()
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "a.txt", false)
+    a.files.push(File { id, buffer: desktop.editor.open("a.txt", "original", "base") })
+    let cmds = ui.Cmds.new<Msg>()
+    let keys: Vec<u32> = ['a', 'x']
+    for ch in keys {
+        let event = ui.InputEvent {
+            kind: .Key { key: .Char { ch }, repeat: false }, mods: ui.Mods { ctrl: true }
+            x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 720.0, h: 400.0 }, time_ns: 1
+        }
+        update(mut a, .Editor { id, msg: .Input { event, root: ui.key("root"), cell: 8.0 } }, mut cmds)
+    }
+    let .Cut { id: target, cut } = a.effects.pop()? else { assert false; return }
+    assert target == id && cut.data == "original"
+    provide { ui.WindowHost } {
+        a.cut_clip(0, target, cut)
+        assert a.warning == "Clipboard unavailable."
+        a.start(.Chat)
+        a.cut_clip(0, target, cut)
+        assert a.warning.contains("Cut canceled")
+    }
+    assert !a.sessions.rows[0].dirty && desktop.editor.text(a.files[0].buffer) == "original"
+    let selection = desktop.editor.recovery_caret(a.files[0].buffer)
+    assert selection.anchor == 0 && selection.caret == 8
+}
+
 test "deferred screenshot targets its originating window and fails after close" {
     let a = fixture()
     a.start(.Chat)

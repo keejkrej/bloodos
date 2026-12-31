@@ -432,11 +432,13 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             for e in move wrapped { cmds.push(move e) }
             let dirty = a.files[i].buffer.dirty
             desktop.sessions.set_dirty(mut a.sessions, id, dirty)
-            match action {
+            match move action {
                 .None => {}
                 .Save => a.write(id, .Stay)
                 .Reload => { let path = a.files[i].buffer.path.clone(); a.issue(id, Request { op: "file.read", path }) }
-                .Copy { data } => a.effects.push(.Copy(data))
+                .Copy { data } => a.effects.push(.Copy(move data))
+                .Cut(cut) => a.effects.push(.Cut { id, cut: move cut })
+                .CutTooLarge => a.warning = "Selection too large to cut. Select up to 1 MiB."
                 .Paste => a.effects.push(.Paste { id, terminal: false })
             }
         }

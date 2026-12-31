@@ -2,7 +2,7 @@
 
 The first production target is a full day of development on x86-64 Linux. Start in a local checkout, connect to a devbox, let an agent test a preview while you edit, then close the desktop and pick up the work again.
 
-The [developer preview](../README.md) includes the recovery and navigation features below, plus a local installer. Its automated desktop tests use a private X11 display, synthetic projects and an offline provider. The next step is to repeat the workflow with a real provider, a second machine and a hardware GPU. Public binary distribution remains on hold.
+The [developer preview](../README.md) includes the recovery and navigation features below, plus a local installer. Its automated desktop tests use a private X11 display, synthetic projects and an offline provider. The next step is to repeat the workflow with a real provider, a second machine and a physical display. Public binary distribution remains on hold.
 
 The [loopback OpenSSH test](../host/README.md#build-and-check) passed on one Linux machine with separate client and host directories. It covered remote search, chat recovery, a forwarded WebKit preview and revocation when the connection dropped. The page stayed disconnected until explicitly reopened. Run `scripts/test-desktop --ssh` to repeat it.
 
@@ -45,9 +45,11 @@ The same desktop reconnected read-only, then regained write access. An active Br
 | Reconnect safely | Drop SSH during a prompt, approval, terminal command and save. Verify each effect occurs at most once. Reattach to the surviving shell and thread. A stopped shell stays stopped. Repeat the lost save reply checks on a real devbox with newer local edits and a competing writer. |
 | Respect effective access | Reconnect to the same devbox read-only, then restore write access. Verify the host, checkout and access level each time. Keep editor and chat drafts local. Block saves, prompts, approvals and terminal input at both ends while read-only. Check that blocked actions never replay, agent grants stay revoked and forwarded previews require explicit reopening. |
 | Build from a fresh clone | Run [Linux CI](../.github/workflows/linux.yml) with an empty cache, no sibling checkout and no provider credentials. Build the pinned sources, run the [offline checks](../README.md#development) and reject a damaged download. |
-| Keep typing responsive | Repeat the [sidebar measurements](performance.md#typing-and-idle-cost) on a hardware GPU. Record the refresh rate, compare visible echo with scene costs and check focus, selection and tear-off after changing layouts. |
+| Keep typing responsive | Repeat the [sidebar measurements](performance.md#typing-and-idle-cost) on a physical display. Record the refresh rate, compare visible echo with scene costs and check focus, selection and tear-off after changing layouts. |
 
 ## B. Work across apps without losing focus
+
+[BloodEdit](../desktop/src/editor/input.blood) checks the active session, document revision and selection before cutting. A rejected clipboard write or a selection over the 1 MiB paste limit leaves the text intact. On private X11 the [desktop test](../tests/desktop.py) read the cut line with `xclip` and verified that one Undo restored the text and cleared the modified indicator. Clipboard acceptance cannot guarantee delivery to another app.
 
 On private X11, [Ctrl+Shift+B](../tests/organization.py) hid and restored the sidebar while Terminal kept focus, the unfinished command and its caret position. Plain Ctrl+B still reaches the shell. The [row tests](../desktop/src/organization_tests.blood) verified 28-point targets and inactive three-point gaps in grouped and flat lists. The desktop checks also covered keyboard selection and dragging a session into its own window and back.
 
@@ -79,7 +81,9 @@ In an isolated Linux home directory, the installer preserved files that replaced
 
 Run `scripts/test-desktop --stress` for the [local workload](../tests/stress.py). Each set includes a 100-message offline chat, a 100 KiB file and a shell with 1,000 lines of scrollback. Keep older draft-only runs separate. Report the input driver and screen readback method alongside the results.
 
-In one [private X11 run](performance.md#local-sidebar-measurements) with three and 63 sessions, p95 visible echo stayed at or below 15.10 ms in chat and 17.67 ms in BloodEdit across all three sidebar states. Terminal echo reached 40.14 ms. Desktop PSS grew by 33.1 MiB and idle CPU stayed below 1% of one core. The test verified that the active session, caret and selection anchor survived sidebar changes.
+In one [lavapipe run](performance.md#local-sidebar-measurements) with three and 63 sessions, p95 visible echo stayed at or below 15.10 ms in chat and 17.67 ms in BloodEdit across all three sidebar states. Terminal echo reached 40.14 ms. Desktop PSS grew by 33.1 MiB and idle CPU stayed below 1% of one core. The test verified that the active session, caret and selection anchor survived sidebar changes.
+
+The [RTX 5090 run](performance.md#hardware-gpu-on-private-x11) met the typing and memory targets on Xvfb. Desktop idle CPU exceeded the budget in both workloads, reaching 1.03% of one core at three sessions and 1.05% at 63. Repeat the idle measurements on hardware and profile the desktop threads. Physical display latency remains unverified.
 
 Run `scripts/test-desktop --browser-lifecycle` for the short WebKit check. A [ten-cycle release run](performance.md#local-webkit-baseline) on Xvfb with lavapipe preserved the first page, released all observed WebKit processes and restored the desktop descriptor count each cycle. One open fixture page added 224–314 MiB of client PSS. Measure the cost of multiple live pages on a hardware GPU and check for growth over a full workday.
 

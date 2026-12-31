@@ -51,11 +51,33 @@ def type_text(text):
     x("type", "--clearmodifiers", "--delay", "18", "--", text)
 
 
+def clipboard():
+    return sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3)
+
+
 def check_clipboard(expected):
     key("ctrl+a")
     key("ctrl+c")
     time.sleep(.2)
-    assert sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3) == expected
+    assert clipboard() == expected
+
+
+def cut_and_undo(w):
+    # Start with a distinct clipboard value and a clean BloodEdit row.
+    original = MODULE.read_bytes()
+    check_clipboard(original)
+    row = (0, 300, 236, 326)
+    clean = screen(w).crop(row)
+    key("ctrl+Home")
+    key("shift+End")
+    key("ctrl+x")
+    line = original.split(b"\n", 1)[0]
+    wait("cut first line", lambda: clipboard() == line)
+    check_clipboard(original[len(line):])
+    wait("dirty editor after cut", lambda: screen(w).crop(row) != clean)
+    key("ctrl+z")
+    check_clipboard(original)
+    wait("clean editor after undo", lambda: screen(w).crop(row) == clean)
 
 
 def command(name):
@@ -241,6 +263,7 @@ def scenario(pid, start, port):
     time.sleep(0.4)
     key("Return")
     time.sleep(0.5)
+    cut_and_undo(first)
     key("ctrl+Home")
     key("shift+End")
     type_text("const PREVIEW_LIMIT = 50")

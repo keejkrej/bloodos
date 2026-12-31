@@ -21,8 +21,19 @@ for tool in xvfb-run dbus-run-session openbox xdotool xwininfo xclip node git py
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 /usr/bin/python3 -I -c 'from PIL import Image; assert Image.core.HAVE_XCB, "Pillow must support XCB"'
-drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
-[[ -r "${drivers[0]}" ]] || { echo "Install the Mesa lavapipe Vulkan driver" >&2; exit 1; }
+if [[ -v BLOODOS_TEST_VK_DRIVER ]]; then
+    driver=$BLOODOS_TEST_VK_DRIVER
+    [[ $driver == /*.json && $driver != *:* && -f $driver && -r $driver ]] || {
+        echo "BLOODOS_TEST_VK_DRIVER requires one absolute path to a readable Vulkan ICD manifest (.json)" >&2
+        exit 2
+    }
+    # Record the selected device in the client log, including any fallback.
+    renderer=(VK_DRIVER_FILES="$driver" VK_LOADER_DEBUG=driver)
+else
+    drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+    [[ -r "${drivers[0]}" ]] || { echo "Install the Mesa lavapipe Vulkan driver" >&2; exit 1; }
+    renderer=(VK_DRIVER_FILES="${drivers[0]}" LIBGL_ALWAYS_SOFTWARE=1)
+fi
 [[ -x out/bloodos && -x out/bloodcode && -f out/host/revision ]] || { echo "Run scripts/build first" >&2; exit 1; }
 lab=$(mktemp -d /tmp/bloodos-test.XXXXXXXX)
 cleanup_desktop() {
@@ -64,7 +75,7 @@ PROVIDER
 done
 env -i HOME="$lab/home" PATH="$lab/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$lab/run" \
     BLOODOS_HOME="$lab/state" SHELL=/bin/bash USER=fixture LOGNAME=fixture BLOODOS_MODEL=stand-in LANG=C.UTF-8 GDK_BACKEND=x11 \
-    VK_DRIVER_FILES="${drivers[0]}" LIBGL_ALWAYS_SOFTWARE=1 \
+    "${renderer[@]}" \
     xvfb-run -a -s '-screen 0 1700x1060x24 -nolisten tcp -noreset' \
     dbus-run-session -- python3 -I -B -u "$entry" "$lab/project" "$proof" "${options[@]}" \
         2>"$proof/diagnostics" | tee "$proof/results" || {

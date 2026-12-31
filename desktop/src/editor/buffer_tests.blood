@@ -53,7 +53,10 @@ test "Preview is immutable and cannot be granted or saved" {
     let b = open("main", "preview", "a")
     b.truncated = true
     paste(mut b, "oops")
-    assert text(b) == "preview"
+    place(mut b, 3, true)
+    let copy = key_press(mut b, .Char { ch: 'x' }, ui.Mods { ctrl: true })
+    assert copy is .Copy { data } && data == "pre"
+    assert text(b) == "preview" && !b.dirty
     assert !grant(mut b, scoped()) && !begin_save(mut b)
 }
 
@@ -87,6 +90,55 @@ test "Line and grapheme movement, selection, clipboard, and CRLF replacement" {
     assert b.caret == 4
     let _ = key_press(mut b, .Enter, mods)
     assert text(b) == "AB\r\n\r\nsecond"
+}
+
+test "Cut preserves the selection until the clipboard accepts it" {
+    let b = open("main", "A✌️B", "a")
+    place(mut b, 1, false)
+    let _ = key_press(mut b, .Right, ui.Mods { shift: true })
+    let end = b.caret
+    let version = edit_version(b)
+    assert grant(mut b, scoped())
+    let .Cut(cut) = key_press(mut b, .Char { ch: 'x' }, ui.Mods { ctrl: true }) else { assert false; return }
+    assert cut.data == "✌️"
+    assert !finish_cut(mut b, cut, false)
+    assert text(b) == "A✌️B" && !b.dirty && edit_version(b) == version
+    assert b.anchor == 1 && b.caret == end
+    assert has_grant(b, scoped())
+    assert finish_cut(mut b, cut, true)
+    assert text(b) == "AB" && b.dirty && b.anchor == 1 && b.caret == 1
+    assert !has_grant(b, scoped())
+    change(mut b, .Undo)
+    assert text(b) == "A✌️B" && !b.dirty
+}
+
+test "Cut cannot delete a later selection or an edited draft" {
+    let b = open("main", "word word", "a")
+    let mods = ui.Mods { cmd: true }
+    place(mut b, 4, true)
+    let .Cut(cut) = key_press(mut b, .Char { ch: 'x' }, mods) else { assert false; return }
+    place(mut b, 5, false)
+    place(mut b, 9, true)
+    assert !finish_cut(mut b, cut, true) && !b.dirty
+    paste(mut b, "draft")
+    place(mut b, 0, false)
+    place(mut b, 4, true)
+    assert !finish_cut(mut b, cut, true) && text(b) == "word draft" && b.dirty
+    change(mut b, .Undo)
+    assert text(b) == "word word" && !b.dirty
+}
+
+test "Cut respects the clipboard read limit in bytes" {
+    let data = ""
+    for i in 0..(ui.FIELD_HISTORY_BYTES / 16) { data.push("0123456789abcdef") }
+    data.push("é")
+    let b = open("main", data, "a")
+    let mods = ui.Mods { ctrl: true }
+    b.anchor = ui.FIELD_HISTORY_BYTES
+    assert key_press(mut b, .Char { ch: 'x' }, mods) is .Cut(_)
+    b.anchor = data.len()
+    assert key_press(mut b, .Char { ch: 'x' }, mods) is .CutTooLarge
+    assert !b.dirty && b.caret == 0 && b.anchor == data.len() && text(b) == data
 }
 
 test "Reload requires explicit discard and retains the last verified disk version until reply" {
