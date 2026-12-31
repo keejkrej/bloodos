@@ -247,7 +247,7 @@ priv fn run(args: Vec<str>) -> u8 needs {
     defer desktop.device.Store.close()
     defer boshost.stop()
     defer browser.shutdown()
-    while r.next(mut a, declare, draw_main, route) {
+    while next_turn(mut r, mut a) {
         a.now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
         a.news = desktop.device.ready(a.host_fd)
         a.web_news = desktop.device.ready(a.web_fd)

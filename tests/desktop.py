@@ -55,11 +55,15 @@ def clipboard():
     return sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3)
 
 
-def check_clipboard(expected):
+def copy_all():
     key("ctrl+a")
     key("ctrl+c")
     time.sleep(.2)
-    actual = clipboard()
+    return clipboard()
+
+
+def check_clipboard(expected):
+    actual = copy_all()
     if actual != expected:
         first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
                      min(len(actual), len(expected)))
@@ -69,6 +73,42 @@ def check_clipboard(expected):
             f"Actual bytes={len(actual)}, newlines={actual.count(lf)}. "
             f"Expected bytes={len(expected)}, newlines={expected.count(lf)}."
         )
+
+
+def draft_newlines(w):
+    type_text("Inspect the parser")
+    key("shift+Return")
+    type_text("Check its row limit")
+    draft = b"Inspect the parser\nCheck its row limit"
+    check_clipboard(draft)
+
+    # Copy left the entire draft selected. Collapse it, then edit the last line.
+    key("Right")
+    key("shift+Return")
+    check_clipboard(draft + b"\n")
+    type_text("one")
+    key("shift+Return")
+    type_text("abc")
+    key("Left")
+    key("shift+Left")
+    key("shift+Return")
+    check_clipboard(b"one\na\nc")
+
+    # Calibrate the click with an ordinary insertion instead of assuming glyph widths.
+    word = "abcdefghijklmnop"
+
+    def click_selected():
+        type_text(word)
+        check_clipboard(word.encode())
+        x("mousemove", "--window", w, 430, 292, "click", 1)
+
+    click_selected()
+    type_text("X")
+    marked = copy_all()
+    assert 0 < marked.find(b"X") < len(word) and marked.replace(b"X", b"", 1) == word.encode()
+    click_selected()
+    key("shift+Return")
+    check_clipboard(marked.replace(b"X", b"\n"))
 
 
 def cut_and_undo(w):
@@ -242,10 +282,7 @@ def scenario(pid, start, port):
     sample(pid, "Main screen")
     key("ctrl+n")
     time.sleep(0.2)
-    type_text("Inspect the parser")
-    key("shift+Return")
-    type_text("Check its row limit")
-    check_clipboard(b"Inspect the parser\nCheck its row limit")
+    draft_newlines(first)
     type_text("Check the CSV import")
     key("Return")
     fixture = Path.home() / "stand-in.log"

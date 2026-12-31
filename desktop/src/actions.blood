@@ -247,7 +247,11 @@ fn input_id(a: App, id: u64) -> ui.Id {
         }
         return panel.child("search").child("query")
     }
-    let p = layout(a)
+    pane_input_id(a, id, layout(a))
+}
+
+fn pane_input_id(a: App, id: u64, p: Layout) -> ui.Id {
+    let root = ui.key("window").child("root")
     let body = root.child("desktop").child("body")
     let tiles = if p.second.id == 0 { body } else { body.child("tiles") }
     let pane = tiles.child("pane-$id")
@@ -390,11 +394,9 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             apply_draft(mut a.chats[i].draft, change)
             desktop.sessions.select(mut a.sessions, id)
         }
-        .ChatNewline(id) => {
-            let i = a.chat(id) ?? return
-            draft_newline(mut a.chats[i].draft)
-            desktop.sessions.select(mut a.sessions, id)
-        }
+        // A valid shortcut was already converted to ChatInput by the
+        // turn driver. Never apply an unresolved one at the model caret.
+        .ChatNewline(_) => ()
         .Region(step) => a.region_step = step
         .FocusRegion(target) => a.focus_region(target, mut cmds)
         .WebLocation(id) => {

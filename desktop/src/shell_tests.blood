@@ -156,12 +156,44 @@ priv fn chat_scene(mut a: App, move text: str) -> ui.Scene<Routed> {
     w
 }
 
+priv fn chat_break(mut w: ui.Scene<Routed>, mut a: App) {
+    let target = newline_target(a, w, 1, 1)
+    w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods { shift: true } }, test_stage,
+        |mut state, move event, move cmds| {
+            if event.msg is .ChatNewline(1) && target is .Some(t) { event.msg = t.newline() }
+            test_route(mut state, move event, move cmds)
+        })
+}
+
+test "chat Shift+Enter follows the collapsed native selection, even before another frame" {
+    let a = fixture()
+    let w = chat_scene(mut a, "abc")
+    w.input_with(mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    w.input_with(mut a, .Key { key: .Right }, test_stage, test_route)
+    chat_break(mut w, mut a)
+    assert a.chats[0].draft.value == "abc\n"
+    w.input_with(mut a, .Commit { text: "d" }, test_stage, test_route)
+    assert a.chats[0].draft.value == "abc\nd"
+}
+
+test "chat Shift+Enter replaces only the selected grapheme on the second line" {
+    let a = fixture()
+    let w = chat_scene(mut a, "one\nb🧑‍💻c")
+    w.input_with(mut a, .Key { key: .Left }, test_stage, test_route)
+    w.input_with(mut a, .Key { key: .Left, mods: ui.Mods { shift: true } }, test_stage, test_route)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    chat_break(mut w, mut a)
+    assert a.chats[0].draft.value == "one\nb\nc"
+    w.input_with(mut a, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    assert a.chats[0].draft.value == "one\nb🧑‍💻c" && a.chats[0].draft.selected() == "🧑‍💻"
+}
+
 test "chat Shift+Enter uses the character committed before the next frame" {
     let a = fixture()
     let w = chat_scene(mut a, "Inspect the parse")
     w.input_with(mut a, .Commit { text: "r" }, test_stage, test_route)
     assert a.chats[0].draft.value == "Inspect the parser"
-    w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods { shift: true } }, test_stage, test_route)
+    chat_break(mut w, mut a)
     assert a.chats[0].draft.value == "Inspect the parser\n"
     w.input_with(mut a, .Commit { text: "Check its row limit" }, test_stage, test_route)
     w.input_with(mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
@@ -186,7 +218,7 @@ test "chat Shift+Enter replaces the live selection and rejects stale field edits
     let stale = ui.FieldChange { operation: .Paste, text: "late", selection: a.chats[0].draft.selection,
         basis: .Some(a.chats[0].draft.rev) }
     w.input_with(mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
-    w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods { shift: true } }, test_stage, test_route)
+    chat_break(mut w, mut a)
     assert a.chats[0].draft.value == "\n" && a.chats[0].draft.selection.caret == 1
     route(mut a, Routed { id: 1, msg: .ChatInput { id: 1, change: stale } }, mut ui.Cmds.new<Routed>())
     assert a.chats[0].draft.value == "\n" && a.out.is_empty()
@@ -347,4 +379,78 @@ test "deferred screenshot targets its originating window and fails after close" 
     a.enter(2)
     a.close_window(mut cmds)
     assert a.window == 1 && a.capture_target() == 0
+}
+
+test "chat Shift+Enter rejects stale, obscured and misdirected selections" {
+    let a = fixture()
+    let w = chat_scene(mut a, "unsent")
+    let .Some(snapshot) = newline_target(a, w, 1, 1) else { assert false; return }
+    assert newline_target(a, w, 2, 1) is .None
+    assert newline_target(a, w, 1, 2) is .None
+    a.show(.History)
+    assert newline_target(a, w, 1, 1) is .None
+    a.modal = .None
+    a.chats[0].draft.set("new draft")
+    a.chats[0].draft.select_all()
+    assert newline_target(a, w, 1, 1) is .None
+    route(mut a, Routed { id: 1, msg: snapshot.newline() }, mut ui.Cmds.new<Routed>())
+    route(mut a, Routed { id: 1, msg: .ChatNewline(1) }, mut ui.Cmds.new<Routed>())
+    assert a.chats[0].draft.value == "new draft"
+    assert a.chats[0].draft.selected() == "new draft"
+}
+
+test "chat Shift+Enter reads a visual line in the correct tile even from another window" {
+    let a = fixture()
+    a.width = 1240.0
+    a.start(.Chat)
+    a.start(.Chat)
+    a.chats[0].draft.set("Identical words near the wrapped end of this sentence. Identical words near the wrapped end of this sentence.")
+    a.chats[1].draft.set("other")
+    desktop.sessions.tile(mut a.sessions, 1, false)
+    assert layout(a).second.id == 1
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Focus { id: input_id(a, 1) }, test_stage, test_route)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Key { key: .Left }, test_stage, test_route)
+    assert newline_target(a, w, 1, 2) is .None
+    let before = a.chats[0].draft.value.clone()
+    let caret = before.len() - 1
+    a.start(.Chat)
+    a.move_window(3, 0)
+    assert a.window != 1
+    let .Some(snapshot) = newline_target(a, w, 1, 1) else { assert false; return }
+    assert snapshot.selection.caret == caret && snapshot.selection.anchor == caret
+    route(mut a, Routed { id: 1, msg: snapshot.newline() }, mut ui.Cmds.new<Routed>())
+    assert a.chats[0].draft.value == "${before[0..caret]}\n."
+    assert a.window == 1 && a.chats[1].draft.value == "other"
+}
+
+priv fn turn_trace(custom: bool) -> Vec<u64> needs { ui.WindowHost } {
+    let a = fixture()
+    let r = ui.app.Runner.open_headless<u64, Routed>(.Scale1x)
+    defer r.close()
+    let counts: Vec<u64> = []
+    a.start(.Chat)
+    for step in 0..6 {
+        if step == 1 { a.start(.Chat); a.move_window(2, 0) }
+        if step == 2 { a.switch_workspace(0) }
+        if step == 3 || step == 4 { a.close_window(mut ui.Cmds.new<Msg>()) }
+        if step == 5 { r.request_quit() }
+        r.invalidate_all()
+        let live = if custom { next_turn(mut r, mut a) } else { r.next(mut a, declare, draw_main, route) }
+        if !live { break }
+        counts.push(r.open_count())
+    }
+    counts
+}
+
+test "desktop turn driver follows Blood Runner.next across window and workspace changes" {
+    provide { ui.WindowHost } {
+        let expected = turn_trace(false)
+        let actual = turn_trace(true)
+        assert actual == expected
+        assert actual == [1, 2, 3, 2, 1]
+    }
 }
