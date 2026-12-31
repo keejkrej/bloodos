@@ -4,7 +4,7 @@ priv fn dismiss(a: App) -> Msg {
     if a.modal == .Dirty { a.decide_close(.Cancel) } else { .Dismiss }
 }
 
-fn dialog(a: App, t: Palette, mut v: ui.View<Msg>) {
+fn dialog(a: App, p: Profile, t: Palette, mut v: ui.View<Msg>) {
     let veil = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.scrim) })
     v.stack("dialog", ui.Box.fill().with_style(veil)) { mut v =>
         let clear = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
@@ -12,14 +12,14 @@ fn dialog(a: App, t: Palette, mut v: ui.View<Msg>) {
         v.key(.Escape, ui.Mods {}, dismiss(a))
         let w = std.num.min(560.0, a.width - 30.0)
         let top = if a.modal == .Control && a.height < 500.0 { 8.0 } else { std.num.min(128.0, a.height * 0.16) }
-        let box = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: a.hairline, border: .Some(t.edge), radius: 12.0, clip_children: true, shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.35 })
+        let box = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: p.hairline, border: .Some(t.edge), radius: 12.0, clip_children: true, shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.35 })
         v.col("at", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, right: 0.0, top, bottom: 0.0 } }) }) { mut v =>
             v.col("panel", ui.Box { w: .Fixed { pt: w }, style: box }) { mut v =>
                 v.describe_dialog()
                 if a.modal == .AgentAccess { access_dialog(a, w, top, t, mut v) }
                 else if a.modal == .Control && handoff(a.control.pending) { handoff_dialog(a, w, top, t, mut v) }
                 else if a.modal == .Dirty || a.modal == .Unstored || a.modal == .Paste || a.modal == .Control { confirm(a, w, top, t, mut v) }
-                else { picker(a, top, t, mut v) }
+                else { picker(a, top, p.hairline, t, mut v) }
             }
         }
     }
@@ -104,7 +104,7 @@ priv fn confirm(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn picker(a: App, top: f32, t: Palette, mut v: ui.View<Msg>) {
+priv fn picker(a: App, top: f32, hairline: f32, t: Palette, mut v: ui.View<Msg>) {
     let prompt = match a.modal {
         .New => "New session"
         .File => "Find a file by name or path"
@@ -127,7 +127,7 @@ priv fn picker(a: App, top: f32, t: Palette, mut v: ui.View<Msg>) {
         focus_shape(mut v, owner, t, 6.0)
         v.text_field("query", prompt, a.query, ui.FieldSpec { w: .Fill, h: .Fill, style: st }, { move ch => Msg.Query(ch) })
     }
-    rule(mut v, "line", t.edge)
+    rule(mut v, "line", t.edge, hairline)
     if a.modal == .Project {
         let note = if a.recovery.fresh { "Temporary session · --fresh disables recovery" }
             else if !a.recovery.opened { "Waiting for the workspace host" }

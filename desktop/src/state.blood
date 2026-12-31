@@ -125,7 +125,7 @@ enum Fx {
 
 enum Msg {
     CloseWindow
-    Size { w: f32, h: f32 }
+    Size { w: f32, h: f32, scale: f32 }
     News
     WebNews
     Do(Job)
@@ -210,7 +210,6 @@ struct App {
     dark: bool = true
     connected: bool = false
     hairline: f32 = 1.0
-    scale_due: bool = true
     width: f32 = 1200.0
     height: f32 = 780.0
     sidebar: bool = true

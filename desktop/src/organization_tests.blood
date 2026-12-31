@@ -236,3 +236,67 @@ test "organization row drag previews drop, respects clipped bounds and separates
     scene.input_with(mut a, .Up { x: 700.0, y: 180.0 }, organization_view, organization_route)
     assert a.sessions.primary == 2 && a.sessions.secondary == 1 && a.sessions.active == 1
 }
+
+priv fn check_window_border(a: App, id: u64, expected: f32) {
+    let p = a.profile(id)
+    let scene = ui.Scene.open<Routed>(1024, p.width, p.height)
+    let _ = scene.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, |app: App, mut v: ui.View<Routed>| {
+        draw_main(id, app, mut v)
+    })
+    let pane = ui.key("window").child("root").child("desktop").child("body").child("pane-${p.active}")
+    for key in [pane, pane.child("header").child("project")] {
+        let .Some(index) = scene.slab.v.decl.find(key) else { assert false; return }
+        assert scene.slab.v.decl.style_of(index.to_u64()).border_w == expected
+    }
+}
+
+test "window hairlines remain independent across a tear-off and return" {
+    let a = organizer()
+    a.start(.Chat)
+    a.start(.Chat)
+    a.move_window(2, 0)
+    a.recovery.writable = true
+    let cmds = ui.Cmds.new<Routed>()
+    route(mut a, Routed { id: 1, msg: .Size { w: 1200.0, h: 780.0, scale: 1.0 } }, mut cmds)
+    route(mut a, Routed { id: 2, msg: .Size { w: 1200.0, h: 780.0, scale: 2.0 } }, mut cmds)
+    assert a.window == 2 && a.sessions.active == 2
+    check_window_border(a, 1, 1.0)
+    check_window_border(a, 2, 0.5)
+    a.enter(1)
+    assert a.window == 1 && a.hairline == 1.0
+    check_window_border(a, 2, 0.5)
+    route(mut a, Routed { id: 2, msg: .Size { w: 1200.0, h: 780.0, scale: 0.0 } }, mut cmds)
+    assert a.profile(2).hairline == 0.5
+    route(mut a, Routed { id: 2, msg: .Size { w: 1200.0, h: 780.0, scale: 1.0 } }, mut cmds)
+    check_window_border(a, 2, 1.0)
+    assert a.window == 1 && a.sessions.active == 1 && a.recovery.due == 0
+}
+
+test "a hidden workspace can change scale without replacing its saved dimensions" {
+    let a = organizer()
+    a.switch_workspace(0)
+    a.recovery.writable = true
+    let cmds = ui.Cmds.new<Routed>()
+    route(mut a, Routed { id: 1, msg: .Size { w: 420.0, h: 320.0, scale: 2.0 } }, mut cmds)
+    assert a.window == 2 && a.hairline == 1.0 && a.recovery.due == 0
+    a.switch_workspace(1)
+    assert a.width == 1200.0 && a.height == 780.0 && a.hairline == 0.5
+    check_window_border(a, 1, 0.5)
+}
+
+test "picker separator and warning borders use the native window scale" {
+    let a = organizer()
+    a.window_changed(1, a.width, a.height, 2.0)
+    a.show(.Commands)
+    a.warning = "Clipboard unavailable."
+    let scene = ui.Scene.open<Routed>(1024, a.width, a.height)
+    let _ = scene.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, organization_view)
+    let root = ui.key("window").child("root")
+    let panel = root.child("dialog").child("at").child("panel")
+    let .Some(line) = scene.rect_of(panel.child("line")) else { assert false; return }
+    assert line.h == 0.5
+    for key in [panel, root.child("alerts").child("alert")] {
+        let .Some(index) = scene.slab.v.decl.find(key) else { assert false; return }
+        assert scene.slab.v.decl.style_of(index.to_u64()).border_w == 0.5
+    }
+}

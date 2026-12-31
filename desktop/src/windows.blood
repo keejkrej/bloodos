@@ -11,6 +11,7 @@ struct Profile {
     restore: bool = false
     width: f32 = 1200.0
     height: f32 = 780.0
+    hairline: f32 = 1.0
     sidebar: bool = true
     side_w: f32 = 240.0
     active: u64 = 0
@@ -32,7 +33,7 @@ fn window_title(id: u64) -> str {
 fn App.profile(a: App, id: u64) -> Profile {
     if id == a.window {
         return Profile {
-            id, workspace: a.workspace, width: a.width, height: a.height, sidebar: a.sidebar, side_w: a.side_w,
+            id, workspace: a.workspace, width: a.width, height: a.height, hairline: a.hairline, sidebar: a.sidebar, side_w: a.side_w,
             active: a.sessions.active, primary: a.sessions.primary, secondary: a.sessions.secondary,
             stacked: a.sessions.stacked, ratio: a.sessions.ratio, focused: a.sessions.focused, fullscreen: a.sessions.fullscreen
         }
@@ -64,8 +65,7 @@ fn App.enter(mut a: App, id: u64) {
 
 fn App.apply_profile(mut a: App, p: Profile) {
     a.window = p.id
-    // Hidden windows can change scale while their callbacks are ignored.
-    a.scale_due = true
+    a.hairline = p.hairline
     a.workspace = p.workspace
     a.width = p.width
     a.height = p.height
@@ -81,13 +81,23 @@ fn App.apply_profile(mut a: App, p: Profile) {
     a.sessions.fullscreen = p.fullscreen
 }
 
-fn App.set_scale(mut a: App, scale: f32) -> bool {
-    if !(scale > 0.0) { return false }
-    a.scale_due = false
-    let px = 1.0 / scale
-    if a.hairline == px { return false }
-    a.hairline = px
-    true
+// Shell.on_change supplies scale at open and on monitor changes, even when
+// the logical dimensions stay the same. Hidden windows keep their saved size.
+fn App.window_changed(mut a: App, id: u64, w: f32, h: f32, scale: f32) {
+    let p = a.profile(id)
+    if p.id == 0 { return }
+    let px = if scale > 0.0 && std.f32.is_finite(scale) { 1.0 / scale } else { p.hairline }
+    let visible = p.workspace == a.workspace && w > 0.0 && h > 0.0
+    if visible { a.sync_window = id }
+    let resized = visible && (w != p.width || h != p.height)
+    if id == a.window {
+        a.hairline = px
+        if resized { a.width = w; a.height = h }
+    } else if a.windows.find_index(|win| win.id == id) is .Some(i) {
+        a.windows[i].hairline = px
+        if resized { a.windows[i].width = w; a.windows[i].height = h }
+    }
+    if resized { a.checkpoint() }
 }
 
 fn App.window_ids(a: App) -> Vec<u64> {
@@ -129,7 +139,7 @@ priv fn App.new_window(mut a: App, workspace: u64) -> u64 {
     a.remember()
     let id = a.next_window
     a.next_window += 1
-    a.windows.push(Profile { id, workspace, width: a.width, height: a.height, sidebar: a.sidebar, side_w: a.side_w })
+    a.windows.push(Profile { id, workspace, width: a.width, height: a.height, hairline: a.hairline, sidebar: a.sidebar, side_w: a.side_w })
     id
 }
 
@@ -269,7 +279,7 @@ priv fn declare_window(p: Profile, visible: bool, dark: bool, mut sh: ui.app.She
         capacity: 1024
     })
     sh.on_close(Routed { id, msg: .CloseWindow })
-    sh.on_change { w => Routed { id, msg: .Size { w: w.w, h: w.h } } }
+    sh.on_change { w => Routed { id, msg: .Size { w: w.w, h: w.h, scale: w.scale } } }
 }
 
 fn declare(a: App, mut sh: ui.app.Shell<u64, Routed>) {
@@ -294,24 +304,12 @@ fn draw_main(id: u64, a: App, mut v: ui.View<Routed>) {
 fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
     let id = r.id
     // Size callbacks and host traffic may arrive for any window without
-    // activating it. Ignore callbacks for closed or hidden surfaces.
+    // activating it. Only visible windows can receive user input.
     if r.msg is .News { a.news = true; return }
     if r.msg is .WebNews { a.web_news = true; return }
+    if r.msg is .Size { w, h, scale } { a.window_changed(id, w, h, scale); return }
     let p = a.profile(id)
     if p.id == 0 || p.workspace != a.workspace { return }
-    if r.msg is .Size { w, h } {
-        // Shell.on_change includes scale changes even at the same logical size.
-        if id == a.window { a.scale_due = true }
-        if w <= 0.0 || h <= 0.0 { return }
-        a.sync_window = id
-        if id == a.window { a.width = w; a.height = h }
-        else if a.windows.find_index(|win| win.id == id) is .Some(i) {
-            a.windows[i].width = w
-            a.windows[i].height = h
-        }
-        a.checkpoint()
-        return
-    }
     let passive = r.msg is .Terminal { msg: .Tick(_), .. }
     if r.msg is .DecideClose { .. } && id != a.window { return }
     let sub = ui.Cmds.new<Msg>()
@@ -332,22 +330,14 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
     sub.drain { move e => cmds.push(e.map(|move m| Routed { id, msg: move m })) }
 }
 
-test "window scale refreshes on native changes and workspace switches but not idle turns" {
+test "recovery keeps the live scale of the already mapped window" {
     let a = App { project: "proj", host: "local", prefix: "dev" }
-    let cmds = ui.Cmds.new<Routed>()
-    assert a.scale_due
-    assert !a.set_scale(1.0) && !a.scale_due
-    route(mut a, Routed { id: 1, msg: .Size { w: 1200.0, h: 780.0 } }, mut cmds)
-    assert a.scale_due
-    assert a.set_scale(2.0) && a.hairline == 0.5 && !a.scale_due
     a.switch_workspace(0)
-    assert a.scale_due
-    assert !a.set_scale(0.0) && a.scale_due
-    assert a.set_scale(1.0) && !a.scale_due
-    route(mut a, Routed { id: 1, msg: .Size { w: 940.0, h: 700.0 } }, mut cmds)
-    assert !a.scale_due
-    a.switch_workspace(1)
-    assert a.scale_due
+    let .Some(snapshot) = a.snapshot() else { assert false; return }
+    let b = App { project: "proj", host: "local", prefix: "dev" }
+    b.window_changed(1, b.width, b.height, 2.0)
+    assert b.restore_checkpoint(std.json.encode(snapshot))
+    assert b.window == 2 && b.hairline == 1.0 && b.profile(1).hairline == 0.5
 }
 
 test "dragging a tile out preserves its ID, dirty state and the original window's geometry" {
@@ -363,7 +353,7 @@ test "dragging a tile out preserves its ID, dirty state and the original window'
     assert a.profile(2).active == file && a.placement(file) is .Some(_)
     assert a.sessions.rows.len() == 2 && a.sessions.rows[0].dirty
     let cmds = ui.Cmds.new<Routed>()
-    route(mut a, Routed { id: 1, msg: .Size { w: 940.0, h: 700.0 } }, mut cmds)
+    route(mut a, Routed { id: 1, msg: .Size { w: 940.0, h: 700.0, scale: 1.0 } }, mut cmds)
     assert a.window == 2 && a.profile(1).width == 940.0 && a.profile(2).width == 1200.0
     a.switch_workspace(0)
     a.switch_workspace(1)

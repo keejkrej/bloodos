@@ -53,6 +53,12 @@ The same desktop reconnected read-only, then regained write access. An active Br
 
 On private X11, [Ctrl+Shift+B](../tests/organization.py) hid and restored the sidebar while Terminal kept focus, the unfinished command and its caret position. Plain Ctrl+B still reaches the shell. The [row tests](../desktop/src/organization_tests.blood) verified 28-point targets and inactive three-point gaps in grouped and flat lists. The desktop checks also covered keyboard selection and dragging a session into its own window and back.
 
+Each [window](../desktop/src/windows.blood) uses its own display scale for shell borders. A scale change alone leaves focus and checkpoint data untouched. Recovery keeps the live scale of an already open window. [Scene tests](../desktop/src/organization_tests.blood) simulate simultaneous 1× and 2× windows, switching focus and returning to a hidden workspace.
+
+On release build `a83173ac`, all eight [offscreen checks](../tests/test_display_scale.py) found one-pixel pane and search borders in both themes. On private X11 at 1×, the welcome screen, chat and editor had one-pixel side borders. The editor kept them when detached and returned. These checks cover panes drawn by the shell. The desktop also passed full-screen and workspace switching checks.
+
+Under a private KWin Wayland compositor, an 800 × 600 window moved four times between virtual 1× and 2× outputs. The client buffer stayed at 1600 × 1200. All four borders measured two buffer pixels on the 1× output and one on the 2× output, consistent with one pixel at either output scale. These captures precede compositor resampling. Verify the [interaction checks](design.md#interaction-checks) on physical monitors.
+
 The [offline chat test](../host/test/chat_stream.py) reopened a thread with a 32 KiB answer, repeated one update and delayed another until after an approval arrived. One fresh snapshot recovered the reply and pending approval. The draft survived, the final reply matched the provider text byte for byte and the provider received one denial. Repeat this [traffic measurement](performance.md#chat-stream-recovery) with a real provider and devbox.
 
 | Available in the preview | What to verify on a candidate |
@@ -85,7 +91,7 @@ In one [lavapipe run](performance.md#local-sidebar-measurements) with three and 
 
 The [RTX 5090 run](performance.md#hardware-gpu-on-private-x11) met the typing and memory targets on Xvfb. Desktop idle CPU exceeded the budget in both workloads, reaching 1.03% of one core at three sessions and 1.05% at 63.
 
-BloodOS now refreshes the scale for one-pixel borders on window changes. [Idle traces](performance.md#idle-cpu-by-thread) showed 12 synchronous X11 requests per turn, down from 18. One repeat RTX 5090 run narrowly met the desktop CPU budget at 0.98% and 0.97% respectively. Repeat the 60-second samples on a physical display and verify border thickness when moving windows between monitors with different scales. Physical display latency remains unverified.
+[Idle traces](performance.md#idle-cpu-by-thread) showed 12 synchronous X11 requests per turn on `4de3b4f6`, down from 18. One repeat RTX 5090 run narrowly met the desktop CPU budget at 0.98% and 0.97% respectively. Repeat the 60-second samples on a physical display and verify border thickness when moving windows between monitors with different scales. Physical display latency remains unverified.
 
 Run `scripts/test-desktop --browser-lifecycle` for the short WebKit check. A [ten-cycle release run](performance.md#local-webkit-baseline) on Xvfb with lavapipe preserved the first page, released all observed WebKit processes and restored the desktop descriptor count each cycle. One open fixture page added 224–314 MiB of client PSS. Measure the cost of multiple live pages on a hardware GPU and check for growth over a full workday.
 

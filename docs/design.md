@@ -108,7 +108,9 @@ In the sidebar, arrow keys move focus, `Enter` activates a row and `Shift+F10` o
 
 Before any remote terminal paste, show the host, checkout and target terminal with **Paste** and **Cancel**. Keep this confirmation visible even in full screen. Also confirm multiline text or control characters in local terminals. Cancelling must send zero input bytes.
 
-Verify these flows with the keyboard and compare window captures in both themes at 1440 × 900 and 800 × 600, at 1× and 2× scale.
+After a release build, run [`/usr/bin/python3 -I -B tests/test_display_scale.py`](../tests/test_display_scale.py) on Linux. It renders the welcome screen offscreen in both themes at 1440 × 900 and 800 × 600, each at 1× and 2×. It checks the image dimensions and samples the pane and search box borders for a single physical pixel.
+
+Verify the following flows with the keyboard and compare live window captures at those sizes, scales and themes. On a mixed-scale desktop, place one window on each monitor, switch focus and move a window between monitors. Check that the borders track each window’s display scale independently.
 
 1. **Prompt and review.** Load a thread. Keep the header and composer in place while history loads. Show an approval inline with the proposed action and its target. Confirm a streaming reply never takes focus away from the editor.
 2. **Edit and save.** Open a diff location, type and return to the conversation. Choose **Tile right** on the file’s sidebar row. Confirm the dirty marker and caret survive. On a stale save, retain the draft and offer comparison with the host version before any replacement.

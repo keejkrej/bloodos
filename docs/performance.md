@@ -84,7 +84,7 @@ Desktop PSS was 201.9 MiB at three sessions and 234.1 MiB at 63, a 32.3 MiB incr
 
 ### Idle CPU by thread
 
-The [desktop](../desktop/src/main.blood) now checks the display scale for one-pixel borders at startup, when applying a window profile and on native window changes. With BloodEdit focused, each of the last 39 complete idle intervals in the X11 traces included 18 synchronous requests on `780a1300` and 12 on `4de3b4f6`. The idle poll timeout stayed at 100 ms.
+Build `4de3b4f6` stopped querying the display scale for one-pixel borders on every idle turn. With BloodEdit focused, each of the last 39 complete idle intervals in the X11 traces included 18 synchronous requests on `780a1300` and 12 on `4de3b4f6`. The idle poll timeout stayed at 100 ms.
 
 A three-session probe skipped the typing passes and allowed 60 seconds to settle. On the RTX 5090, the first 60-second interval on `780a1300` recorded 1.00% of one core for the desktop, including 0.388% on the main thread. A second interval overlapped other probes. Two intervals on `4de3b4f6` recorded 0.98% and 0.95%, including 0.324% and 0.319% on the main thread.
 

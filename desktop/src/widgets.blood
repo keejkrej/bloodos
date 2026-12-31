@@ -64,8 +64,8 @@ fn row_label(mut v: ui.View<Msg>, key: str, name: str, ink: ui.Color) {
 
 fn pad(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key, .Fixed { pt: 1.0 }, .Fixed { pt: h }) }
 
-fn rule(mut v: ui.View<Msg>, key: str, c: ui.Color) {
-    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c) }) })
+fn rule(mut v: ui.View<Msg>, key: str, c: ui.Color, hairline: f32) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: hairline }, style: v.style(ui.Style { bg: .Some(c) }) })
 }
 
 priv fn stroke(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, xx: f32, yy: f32) {

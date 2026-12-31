@@ -52,6 +52,7 @@ jobs:
 
       - name: Exercise WebKit and native desktop with the offline provider
         run: |
+          /usr/bin/python3 -I -B tests/test_display_scale.py
           xvfb-run -a dbus-run-session -- /usr/bin/python3 -I -B browser/test_webview.py
           /usr/bin/python3 -I browser/test_desktop.py out/bloodos
           scripts/test-desktop

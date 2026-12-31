@@ -53,13 +53,13 @@ fn draw_window(a: App, p: Profile, mut v: ui.View<Msg>) {
         }
         if a.warning != "" && a.window == p.id {
             v.col("alerts", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(14.0) }) }) { mut v =>
-                v.row("alert", ui.Box { w: .Fixed { pt: std.num.min(p.width - 30.0, 480.0) }, h: .Fixed { pt: 42.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(t.selected), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), border: .Some(t.edge), border_w: 1.0 }) }) { mut v =>
+                v.row("alert", ui.Box { w: .Fixed { pt: std.num.min(p.width - 30.0, 480.0) }, h: .Fixed { pt: 42.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(t.selected), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), border: .Some(t.edge), border_w: p.hairline }) }) { mut v =>
                     label(mut v, "warning", a.warning, t.fg, 13.0, true)
                     icon_button(mut v, "dismiss", "x", "Dismiss", t, .Clear)
                 }
             }
         }
-        if floating { dialog(a, t, mut v) }
+        if floating { dialog(a, p, t, mut v) }
     }
 }
 
@@ -74,12 +74,12 @@ priv fn tiles(a: App, p: Profile, l: Layout, stacked: bool, t: Palette, mut v: u
     pane(a, p, l.second, t, mut v)
 }
 
-priv fn project_badge(a: App, t: Palette, mut v: ui.View<Msg>) {
+priv fn project_badge(a: App, p: Profile, t: Palette, mut v: ui.View<Msg>) {
     let name = leaf(a.project)
     let initial = if name == "" { "•" } else { name[0..std.text.next_grapheme(name, 0)].clone() }
     let bg = ui.Color.from_rgb(if a.dark { 0x5c5c5c } else { 0xdbdbdb }, 1.0)
     v.col("project", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center,
-        style: v.style(ui.Style { bg: .Some(bg), radius: 4.0, border: .Some(t.ring), border_w: a.hairline }) }) { mut v =>
+        style: v.style(ui.Style { bg: .Some(bg), radius: 4.0, border: .Some(t.ring), border_w: p.hairline }) }) { mut v =>
         label(mut v, "name", initial, t.fg, 11.0)
     }
 }
@@ -90,7 +90,7 @@ fn header(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
     let name = if id == 0 { leaf(a.project) } else { a.title(id) }
     v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER }, align: .Center, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) }) }) { mut v =>
         if l.side == 0.0 && b.id == l.first.id { icon_button(mut v, "side", "sidebar", "Show sidebar", t, .Do(.Sidebar)) }
-        project_badge(a, t, mut v)
+        project_badge(a, p, t, mut v)
         label(mut v, "slash", "/", t.faint, 13.0)
         let max = std.num.max(50.0, b.w - 255.0)
         v.row("crumbs", ui.Box { w: .Hug, max_w: max, h: .Fixed { pt: 28.0 }, align: .Center, gap: 4.0 }) { mut v =>
@@ -214,7 +214,7 @@ fn welcome(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
                 }
             }
             v.col("session-list", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-                v.col("search-panel", ui.Box { h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.edge), border_w: a.hairline, radius: 7.0 }) }) { mut v =>
+                v.col("search-panel", ui.Box { h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.edge), border_w: p.hairline, radius: 7.0 }) }) { mut v =>
                     item(mut v, "search", "search", "Search sessions and commands", "Ctrl Shift P", t, false, .Do(.Show(.Commands)), 36.0, 0, true)
                 }
                 pad(mut v, "top", 12.0)

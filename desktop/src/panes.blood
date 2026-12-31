@@ -5,7 +5,7 @@ fn pane(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
     let inset: f32 = if p.fullscreen { 0.0 } else { HEADER }
     let style = v.style(ui.Style {
         clip_children: true, bg: .Some(t.bg), radius: if p.fullscreen { 0.0 } else { 10.0 }
-        border: .Some(t.ring), border_w: if p.fullscreen { 0.0 } else { a.hairline }
+        border: .Some(t.ring), border_w: if p.fullscreen { 0.0 } else { p.hairline }
         shadow_blur: 4.0, shadow_dy: 2.0, shadow_alpha: if a.dark { 0.3 } else { 0.04 }
     })
     v.col("pane-$id", ui.Box.fixed(b.w, b.h + inset).with_style(style)) { mut v =>
