@@ -192,6 +192,17 @@ Within each cycle, all 15 processes in the helper tree retained their identities
 
 Release `5e87c0da` with helper `af0b7709` passed `scripts/test-desktop --browser-lifecycle 4 2` on private Xvfb. Both pages kept their state and the same helper processes through each move. The fixture received eight requests for `/private` across four cycles. Desktop file descriptors returned to 53 after each cycle. The Vulkan loader confirmed an RTX 5090 for the desktop only. These two-second samples verify behavior without establishing an idle CPU baseline.
 
+### Desktop memory after window transfers
+
+On the same release with Xvfb and lavapipe, `scripts/test-desktop --browser-lifecycle 12 1` sampled desktop PSS before the first open and one second after the observed WebKit processes exited each cycle. A control run used a temporary copy of the test that skipped `round_trip(pid, w, both)`. Each run made 24 requests for `/private` and returned to 22 desktop file descriptors each cycle.
+
+| Desktop PSS (MiB) | Before opening | Cycle 1 | Cycle 6 | Cycle 12 | Change from cycle 1 to 12 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| With window transfers | 128.0 | 191.7 | 234.4 | 237.8 | +46.1 |
+| Control | 164.1 | 164.7 | 164.7 | 164.8 | +0.1 |
+
+The starting values differed, so compare changes after the first cycle. The transfer run added 3.4 MiB over its last six cycles. The control also skipped window creation and teardown, menu interaction, the helper pause and the time those steps took. Shared memory accounting can affect PSS. These runs leave the cause and longer-term trend open.
+
 ## Remaining release measurements
 
 Repeat on a physical display with a hardware GPU and record the actual refresh rate. For a [devbox](../README.md#use-a-devbox), repeat the saved-thread launches and workload over SSH at a measured 100 ms round trip. Report remote host processes separately from the local desktop and SSH relay. The remote median target is **under 3 s**. The private suites always use a local host, even if the caller has an SSH alias configured.

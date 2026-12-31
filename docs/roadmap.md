@@ -101,6 +101,8 @@ Run `scripts/test-desktop --browser-lifecycle` for the short WebKit check. A [te
 
 In [two cycles with the desktop on an RTX 5090](performance.md#two-live-browser-pages), the second tab added 142.8 and 67.8 MiB of client PSS. Both pages kept their state through tiling and switching. After the helper exited, client PSS was 2.6 MiB above baseline in each cycle. Check for growth over a full workday with real pages, window moves and suspend.
 
+Investigate [desktop memory after window transfers](performance.md#desktop-memory-after-window-transfers). From cycle 1 to 12 on lavapipe, desktop PSS after helper exit rose 46.1 MiB with window transfers and 0.1 MiB in the control. Repeat with a native editor tab alone, allow longer idle intervals and profile allocations during window creation and teardown.
+
 Compare measurements against the [performance budget](mvp.md#performance-budget) on local and remote hosts. Record launch times, input latency, idle CPU and memory separately for the desktop, host and WebView processes. Report both the software renderer and a hardware GPU. Repeat with live inference and a long conversation to catch stalls during streaming.
 
 ## Additional platforms
