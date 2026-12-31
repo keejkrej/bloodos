@@ -107,7 +107,7 @@ fn App.window_changed(mut a: App, id: u64, w: f32, h: f32, scale: f32) {
         a.windows[i].scale = next_scale
         if resized { a.windows[i].width = w; a.windows[i].height = h }
     }
-    if resized { a.checkpoint() }
+    if resized { a.window_trim.active = true; a.checkpoint() }
 }
 
 fn App.window_ids(a: App) -> Vec<u64> {
@@ -352,6 +352,7 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
         a.want_focus = false
     }
     if !passive {
+        a.window_trim.active = true
         a.enter(id)
         if !(r.msg is .FocusInput(_) || r.msg is .ChatScroll { .. } || r.msg is .Terminal { .. }
             || r.msg is .FocusRow(_) || r.msg is .StepRow { .. }

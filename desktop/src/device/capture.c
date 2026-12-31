@@ -10,6 +10,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 // The WebView bridge locates the desktop window by the current process ID and title.
 extern uint32_t bos_web_named_parent(const uint8_t *title, size_t len);
@@ -59,6 +62,12 @@ done:
 int32_t bos_device_ready(int32_t fd) {
     struct pollfd p = { .fd = fd, .events = POLLIN };
     return fd >= 0 && poll(&p, 1, 0) > 0;
+}
+
+void bos_device_trim(void) {
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
 }
 
 static xcb_atom_t existing_atom(xcb_connection_t *c, const char *name) {

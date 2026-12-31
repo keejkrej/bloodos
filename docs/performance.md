@@ -201,7 +201,34 @@ On the same release with Xvfb and lavapipe, `scripts/test-desktop --browser-life
 | With window transfers | 128.0 | 191.7 | 234.4 | 237.8 | +46.1 |
 | Control | 164.1 | 164.7 | 164.7 | 164.8 | +0.1 |
 
-The starting values differed, so compare changes after the first cycle. The transfer run added 3.4 MiB over its last six cycles. The control also skipped window creation and teardown, menu interaction, the helper pause and the time those steps took. Shared memory accounting can affect PSS. These runs leave the cause and longer-term trend open.
+The starting values differed, so compare changes after the first cycle. The transfer run added 3.4 MiB over its last six cycles. The control also skipped window creation and teardown, menu interaction, the helper pause and the time those steps took. The [native window test](#native-window-lifecycle) isolates window moves without WebKit.
+
+Release `ad39705c` repeated the 12-cycle transfer run on private Xvfb with lavapipe. Total desktop PSS was 164.3 MiB before opening, then 160.8 MiB after WebKit exited in cycle 1 and 164.5 MiB after cycle 12. Desktop file descriptors returned to the starting count of 22 every cycle. The fixture received 24 requests for `/private`. Shared pages affect these totals.
+
+## Native window lifecycle
+
+Run `scripts/test-desktop --window-lifecycle 20 30` to detach one unsaved BloodEdit tab and close its window 20 times. The [test](../tests/window_lifecycle.py) checks that the original session returns with its draft intact, the detached window disappears and the file stays unchanged until an explicit save. It waits 1.5 seconds after verifying the returned draft before sampling the desktop each cycle, then samples again after 30 more seconds idle.
+
+The table gives desktop anonymous PSS in MiB (`Pss_Anon` in `/proc/PID/smaps_rollup`). Total PSS varies as other processes share library pages. The named `[heap]` mapping covers only part of the allocator's memory.
+
+| Renderer | Release | Before first move | Cycle 1 | Cycle 12 | Cycle 20 | After 30 s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| lavapipe | `cbf1cdec` | 64.6 | 90.1 | 135.9 | 136.3 | 136.3 |
+| lavapipe | `ad39705c` | 64.4 | 90.0 | 136.0 | 136.4 | 61.8 |
+| RTX 5090 | `cbf1cdec` | 61.3 | 72.3 | 96.6 | 97.0 | 97.0 |
+| RTX 5090 | `ad39705c` | 61.2 | 72.1 | 95.8 | 96.6 | 64.0 |
+
+Each row is one private Xvfb run with host `33d56af`. The two `ad39705c` runs overlapped on separate displays. The Vulkan loader confirmed the RTX 5090 with driver 595.112.07. Every return restored 30 threads and 22 descriptors on lavapipe or 7 threads and 53 descriptors on NVIDIA.
+
+### When to return memory
+
+In an instrumented chat run on `cbf1cdec`, an observer thread called `malloc_trim(0)` after six moves and two seconds idle. Anonymous PSS fell from 132.2 to 62.6 MiB while glibc reported 63.0 MiB in use before and after the call. It took 8.1 ms. Calling after each move in another run took 3.2–4.1 ms per call. These timings exclude UI response.
+
+On glibc, `ad39705c` schedules one [synchronous trim](../desktop/src/main.blood) when the live window count drops. Hidden windows still count. Foreground actions routed through the desktop, resizes and further count changes restart a five-second delay. Reopening enough windows to reach the prior peak cancels the trim. Busy turns defer it. Other C libraries skip the call. The desktop leaves global allocator settings unchanged.
+
+To check the cost of reopening, a private Xvfb test on lavapipe moved a chat 12 times per run with two seconds idle after each return. From mouse release it timed two events. First, a 170 × 45 pixel region matched the logo. Then Ctrl+A and Ctrl+C put an exact copy of the draft on the clipboard. Each comparison used medians for opens 2–12 and ran both orders against `cbf1cdec`.
+
+With a 600 ms delay (`2bdd069e`), median paint took 4.2 and 14.3 ms longer. The five-second delay kept pages available for reuse between moves. Median paint was 1.0 ms faster with the baseline first and 5.1 ms slower with it second. All 48 draft checks in the five-second comparison passed, with median copy confirmation within 0.6 ms of baseline. Host load varied and timings include automation overhead. Check input latency during cleanup separately.
 
 ## Remaining release measurements
 

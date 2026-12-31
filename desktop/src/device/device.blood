@@ -3,6 +3,7 @@ namespace desktop.device
 
 pub extern service Native {
     fn ready(fd: i32) -> i32 = "bos_device_ready"
+    fn trim() = "bos_device_trim"
     fn activate(title: [u8], peer_only: i32) -> i32 = "bos_device_activate"
     fn fullscreen(title: [u8]) -> i32 = "bos_device_fullscreen"
     fn capture(title: [u8], path: [u8]) -> i32 = "bos_device_capture"

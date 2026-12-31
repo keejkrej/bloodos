@@ -189,6 +189,33 @@ priv fn fit(mut a: App, r: ui.app.Runner<u64, Routed>) -> bool needs { ui.Window
     changed
 }
 
+// Allow rapid detach and return cycles to reuse the renderer's free pages.
+priv const WINDOW_TRIM_QUIET_MS: u64 = 5_000
+
+/// Retired renderers can leave large free pages in the desktop allocator.
+/// Count live native windows, including hidden workspaces and parking parents.
+struct WindowTrim {
+    peak: u64 = 0
+    last: u64 = 0
+    due_ms: u64 = 0
+    active: bool = false
+}
+
+priv fn WindowTrim.ready(mut t: WindowTrim, live: u64, now_ms: u64, busy: bool) -> bool {
+    let active = std.mem.replace(mut t.active, false)
+    let changed = std.mem.replace(mut t.last, live) != live
+    if live == 0 || live >= t.peak {
+        // A reopened window can reuse the free pages. Cancel the request.
+        t.peak = live
+        return false
+    }
+    if changed || active { t.due_ms = now_ms + WINDOW_TRIM_QUIET_MS }
+    // Background traffic can skip this turn without restarting the quiet period.
+    if busy || now_ms < t.due_ms { return false }
+    t.peak = live
+    true
+}
+
 priv fn run(args: Vec<str>) -> u8 needs {
     std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio
     ui.WindowHost, boshost.Raw, browser.Native, desktop.device.Native, desktop.device.Store
@@ -362,9 +389,52 @@ priv fn run(args: Vec<str>) -> u8 needs {
             dirty = true
         }
         if dirty { r.invalidate_all(); r.wake_now() }
+        let live = r.open_count()
+        // Only sample the runner's monotonic clock while a trim is pending.
+        let now = if live < a.window_trim.peak { r.now_ns() / 1_000_000 } else { 0 }
+        if a.window_trim.ready(live, now, dirty) { desktop.device.Native.trim() }
     }
     if r.open_error_count() != 0 { std.sys.Stdio.eprintln("Unable to open the BloodOS window."); return 1u8 }
     let _ = a.flush_recovery(true)
     if a.recovery.failed { std.sys.Stdio.eprintln("BloodOS could not save the latest local recovery checkpoint."); return 1u8 }
     0u8
+}
+
+test "window trim coalesces closes and cancels on full reuse" {
+    let t = WindowTrim {}
+    assert !t.ready(1, 0, false)
+    assert !t.ready(3, 10, false)
+    assert !t.ready(3, 6_000, false)
+    // Reopening after two seconds cancels the trim, even after a long idle.
+    assert !t.ready(2, 7_000, false)
+    assert !t.ready(2, 8_999, false)
+    assert !t.ready(3, 9_000, false)
+    assert !t.ready(3, 14_000, false)
+    // A second close and a partial reopen both restart the quiet period.
+    assert !t.ready(2, 15_000, false)
+    assert !t.ready(1, 19_000, false)
+    assert !t.ready(1, 20_000, false)
+    assert !t.ready(2, 21_000, false)
+    assert !t.ready(2, 25_999, false)
+    assert t.ready(2, 26_000, false)
+    assert !t.ready(2, 31_000, false)
+}
+
+test "window trim waits for foreground input to settle and skips busy turns" {
+    let a = App { project: "/work", host: "Local", prefix: "view" }
+    let cmds = ui.Cmds.new<Routed>()
+    assert !a.window_trim.ready(2, 0, false)
+    assert !a.window_trim.ready(1, 1_000, false)
+    route(mut a, Routed { id: 1, msg: .Clear }, mut cmds)
+    assert !a.window_trim.ready(1, 5_000, false)
+    assert !a.window_trim.ready(1, 6_000, false)
+    a.window_changed(1, 900.0, 600.0, 1.0)
+    assert !a.window_trim.ready(1, 10_000, false)
+    assert !a.window_trim.ready(1, 14_999, false)
+    route(mut a, Routed { id: 1, msg: .News }, mut cmds)
+    assert !a.window_trim.ready(1, 15_000, true)
+    route(mut a, Routed { id: 1, msg: .Terminal { id: 1, msg: .Tick(1) } }, mut cmds)
+    assert a.window_trim.ready(1, 15_100, false)
+    assert !a.window_trim.ready(0, 16_000, false)
+    assert !a.window_trim.ready(0, 21_000, false)
 }

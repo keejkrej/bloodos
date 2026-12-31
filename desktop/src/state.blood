@@ -181,6 +181,7 @@ enum Msg {
 
 struct App {
     recovery: Recovery = Recovery {}
+    window_trim: WindowTrim = WindowTrim {}
     sync_window: u64 = 0
     window: u64 = 1
     workspace: u64 = 1
