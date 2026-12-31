@@ -62,11 +62,16 @@ def verify(target, expected=None):
     return fingerprint
 
 
+def matches_link(link, destination):
+    # Path.readlink() normalizes changed targets such as "command/.".
+    return link.is_symlink() and os.readlink(link) == os.fspath(destination)
+
+
 def verify_links(links, exists):
     for link, destination in links.items():
         directory(link.parent, not exists)
         if exists:
-            check(link.is_symlink() and link.readlink() == destination, f"Refusing a changed or missing link at {link}")
+            check(matches_link(link, destination), f"Refusing a changed or missing link at {link}")
         else:
             check(not os.path.lexists(link), f"Refusing to overwrite {link}")
 
@@ -129,15 +134,44 @@ def prepare(temp, workspace, command, source):
     return stage
 
 
+def rename_atomic(source, target, *, exchange=False):
+    libc = ctypes.CDLL(None, use_errno=True)
+    at_fdcwd, noreplace, swap = -100, 1, 2
+    if libc.renameat2(at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(target),
+                      swap if exchange else noreplace):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
+
+
 def publish(stage, target, upgrade):
     # On Linux, exchange complete directories in a single rename. Existing
     # commands and menu entries keep pointing at the same path throughout.
-    libc = ctypes.CDLL(None, use_errno=True)
-    at_fdcwd, noreplace, exchange = -100, 1, 2
-    if libc.renameat2(at_fdcwd, os.fsencode(stage), at_fdcwd, os.fsencode(target),
-                      exchange if upgrade else noreplace):
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), target)
+    rename_atomic(stage, target, exchange=upgrade)
+
+
+def remove_link(link, destination):
+    # Move the public entry before checking what we are about to delete.
+    # HOME and XDG_DATA_HOME can be on different filesystems.
+    holding = Path(tempfile.mkdtemp(prefix=".bloodos-link-", dir=link.parent))
+    held = holding / link.name
+    try:
+        link.rename(held)
+        try:
+            check(matches_link(held, destination), f"Refusing a changed or missing link at {link}")
+            held.unlink()
+        except BaseException as error:
+            try:
+                rename_atomic(held, link)
+            except OSError as restore:
+                raise SystemExit(f"{error}\nCould not restore {link}. Preserved at {held}") from restore
+            raise
+    finally:
+        # Never recursively clean up a directory that may contain user data.
+        try:
+            holding.rmdir()
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY:
+                print(f"Could not remove {holding}. {error}", file=sys.stderr)
 
 
 def main():
@@ -189,7 +223,7 @@ def main():
         try:
             for link, destination in links.items():
                 if args.uninstall:
-                    link.unlink()
+                    remove_link(link, destination)
                 elif not exists:
                     link.symlink_to(destination)
                 else:
@@ -206,10 +240,13 @@ def main():
             if isinstance(error, OSError):
                 cleanup = True  # the filesystem rejected the rename
             for link in reversed(changed):
-                if args.uninstall and not os.path.lexists(link):
-                    link.symlink_to(links[link])
-                elif not args.uninstall and link.is_symlink() and link.readlink() == links[link]:
-                    link.unlink()
+                try:
+                    if args.uninstall:
+                        link.symlink_to(links[link])
+                    else:
+                        remove_link(link, links[link])
+                except (OSError, SystemExit) as conflict:
+                    print(f"Could not roll back {link}. {conflict}", file=sys.stderr)
             raise
         if exists:
             retired = temp / "removed" if args.uninstall else stage

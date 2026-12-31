@@ -62,6 +62,10 @@ scripts/uninstall-linux
 
 Removal leaves checkouts, recovery files and host services intact. If you have added files to the installation or changed its links, removal stops so you can inspect them first. If a change arrives during the final directory swap, the installer preserves the old directory and prints its path.
 
+During removal or cleanup after a failed first install, the installer moves each launcher link into a private `.bloodos-link-*` directory beside it. It deletes the link only if its target text exactly matches the installed path. If it finds an unexpected entry, it tries to put it back without overwriting anything. If that fails, it prints the preserved entry's path.
+
+An interruption can leave an entry in the private directory. Once the installer has stopped, inspect both locations and save any files you need elsewhere before retrying.
+
 ## Launch from the archive
 
 Extract in a fresh directory, keep the files together and substitute the absolute path of a trusted project.

@@ -202,6 +202,62 @@ main()
     run(sys.executable, "-I", "-c", code, installer, "--workspace", other, reject="exchange unavailable")
 
 
+def late_launcher_change(case, reject):
+    # Replace the menu entry at the first operation that would remove it,
+    # after any public-path checks. A second writer can also race restoration.
+    code = """
+import os, runpy, sys
+from pathlib import Path
+del sys.argv[0]
+entry = Path(sys.argv.pop(1))
+case = sys.argv.pop(1)
+main = runpy.run_path(sys.argv[0])["main"]
+def refuse(*args):
+    raise OSError("exchange unavailable")
+if case == "rollback":
+    main.__globals__["publish"] = refuse
+def race(operation):
+    def wrapped(path, *args, **kwargs):
+        if path != entry:
+            return operation(path, *args, **kwargs)
+        assert entry.is_symlink()
+        incoming = entry.with_suffix(".incoming")
+        if case == "symlink":
+            os.symlink(os.readlink(entry) + "/.", incoming)
+        else:
+            incoming.write_text("keep")
+        incoming.replace(entry)
+        result = operation(path, *args, **kwargs)
+        if case == "collision":
+            entry.write_text("newer")
+        return result
+    return wrapped
+Path.rename = race(Path.rename)
+Path.unlink = race(Path.unlink)
+main()
+"""
+    rollback = case == "rollback"
+    args = ["--workspace", other] if rollback else ["--uninstall"]
+    output = run(sys.executable, "-I", "-c", code, installer, entry, case, *args, reject=reject)
+    if case == "collision":
+        held, = entry.parent.glob(f".bloodos-link-*/{entry.name}")
+        assert held.read_text() == "keep" and str(held) in output
+        assert entry.read_text() == "newer"
+    elif case == "symlink":
+        assert os.readlink(entry) == str(app / "bloodos.desktop") + "/."
+    else:
+        assert entry.read_text() == "keep"
+        assert not any(entry.parent.glob(".bloodos-link-*"))
+    entry.unlink()
+    if rollback:
+        assert not app.exists() and not any(os.path.lexists(path) for path in paths)
+    else:
+        assert os.readlink(command) == str(app / "command")
+        assert os.readlink(icon) == str(app / "bloodos.svg")
+        assert command.exists() and icon.exists()
+        entry.symlink_to(app / "bloodos.desktop")
+
+
 def late_change(when):
     # A writer can race the slow local verification or the rename itself.
     code = """
@@ -241,6 +297,7 @@ print("ok    preserved existing command, dangling link and foreign app directory
 
 fail_before_rename()
 assert not app.exists() and not any(os.path.lexists(path) for path in paths)
+late_launcher_change("rollback", "exchange unavailable")
 relocated = lab / "local release %u & ☕.tar.gz"
 shutil.copyfile("out/dist/bloodos-linux-x86_64.tar.gz", relocated)
 run(installer, "--archive", relocated, "--workspace", project)
@@ -353,7 +410,17 @@ entry.write_text("foreign")
 run(uninstaller, reject="changed or missing link")
 assert entry.read_text() == "foreign" and command.exists()
 entry.unlink()
+# A trailing /. changes a file link even though pathlib drops it.
+changed = str(app / "bloodos.desktop") + "/."
+os.symlink(changed, entry)
+run(installer, "--workspace", other, reject="changed or missing link")
+assert os.readlink(entry) == changed
+entry.unlink()
 entry.symlink_to(app / "bloodos.desktop")
+late_launcher_change("uninstall", "changed or missing link")
+late_launcher_change("symlink", "changed or missing link")
+late_launcher_change("collision", "Preserved at")
+print("ok    preserved late launcher replacements during rollback and uninstall")
 marker = lab / "state/bloodos/device/preserve"
 marker.parent.mkdir(parents=True, exist_ok=True)
 marker.write_text("unsaved")
