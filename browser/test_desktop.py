@@ -69,8 +69,35 @@ def wait(label, condition, timeout=9):
     raise AssertionError(f"Timed out waiting for {label}")
 
 
+def x_result(*args):
+    return sp.run(["xdotool", *map(str, args)], capture_output=True, text=True, timeout=4)
+
+
 def x(*args):
-    return sp.run(["xdotool", *map(str, args)], capture_output=True, timeout=4).stdout.decode().strip()
+    return x_result(*args).stdout.strip()
+
+
+def desktop_window(app):
+    observed = {}
+
+    def mapped():
+        if app.poll() is not None:
+            raise AssertionError(f"BloodOS exited before mapping with status {app.returncode}")
+        # Inspect ownership separately so a missing PID or a different
+        # desktop with the same title is distinguishable from no window.
+        search = x_result("search", "--onlyvisible", "--name", "^BloodOS$")
+        if search.stderr.strip():
+            observed["search"] = search.stderr.strip()
+        for w in search.stdout.splitlines():
+            owner = x_result("getwindowpid", w)
+            observed[w] = owner.stdout.strip() or owner.stderr.strip() or "unknown"
+            if owner.returncode == 0 and owner.stdout.strip() == str(app.pid):
+                return w
+
+    try:
+        return wait(f"visible BloodOS window for PID {app.pid}", mapped, timeout=20)
+    except AssertionError as error:
+        raise AssertionError(f"{error}. Observed windows and owners: {observed}") from error
 
 
 def key(chord):
@@ -211,8 +238,7 @@ def scenario(folder, binary, decoy, first, second, local=False):
         del env["BLOODOS_SSH"], env["BLOODOS_FORWARD_PORT"]
     app = sp.Popen([binary, "--workspace", "/fixture"], cwd=folder, env=env)
     try:
-        w = wait("BloodOS", lambda: x("search", "--onlyvisible", "--all", "--pid", app.pid,
-                                       "--name", "^BloodOS$"))
+        w = desktop_window(app)
 
         def connected():
             info = sp.check_output(["xwininfo", "-id", w], text=True, timeout=4)
@@ -257,7 +283,7 @@ def scenario(folder, binary, decoy, first, second, local=False):
                     tabs = saved["tabs"]
                     observed = [tab["app"] for tab in tabs]
                     return (observed == expected and saved["windows"][0]["active"] == tabs[-1]["id"]
-                            and x("getactivewindow") == w)
+                            and x("getactivewindow") == w and x("getwindowfocus", "-f") == w)
 
             try:
                 wait(f"active {expected[-1]} tab", selected)
@@ -361,7 +387,13 @@ def run(binary):
             servers.append(server)
         wm = sp.Popen(["openbox", "--sm-disable"], env=dict(os.environ, HOME=str(folder)))
         try:
-            time.sleep(.4)
+            def wm_ready():
+                if wm.poll() is not None:
+                    raise AssertionError(f"Openbox exited during startup with status {wm.returncode}")
+                # get_desktop can print 0 even before a window manager is ready.
+                return x_result("get_desktop").returncode == 0
+
+            wait("Openbox desktop", wm_ready)
             scenario(folder, binary, *servers, local=True)
             servers[1].requests.clear()
             scenario(folder, binary, *servers)
