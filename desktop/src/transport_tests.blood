@@ -283,19 +283,47 @@ test "a slow failed restore and retry never discard the draft or synthesize an e
     let cmds = ui.Cmds.new<Msg>()
     a.attach(id)
     update(mut a, .Editor { id, msg: .Reload }, mut cmds)
-    update(mut a, .Editor { id, msg: .Discard }, mut cmds)
+    update(mut a, .Editor { id, msg: .Discard(desktop.editor.reload_prompt(a.files[0].buffer)) }, mut cmds)
     assert a.out.len() == 1 && a.files[0].refreshing && desktop.editor.text(a.files[0].buffer) == "local"
     a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", ok: false, error: "File missing" }))
-    update(mut a, .Editor { id, msg: .Discard }, mut cmds)
+    update(mut a, .Editor { id, msg: .Discard(desktop.editor.reload_prompt(a.files[0].buffer)) }, mut cmds)
     assert !a.can_write(id) && desktop.editor.text(a.files[0].buffer) == "local"
     update(mut a, .Editor { id, msg: .Retry }, mut cmds)
     assert a.out.len() == 2 && a.out[1].contains("file.read")
     refreshed(mut a, "host text", "r1")
     assert desktop.editor.text(a.files[0].buffer) == "local" && desktop.editor.can_save(a.files[0].buffer)
     update(mut a, .Editor { id, msg: .Reload }, mut cmds)
-    update(mut a, .Editor { id, msg: .Discard }, mut cmds)
+    update(mut a, .Editor { id, msg: .Discard(desktop.editor.reload_prompt(a.files[0].buffer)) }, mut cmds)
     refreshed(mut a, "host text", "r1")
     assert desktop.editor.text(a.files[0].buffer) == "host text" && !a.files[0].buffer.dirty
+}
+
+test "a repeated reload decision and delayed read both preserve a newer draft" {
+    for failed in [false, true] {
+        let a = relay_fixture()
+        a.read_path("hello")
+        refreshed(mut a, "world", "r1")
+        let id = a.files[0].id
+        let cmds = ui.Cmds.new<Msg>()
+        a.accept_paste(id, false, "old ")
+        update(mut a, .Editor { id, msg: .Reload }, mut cmds)
+        let prompt = desktop.editor.reload_prompt(a.files[0].buffer)
+        update(mut a, .Editor { id, msg: .Discard(prompt) }, mut cmds)
+        assert a.files[0].refreshing && !a.sessions.rows[0].dirty && desktop.editor.text(a.files[0].buffer) == "world"
+        a.accept_paste(id, false, "new ")
+        update(mut a, .Editor { id, msg: .Reload }, mut cmds)
+        update(mut a, .Editor { id, msg: .Discard(prompt) }, mut cmds)
+        assert a.out.len() == 2 && a.pending.len() == 1
+        if failed {
+            a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", ok: false, error: "File missing" }))
+            assert a.files[0].unavailable
+        } else {
+            refreshed(mut a, "external", "r2")
+            assert !desktop.editor.can_save(a.files[0].buffer)
+        }
+        assert a.files[0].id == id && a.sessions.rows[0].dirty && a.files[0].buffer.dirty
+        assert desktop.editor.text(a.files[0].buffer) == "new world"
+    }
 }
 
 test "terminal subscription loss cancels pending paste and blocks input without ending the shell" {

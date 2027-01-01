@@ -178,7 +178,7 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
     if r.op == "file.read" && a.file(view) is .Some(i) {
         if a.files[i].refreshing { return }
         a.files[i].refreshing = true
-        desktop.editor.revoke(mut a.files[i].buffer)
+        desktop.editor.begin_refresh(mut a.files[i].buffer)
     }
     if r.op == "chat.stop" || r.op == "chat.approve" {
         let i = a.chat(view) ?? return

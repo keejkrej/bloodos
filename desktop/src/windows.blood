@@ -344,6 +344,7 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
     if p.id == 0 || p.workspace != a.workspace { return }
     let passive = r.msg is .Terminal { msg: .Tick(_), .. }
     if r.msg is .DecideClose { .. } && id != a.window { return }
+    if r.msg is .Editor { id: file, msg } && !a.accepts_reload(id, file, msg) { return }
     let sub = ui.Cmds.new<Msg>()
     if !passive && a.window != id && a.modal != .None {
         // A popup belongs to the window where it was created. Leaving the

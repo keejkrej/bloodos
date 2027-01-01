@@ -178,11 +178,60 @@ test "Reload requires explicit discard and retains the last verified disk versio
     paste(mut b, "new ")
     conflict(mut b, "changed", "b")
     assert on(mut b, .Reload, mut cmds) is .None && b.confirm
-    assert on(mut b, .Cancel, mut cmds) is .None && !b.confirm
+    assert on(mut b, .Cancel(reload_prompt(b)), mut cmds) is .None && !b.confirm
     assert text(b) == "new saved"
     assert on(mut b, .Reload, mut cmds) is .None && b.confirm
-    assert on(mut b, .Discard, mut cmds) is .Reload && !b.dirty
+    assert on(mut b, .Discard(reload_prompt(b)), mut cmds) is .Reload && !b.dirty
     assert text(b) == "changed" && b.revision == "b"
+}
+
+test "Undo and Redo restoring the prompted text still invalidate delayed reload decisions" {
+    let b = open("main", "saved", "a")
+    let cmds = ui.Cmds.new<Msg>()
+    paste(mut b, "new ")
+    let _ = on(mut b, .Reload, mut cmds)
+    let late = Msg.Discard(reload_prompt(b))
+    insert(mut b, "later ")
+    change(mut b, .Undo)
+    assert b.dirty && text(b) == "new saved" && !b.confirm
+    let _ = on(mut b, .Reload, mut cmds)
+    assert on(mut b, move late, mut cmds) is .None && b.confirm
+    change(mut b, .Redo)
+    assert b.dirty && text(b) == "new later saved" && !b.confirm
+}
+
+test "reload decisions cannot cross Cancel, Save, conflict review or a new document" {
+    let b = open("main", "saved", "a")
+    let cmds = ui.Cmds.new<Msg>()
+    paste(mut b, "new ")
+    let _ = on(mut b, .Reload, mut cmds)
+    let first = reload_prompt(b)
+    let mods = ui.Mods { ctrl: true }
+    let _ = key_press(mut b, .Char { ch: 'a' }, mods)
+    let .Cut(cut) = key_press(mut b, .Char { ch: 'x' }, mods) else { assert false; return }
+    assert !finish_cut(mut b, cut, true) && b.confirm && text(b) == "new saved"
+    assert on(mut b, .Cancel(first), mut cmds) is .None && !b.confirm
+    let _ = on(mut b, .Reload, mut cmds)
+    assert on(mut b, .Cancel(first), mut cmds) is .None && b.confirm
+    assert on(mut b, .Discard(first), mut cmds) is .None && b.confirm
+    let save = reload_prompt(b)
+    assert begin_save(mut b) && !b.confirm
+    save_failed(mut b)
+    assert on(mut b, .Discard(save), mut cmds) is .None && b.dirty
+    conflict(mut b, "outside", "b")
+    let _ = on(mut b, .Compare, mut cmds)
+    let _ = on(mut b, .Reload, mut cmds)
+    let _ = on(mut b, .KeepDraft, mut cmds)
+    let _ = on(mut b, .Compare, mut cmds)
+    assert b.confirm && b.compare && b.disk is .Some(_) && b.revision == "a"
+    assert on(mut b, .Cancel(reload_prompt(b)), mut cmds) is .None && !b.confirm && b.compare
+    let _ = on(mut b, .Reload, mut cmds)
+    assert on(mut b, .Discard(reload_prompt(b)), mut cmds) is .Reload && !b.dirty
+    refresh(mut b, "updated", "c", false)
+    paste(mut b, "new ")
+    let _ = on(mut b, .Reload, mut cmds)
+    assert on(mut b, .Discard(first), mut cmds) is .None && b.confirm && b.dirty
+    assert text(b) == "new updated"
 }
 
 test "Visual columns and pointer hit testing agree on two-column tab stops and Unicode" {
@@ -275,13 +324,13 @@ test "a recovering draft cannot reload from an empty placeholder base" {
     let b = recover("main", "a", true, "local edit", ui.FieldSelection {})
     let cmds = ui.Cmds.new<Msg>()
     assert on(mut b, .Reload, mut cmds) is .None && !b.confirm
-    assert on(mut b, .Discard, mut cmds) is .None && b.recovering && b.dirty
+    assert on(mut b, .Discard(reload_prompt(b)), mut cmds) is .None && b.recovering && b.dirty
     assert text(b) == "local edit" && !can_save(b)
     assert on(mut b, .Retry, mut cmds) is .Reload && b.recovering && text(b) == "local edit"
     assert refresh_recovery(mut b, "actual contents", "a", false)
     assert can_save(b) && b.base == "actual contents" && text(b) == "local edit"
     assert on(mut b, .Reload, mut cmds) is .None && b.confirm
-    assert on(mut b, .Discard, mut cmds) is .Reload && text(b) == "actual contents" && !b.dirty
+    assert on(mut b, .Discard(reload_prompt(b)), mut cmds) is .Reload && text(b) == "actual contents" && !b.dirty
 }
 
 test "discarding a recovered conflict uses disk contents even when the file reverts" {
@@ -290,7 +339,7 @@ test "discarding a recovered conflict uses disk contents even when the file reve
     assert refresh_recovery(mut b, "outside", "b", false)
     assert b.disk is .Some(_) && b.dirty && !can_save(b)
     assert on(mut b, .Reload, mut cmds) is .None && b.confirm
-    assert on(mut b, .Discard, mut cmds) is .Reload && !b.dirty
+    assert on(mut b, .Discard(reload_prompt(b)), mut cmds) is .Reload && !b.dirty
     assert text(b) == "outside" && b.revision == "b" && !can_save(b)
     refresh(mut b, "original", "a", false)
     assert !b.dirty && b.revision == "a" && text(b) == "original"

@@ -261,6 +261,22 @@ fn pane_input_id(a: App, id: u64, p: Layout) -> ui.Id {
     pane.child("column").child("composer").child("dock").child("draft")
 }
 
+// Check the source before routing can activate another window, dismiss a
+// modal, select a hidden editor or schedule its recovery checkpoint.
+fn App.accepts_reload(a: App, win: u64, id: u64, msg: desktop.editor.Msg) -> bool {
+    match msg {
+        .Reload | .Retry | .Discard(_) | .Cancel(_) | .Compare | .KeepDraft => {}
+        _ => return true
+    }
+    let i = a.file(id) ?? return false
+    if a.modal_visible(win) || a.window_of(id) != win || a.placement_in(id, a.profile(win)) is .None { return false }
+    if !desktop.editor.reload_current(a.files[i].buffer, msg) { return false }
+    if msg is .Compare { return true }
+    let access = a.file_access(a.files[i])
+    if msg is .Retry { return access == "Unavailable" && !a.files[i].refreshing }
+    access == "" || (access == "Read only" && !(msg is .KeepDraft))
+}
+
 fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match msg {
         .Size { w, h, scale } => a.window_changed(a.window, w, h, scale)
@@ -427,8 +443,9 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Revoke(id) => control_close(mut a, id)
         .Fullscreen(id) => { a.visit(id); a.act(.Full, mut cmds) }
         .Editor { id, msg } => {
+            if !a.accepts_reload(a.window, id, msg) { return }
             let i = a.file(id) ?? return
-            if msg is .Discard { a.checkpoint_now() }
+            if msg is .Discard(_) { a.checkpoint_now() }
             if desktop.editor.wants_focus(msg) { desktop.sessions.select(mut a.sessions, id) }
             let sub = ui.Cmds.new<desktop.editor.Msg>()
             let action = desktop.editor.on(mut a.files[i].buffer, move msg, mut sub)

@@ -145,10 +145,12 @@ pub fn draw_in(b: Buffer, mut v: ui.View<Msg>, dark: bool, width: f32, height: f
     v.col("editor", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(p.canvas), clip_children: true }) }) { mut v =>
         file_bar(b, mut v, p, width, root, access)
         if b.confirm {
-            v.row("confirm", panel) { mut v =>
+            let prompt = reload_prompt(b)
+            // A press on an old button must not release on a new one.
+            v.row("confirm-${prompt.serial}", panel) { mut v =>
                 v.text_box("note", "Discard unsaved changes?", .Fill, .Hug, label)
-                button(mut v, p, "cancel", "Keep draft", 86.0, .Cancel, false)
-                button(mut v, p, "discard", "Discard", 70.0, .Discard, false)
+                button(mut v, p, "cancel", "Keep draft", 86.0, .Cancel(prompt), false)
+                button(mut v, p, "discard", "Discard", 70.0, .Discard(prompt), false)
             }
         } else if b.disk is .Some(_) {
             v.row("conflict", panel) { mut v =>

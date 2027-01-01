@@ -27,6 +27,25 @@ pub fn finish_cut(mut b: Buffer, cut: Cut, copied: bool) -> bool {
     true
 }
 
+@derive(Copy, Eq)
+pub struct ReloadPrompt { priv serial: u64, priv edit: u64 }
+
+// Document revisions restart when a read replaces the buffer. Keep the
+// prompt serial for the whole editor session, including after a discard.
+pub fn reload_prompt(b: Buffer) -> ReloadPrompt {
+    ReloadPrompt { serial: b.reload_serial, edit: edit_version(b) }
+}
+
+pub fn reload_current(b: Buffer, msg: Msg) -> bool {
+    match msg {
+        .Discard(prompt) | .Cancel(prompt) => b.confirm && b.dirty && can_reload(b) && prompt == reload_prompt(b)
+        .Reload => can_reload(b)
+        .Compare => !b.confirm && b.disk is .Some(_)
+        .KeepDraft => !b.confirm && b.compare && b.disk is .Some(_)
+        _ => true
+    }
+}
+
 pub enum Msg {
     Input { event: ui.InputEvent, root: ui.Id, cell: f32 }
     ShowFind { root: ui.Id }
@@ -37,8 +56,8 @@ pub enum Msg {
     Save
     Reload
     Retry
-    Discard
-    Cancel
+    Discard(ReloadPrompt)
+    Cancel(ReloadPrompt)
     Compare
     KeepDraft
     TakeOver
@@ -77,6 +96,7 @@ fn route(b: Buffer, move e: ui.InputEvent, root: ui.Id, cell: f32) -> ui.Reply<M
 }
 
 pub fn on(mut b: Buffer, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Action {
+    if !reload_current(b, msg) { return .None }
     match msg {
         .Input { event, root, cell } => return input(mut b, event, root, cell, mut cmds)
         .QueryFocus(focused) => {
@@ -113,21 +133,24 @@ pub fn on(mut b: Buffer, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Action {
         }
         .Save => if begin_save(mut b) { return .Save }
         .Retry if b.pending is .None => return .Reload
-        .Reload if can_reload(b) => {
-            if b.dirty { b.confirm = true } else { return .Reload }
+        .Reload => {
+            if !b.dirty { return .Reload }
+            b.reload_serial += 1
+            b.confirm = true
         }
-        .Discard if b.confirm && can_reload(b) => {
+        .Discard(_) => {
             // A recovered conflict has no original base text. Its verified
             // disk snapshot is the only revision we can display until the
             // next read. Never pair a placeholder with a real revision.
             let clean = if b.disk is .Some(disk) { open(b.path, disk.value, disk.revision) }
                 else { open(b.path, b.base, b.revision) }
+            clean.reload_serial = b.reload_serial
             b = move clean
             return .Reload
         }
-        .Cancel => b.confirm = false
+        .Cancel(_) => b.confirm = false
         .KeepDraft => keep_draft(mut b)
-        .Compare if b.disk is .Some(_) => {
+        .Compare => {
             b.compare = !b.compare
             b.first = 0
             b.left = 0

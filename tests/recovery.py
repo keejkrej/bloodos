@@ -217,6 +217,53 @@ def check_private_launch(log, path, blank):
     assert path.read_bytes() == previous
 
 
+def reload_confirmation(w, path):
+    def editor():
+        return next(t for t in snapshot(path) if t["path"] == ui.SOURCE.name)
+
+    def click(x, y):
+        ui.x("mousemove", "--window", w, x, y, "click", 1)
+
+    # Look for Discard text over empty space on the first line. Its background
+    # changes when focus moves between the button and the code pane.
+    button = (1115, 106, 1180, 132)
+
+    def visible(image):
+        return image.crop(button).getextrema()[0][1] > 170
+
+    click(654, 113)
+    ui.key("ctrl+a")
+    ui.type_text("First draft")
+    ui.wait("first draft", lambda: editor()["draft"] == "First draft")
+    click(1104, 78)  # Reload
+    ui.wait("discard prompt", lambda: visible(ui.screen(w)))
+    ui.evidence(w, "08-reload")
+    click(654, 150)  # Refocus the editor below the prompt.
+    ui.key("ctrl+a")
+    newer = "New unsaved edit"
+    ui.type_text(newer)
+    ui.wait("newer draft", lambda: editor()["draft"] == newer)
+    assert editor()["anchor"] == len(newer)
+    stale = visible(ui.evidence(w, "08-newer-draft"))
+    click(1150, 118)  # Former Discard position
+    click(654, 113)
+    copy_all(newer)
+    assert not stale, "Stale Discard button still visible"
+    ui.wait("retained draft selection", lambda: editor()["anchor"] == 0)
+    saved = editor()
+    assert saved["dirty"] and saved["draft"] == newer and saved["caret"] == len(newer)
+    assert ui.SOURCE.read_text() == CONFLICT
+
+    click(1104, 78)
+    ui.wait("fresh discard prompt", lambda: visible(ui.screen(w)))
+    click(1150, 118)
+    ui.wait("confirmed discard", lambda: not editor()["dirty"])
+    assert editor()["draft"] == ""
+    click(654, 113)
+    copy_all(CONFLICT)
+    assert ui.SOURCE.read_text() == CONFLICT
+
+
 def restore(log, path):
     ui.SOURCE.write_text(EXTERNAL)
     with launch(log) as (app, w):
@@ -253,6 +300,7 @@ def restore(log, path):
         ui.wait("explicit conflict resolution", lambda: ui.SOURCE.read_text() == CONFLICT)
         assert checkpoint("saved text removed from checkpoint", lambda tabs:
                           draft(tabs, FOLLOWUP) and not draft(tabs, CONFLICT) and not draft(tabs, EDITOR)) == path
+        reload_confirmation(w, path)
 
         terminal = next(t for t in snapshot(path) if t["app"] == "terminal")
         ui.command(f"Terminal {terminal['id']}")

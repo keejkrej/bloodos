@@ -347,6 +347,62 @@ test "a delayed discard cannot close an edited or reopened prompt" {
     }
 }
 
+test "a drawn reload decision cannot discard later edits or answer a replacement prompt" {
+    for mode in ["edit", "reopen", "held"] {
+        let a = recovery_fixture()
+        let id = draft_file(mut a, "notes.txt", "first")
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut a, .Editor { id, msg: .Reload }, mut cmds)
+        let scene = ui.Scene.open<Routed>(1024, a.width, a.height)
+        let _ = scene.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, prompt_view)
+        let pane = ui.key("window").child("root").child("desktop").child("body").child("pane-$id")
+        let button = pane.child("file").child("editor").child("confirm-1").child("discard")
+        let .Some(box) = scene.rect_of(button) else { assert false; return }
+        if mode != "held" { a.accept_paste(id, false, " later") }
+        if mode == "reopen" { update(mut a, .Editor { id, msg: .Reload }, mut cmds) }
+        a.recovery.writable = true
+        scene.input_with(mut a, .Down { x: box.x + 10.0, y: box.y + 10.0 }, prompt_view, prompt_route)
+        if mode == "held" {
+            a.accept_paste(id, false, " later")
+            update(mut a, .Editor { id, msg: .Reload }, mut cmds)
+            let _ = scene.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, prompt_view)
+        }
+        scene.input_with(mut a, .Up { x: box.x + 10.0, y: box.y + 10.0 }, prompt_view, prompt_route)
+        assert desktop.editor.text(a.files[0].buffer) == "first later" && a.sessions.rows[0].dirty
+        assert a.out.is_empty() && a.recovery.due == 0
+        let .Some(snapshot) = a.snapshot() else { assert false; return }
+        assert std.json.encode(snapshot).contains("first later")
+    }
+}
+
+test "a reload decision must come from the visible editor in its owning window" {
+    let a = recovery_fixture()
+    let file = draft_file(mut a, "notes.txt", "first")
+    let cmds = ui.Cmds.new<Routed>()
+    route(mut a, Routed { id: 1, msg: .Editor { id: file, msg: .Reload } }, mut cmds)
+    let prompt = desktop.editor.reload_prompt(a.files[0].buffer)
+    a.start(.Chat)
+    let chat = a.sessions.active
+    a.recovery.writable = true
+    route(mut a, Routed { id: 1, msg: .Editor { id: file, msg: .Discard(prompt) } }, mut cmds)
+    assert a.sessions.active == chat && a.recovery.due == 0 && a.out.is_empty()
+    a.move_window(file, 0)
+    a.show(.Commands)
+    for win in [1u64, 2] {
+        route(mut a, Routed { id: win, msg: .Editor { id: file, msg: .Discard(prompt) } }, mut cmds)
+        assert a.window == 2 && a.modal == .Commands && a.recovery.due == 0 && a.out.is_empty()
+    }
+    a.modal = .None
+    a.move_window(chat, 2)
+    desktop.sessions.tile(mut a.sessions, file, false)
+    a.visit(chat)
+    assert layout(a).second.id == file && a.sessions.active == chat
+    route(mut a, Routed { id: 2, msg: .Editor { id: file, msg: .Discard(prompt) } }, mut cmds)
+    assert a.sessions.active == file && a.recovery.due == 1 && a.out.len() == 1
+    let .Some(row) = desktop.sessions.row_index(a.sessions, file) else { assert false; return }
+    assert a.files[0].id == file && !a.files[0].buffer.dirty && !a.sessions.rows[row].dirty
+}
+
 test "dirty prompt uses the actual path and preserves the end of long Unicode names" {
     let a = recovery_fixture()
     let file = draft_file(mut a, "one/notes.txt", "first")

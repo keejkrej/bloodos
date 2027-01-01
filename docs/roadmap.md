@@ -53,6 +53,8 @@ The same desktop reconnected read-only, then regained write access. An active Br
 
 On private X11, build `9448fe54` passed eight BloodEdit [clipboard sequences](../desktop/src/clipboard.blood) with and without a pause between shortcuts. After Ctrl+V, Ctrl+A selected the updated draft, Ctrl+S saved the pasted text and Ctrl+W prompted before closing. Both detached editors kept their own drafts. Arrow and deletion keys at either end of empty and edited files no longer crashed the desktop.
 
+Editing a draft dismisses BloodEdit’s [Reload prompt](../tests/recovery.py). On private X11, typing, pasting, undoing or pressing Backspace was followed by a click at the original **Discard** position, with and without a pause. Build `c6379ef1` lost the updated draft in all eight cases. Build `e41a90ca` preserved all eight drafts in the editor and checkpoint and left the file untouched. Choosing **Discard** in a fresh prompt loaded the latest changes from disk.
+
 Terminal binds each paste to its original window, session and stream. [Losing the stream](../desktop/src/transport_tests.blood) discards pending input without replay. In five local checks the terminal test reader received plain text before a queued Return.
 
 Twelve confirmation checks covered local multiline text, local tabs and plain text over simulated SSH. The reader received no bytes before approval or when canceling with a queued Escape, Return on the focused **Cancel** button or a click on **Cancel**. After the clipboard changed, clicking **Paste** sent only the original text and discarded the queued Return. The next keystrokes arrived exactly once without refocusing the terminal.

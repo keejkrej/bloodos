@@ -17,6 +17,7 @@ pub struct Buffer {
     priv disk: Option<Snapshot> = .None
     priv compare: bool = false
     priv confirm: bool = false
+    priv reload_serial: u64 = 0
     priv lines: Vec<u64>
     priv anchor: u64 = 0
     priv caret: u64 = 0
@@ -53,6 +54,7 @@ pub fn can_save(b: Buffer) -> bool {
 
 pub fn begin_save(mut b: Buffer) -> bool {
     if !can_save(b) { return false }
+    b.confirm = false
     b.pending = .Some(b.value.clone())
     true
 }
@@ -83,13 +85,20 @@ fn can_reload(b: Buffer) -> bool {
 /// The service may already have written the submitted snapshot. Preserve the
 /// user's latest text until a full read tells us which version is on disk.
 pub fn interrupted(mut b: Buffer) {
+    b.confirm = false
     if b.pending is .Some(_) {
         b.uncertain = std.mem.replace(mut b.pending, .None)
         b.dirty = true
     }
 }
 
+pub fn begin_refresh(mut b: Buffer) {
+    b.confirm = false
+    revoke(mut b)
+}
+
 pub fn refresh(mut b: Buffer, value: str, revision: str, truncated: bool) {
+    b.confirm = false
     if b.dirty || b.disk is .Some(_) || b.uncertain is .Some(_) {
         if truncated { return }
         let prior = std.mem.replace(mut b.uncertain, .None)
@@ -103,6 +112,7 @@ pub fn refresh(mut b: Buffer, value: str, revision: str, truncated: bool) {
     } else if b.revision != revision || b.truncated || truncated {
         let fresh = open(b.path, value, revision)
         fresh.truncated = truncated
+        fresh.reload_serial = b.reload_serial
         b = move fresh
     }
 }
@@ -120,6 +130,7 @@ fn keep_draft(mut b: Buffer) {
 }
 
 pub fn conflict(mut b: Buffer, text: str, revision: str) {
+    b.confirm = false
     revoke(mut b)
     b.pending = .None
     b.disk = .Some(Snapshot { value: text.clone(), revision: revision.clone(), lines: starts(text) })
@@ -199,6 +210,7 @@ fn change(mut b: Buffer, move edit: ui.doc.Edit) {
     if b.truncated || b.compare { return }
     let rev = b.doc.rev()
     let .Some(delta) = b.doc.apply(rev, edit) else { return }
+    b.confirm = false
     revoke(mut b)
     b.value = b.doc.to_str()
     b.lines = starts(b.value)
