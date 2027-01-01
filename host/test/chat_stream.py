@@ -13,6 +13,7 @@ HOME = Path.home()
 HISTORY = ("A previous line of the private transcript. " * 780)[:32768]
 CHUNKS = [f"Section {i}. " + ("Test the native chat stream. " * 72) + f"End {i}.\n" for i in range(16)]
 SUFFIX = "Declined. No command ran."
+PROMPT = "Stream a reply"
 DRAFT = "Keep this local draft"
 
 
@@ -34,11 +35,23 @@ def check_copy(w, text, y=642):
     ui.wait("exact reply in clipboard", copied)
 
 
+def saved_draft(text, *, selected=False):
+    def matches(tabs):
+        if not tabs:
+            return False
+        tab, = tabs
+        end = len(text.encode())
+        return (tab["started"] and tab["draft"] == text and tab["caret"] == end
+                and tab["anchor"] == (0 if selected else end))
+    recovery.checkpoint(f"draft with {len(text)} characters, selected={selected}", matches)
+
+
 def scenario(log):
     with recovery.launch(log) as (app, w):
         recovery.new_draft("Seed the thread")
         ui.key("Return")
         stage("seeded")
+        saved_draft("")  # An accepted, unedited draft should clear.
         recovery.close(app)
     with recovery.launch(log) as (app, w):
         stage("chat.attach")
@@ -47,15 +60,27 @@ def scenario(log):
         mode = (407, 729, 486, 747)
         idle = ui.screen(w).crop(mode)
         ui.x("mousemove", "--window", w, 400, 698, "click", 1)
-        ui.type_text("Stream a reply")
+        ui.type_text(PROMPT)
         ui.key("Return")
-        stage("chat.send")
+        stage("held-send")
         ui.wait("running status", lambda: ui.screen(w).crop(mode) != idle)
+        # Clear and retype the very same bytes while the real receipt is held.
+        recovery.copy_all(PROMPT)
+        saved_draft(PROMPT, selected=True)
+        ui.key("BackSpace")
+        saved_draft("")
+        ui.type_text(PROMPT)
+        saved_draft(PROMPT)
+        (HOME / "draft-ready").touch()
+        stage("chat.send")
+        stage(f"projected-{len(CHUNKS) - 2}")
+        # Reading the later answer proves the client consumed the receipt.
+        check_copy(w, "".join(CHUNKS[:-1]))
+        ui.x("mousemove", "--window", w, 400, 698, "click", 1)
+        recovery.copy_all(PROMPT)
+        saved_draft(PROMPT, selected=True)
         ui.type_text(DRAFT)
         recovery.copy_all(DRAFT)
-        (HOME / "draft-ready").touch()
-        stage(f"projected-{len(CHUNKS) - 2}")
-        check_copy(w, "".join(CHUNKS[:-1]))
         running = ui.screen(w).crop(mode)
         assert running != idle
         (HOME / "prefix-checked").touch()
@@ -90,6 +115,8 @@ def check_traffic():
     assert {r["session"] for r in calls + frames} == {json.loads(seed)["session"]}
     assert (HOME / "turns").read_text() == "tt" and (HOME / "decisions").read_text() == "d"
     assert [f["id"] for f in frames if f.get("ok")] == [r["id"] for r in calls]
+    sent = next(i for i, f in enumerate(frames) if f.get("id") == calls[1]["id"])
+    assert frames[sent]["op"] == "chat.send" and frames[sent + 1]["event"] == "chat.delta"
 
     states = [f for f in frames if f.get("event") == "chat.state"]
     initial, recovered, final = states[0], states[1], states[-1]
@@ -97,7 +124,7 @@ def check_traffic():
     assert recovered["status"] == "running" and len(recovered["approvals"]) == 1
     assert calls[3]["requestId"] == recovered["approvals"][0]["requestId"] and not calls[3]["allow"]
     assert final["status"] == "idle" and not final["approvals"]
-    prompt = ["Seed the thread", HISTORY, "Stream a reply"]
+    prompt = ["Seed the thread", HISTORY, PROMPT]
     assert [m["text"] for m in recovered["messages"]] == prompt + ["".join(CHUNKS)]
     assert [m["text"] for m in final["messages"]] == prompt + ["".join(CHUNKS) + SUFFIX]
 

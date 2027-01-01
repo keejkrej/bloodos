@@ -18,7 +18,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     if (JSON.parse(line).op.startsWith("chat.")) appendFileSync(file("requests"), line + "\n")
 })
 
-let late, seenHistory = false
+let receipt, late, seenHistory = false
 process.stdout.write = line => {
     const frame = JSON.parse(line)
     if (!(frame.event || frame.op).startsWith("chat.")) return send(line)
@@ -27,9 +27,20 @@ process.stdout.write = line => {
         if (seenHistory && frame.status === "idle") mark("seeded")
         return send(line)
     }
+    if (frame.op === "chat.send" && frame.ok) {
+        receipt = line
+        mark("held-send")
+        return true
+    }
     if (frame.event === "chat.delta") {
         const i = chunks.indexOf(frame.append || frame.messages.at(-1)?.text)
         if (i >= 0) {
+            // The provider waits for draft-ready before sending this chunk.
+            if (i === 0 && receipt) {
+                deliver(receipt)
+                receipt = undefined
+                mark("chat.send")
+            }
             mark("projected-" + i)
             if (i === 1) deliver(line) // Duplicate a real append.
             if (i === chunks.length - 1) {

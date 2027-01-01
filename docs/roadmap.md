@@ -77,7 +77,7 @@ In the [offline agent test](../host/test/agent.py), closing a detached window re
 
 The [offline chat test](../host/test/chat_stream.py) reopened a thread with a 32 KiB answer, repeated one update and delayed another until after an approval arrived. One fresh snapshot recovered the reply and pending approval. The draft survived, the final reply matched the provider text byte for byte and the provider received one denial. Repeat this [traffic measurement](performance.md#chat-stream-recovery) with a real provider and devbox.
 
-Next, delay a [`chat.send` acknowledgement](../desktop/src/transport.blood), clear the draft and retype the same prompt. Verify the new draft survives the reply. The client currently compares the text with the submitted prompt without checking the draft revision.
+A successful [`chat.send` acknowledgement](../desktop/src/transport.blood) clears only the submitted draft revision. In three private X11 runs, build `c6379ef1` cleared an unchanged prompt and kept an identical prompt retyped while the relay held the acknowledgement. The clipboard and checkpoint both confirmed the new draft after streaming began. [Native tests](../desktop/src/recovery_tests.blood) also preserved a selection through recovery and kept Redo available after Undo restored the submitted text.
 
 | Available in the preview | What to verify on a candidate |
 | --- | --- |

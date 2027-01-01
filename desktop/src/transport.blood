@@ -60,6 +60,7 @@ struct Reply {
 struct Pending {
     id: u64, view: u64, window: u64, op: str
     path: str = "", sent: str = "", jump: Option<SearchHit> = .None
+    draft_rev: Option<u64> = .None
     offered: Option<Approval> = .None
 }
 
@@ -162,12 +163,16 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
         a.warning = if a.read_only { "This workspace connection is read only." } else { "Wait for the workspace to refresh." }
         return
     }
+    let draft_rev: Option<u64> = .None
     if (r.op == "chat.attach" || r.op == "chat.send") && a.chat(view) is .Some(i) {
         r.chatDeltas = !a.chats[i].full_only
         if r.op == "chat.attach" {
             a.chats[i].refreshing = true
             a.chats[i].approvals = []
             a.chats[i].sequence = 0
+        } else if r.session == a.chats[i].key && r.text == a.chats[i].draft.value {
+            // Undo or retyping can restore the same bytes before the receipt.
+            draft_rev = .Some(a.chats[i].draft.rev)
         }
     }
     if r.op == "file.read" && a.file(view) is .Some(i) {
@@ -194,12 +199,11 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
     }
     if r.op != "terminal.input" && r.op != "terminal.resize" {
         let sent = match r.op {
-            "chat.send" => r.text.clone()
             "chat.approve" => r.requestId.clone()
             "file.write" => r.revision.clone()
             _ => ""
         }
-        a.pending.push(Pending { id: r.id, view, window: a.window, jump: move jump, op: r.op.clone(), path: r.path.clone(), sent })
+        a.pending.push(Pending { id: r.id, view, window: a.window, jump: move jump, op: r.op.clone(), path: r.path.clone(), sent, draft_rev })
     }
     a.out.push(std.json.encode(r))
 }
@@ -598,7 +602,7 @@ priv fn App.reply(mut a: App, r: Reply) {
         "chat.approve" => if a.chat(id) is .Some(i) { a.chats[i].answered.push(p.sent.clone()) }
         "chat.send" => if a.chat(id) is .Some(i) {
             a.chats[i].started = true
-            if a.chats[i].draft.value == p.sent { a.chats[i].draft.set("") }
+            if p.draft_rev == .Some(a.chats[i].draft.rev) { a.chats[i].draft.set("") }
             a.detach_idle(id)
         }
         "file.read" => {
