@@ -277,6 +277,16 @@ fn App.accepts_reload(a: App, win: u64, id: u64, msg: desktop.editor.Msg) -> boo
     access == "" || (access == "Read only" && !(msg is .KeepDraft))
 }
 
+fn App.sync_editor(mut a: App, i: u64, before: u64) {
+    let id = a.files[i].id
+    let dirty = a.files[i].buffer.dirty
+    desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+    // Quit covers every editor. A user can edit a previously saved file
+    // and Undo back to clean while a different file is still saving.
+    if a.recovery.quitting && desktop.editor.edit_version(a.files[i].buffer) != before
+        && a.files.any(|f| f.after_save == .Quit) { a.recovery.quitting = false }
+}
+
 fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match msg {
         .Size { w, h, scale } => a.window_changed(a.window, w, h, scale)
@@ -448,6 +458,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if msg is .Discard(_) { a.checkpoint_now() }
             if desktop.editor.wants_focus(msg) { desktop.sessions.select(mut a.sessions, id) }
             let sub = ui.Cmds.new<desktop.editor.Msg>()
+            let before = desktop.editor.edit_version(a.files[i].buffer)
             let action = desktop.editor.on(mut a.files[i].buffer, move msg, mut sub)
             let wrapped: Vec<ui.Effect<Msg>> = []
             while sub.pop() is .Some(e) {
@@ -455,8 +466,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             wrapped.reverse()
             for e in move wrapped { cmds.push(move e) }
-            let dirty = a.files[i].buffer.dirty
-            desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+            a.sync_editor(i, before)
             match move action {
                 .None => {}
                 .Save => a.write(id, .Stay)

@@ -41,12 +41,12 @@ fn App.cut_clip(mut a: App, handle: u64, id: u64, cut: desktop.editor.Cut) needs
         return
     }
     let copied = desktop.device.copy(handle, cut.data)
+    let before = desktop.editor.edit_version(a.files[i].buffer)
     if !desktop.editor.finish_cut(mut a.files[i].buffer, cut, copied) {
         a.warning = "Clipboard unavailable."
         return
     }
-    let dirty = a.files[i].buffer.dirty
-    desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+    a.sync_editor(i, before)
 }
 
 fn App.accept_paste(mut a: App, id: u64, terminal: bool, move text: str) {
@@ -58,9 +58,9 @@ fn App.accept_paste(mut a: App, id: u64, terminal: bool, move text: str) {
         // before any terminal input or confirmation is delivered.
         a.effects.push(.TerminalPaste(TerminalPaste { id, window: a.window, stream: a.terms[i].stream, text: move text }))
     } else if a.file(id) is .Some(i) {
+        let before = desktop.editor.edit_version(a.files[i].buffer)
         desktop.editor.paste(mut a.files[i].buffer, text)
-        let dirty = a.files[i].buffer.dirty
-        desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+        a.sync_editor(i, before)
     }
 }
 

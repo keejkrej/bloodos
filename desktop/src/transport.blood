@@ -175,6 +175,9 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
             draft_rev = .Some(a.chats[i].draft.rev)
         }
     }
+    if r.op == "file.write" && a.file(view) is .Some(i) {
+        draft_rev = .Some(desktop.editor.edit_version(a.files[i].buffer))
+    }
     if r.op == "file.read" && a.file(view) is .Some(i) {
         if a.files[i].refreshing { return }
         a.files[i].refreshing = true
@@ -621,13 +624,15 @@ priv fn App.reply(mut a: App, r: Reply) {
             desktop.editor.saved(mut a.files[i].buffer, r.revision)
             let dirty = a.files[i].buffer.dirty
             desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+            // Undo can leave the submitted bytes clean with newer Redo history.
+            let unchanged = !dirty && p.draft_rev == .Some(desktop.editor.edit_version(a.files[i].buffer))
             // Canceling a quit while the save was in flight must not turn
             // the completed save into a request to close this tab.
             let after = std.mem.replace(mut a.files[i].after_save, .Stay)
             if after == .Quit && a.recovery.quitting {
-                if dirty { a.recovery.quitting = false }
-                else { a.recovery.advance = true }
-            } else if !dirty && after == .Close {
+                if unchanged { a.recovery.advance = true }
+                else { a.recovery.quitting = false }
+            } else if unchanged && after == .Close {
                 let active = a.window
                 let focus = a.want_focus
                 let destination = a.window_of(id)

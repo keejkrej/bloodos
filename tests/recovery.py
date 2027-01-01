@@ -7,6 +7,7 @@ import signal
 import subprocess as sp
 import sys
 import time
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import desktop as ui
@@ -507,6 +508,67 @@ def quit_workspaces(log):
         assert app.wait(timeout=5) == 0
 
 
+def delayed_save(log, action):
+    project = ui.PROJECT.parent / f"save-{action}"
+    project.mkdir()
+    sp.run(["git", "init", "-q"], cwd=project, check=True)
+    file = project / "notes.txt"
+    file.write_text("Original")
+    saved = f"Save before {action}"
+    newer = saved + "x"
+    held = Path.home() / "held-save"
+    writes = Path.home() / "save-attempts"
+    relay = ui.ROOT / "host/test/delayed_save.mjs"
+
+    def save():
+        if action == "quit":
+            ui.command("quit bloodos")
+        else:
+            ui.key("ctrl+w")
+        ui.wait(f"save before {action}", lambda: primary(w))
+        ui.x("mousemove", "--window", w, 825, 221, "click", 1)
+
+    def retained(text):
+        # Quit can write a clean checkpoint immediately before exiting.
+        assert app.poll() is None, "A stale save receipt quit BloodOS"
+        tabs = snapshot(path)
+        assert tabs and tabs[0]["id"] == original["id"] and tabs[0]["open"], "A stale save receipt closed the editor"
+        return tabs[0]["dirty"] == bool(text) and tabs[0]["draft"] == text
+
+    with patch.dict(os.environ, BLOODOS_CLIENT=str(relay)), launch(log, project) as (app, w):
+        edit(file.name, saved)
+        path = checkpoint("initial edit", lambda tabs: draft(tabs, saved))
+        original, = snapshot(path)
+        save()
+        revision = ui.wait("held save receipt", lambda: held.exists() and held.read_text())
+        assert file.read_text() == saved and revision != original["revision"]
+        ui.wait("dismissed save prompt", lambda: not primary(w))
+        ui.key("ctrl+End")
+        ui.key("x")
+        ui.wait("edit during save", lambda: draft(snapshot(path), newer))
+        ui.key("ctrl+z")
+        ui.wait("undo during save", lambda: draft(snapshot(path), saved))
+        held.unlink()
+        ui.wait("clean editor after acknowledgement", lambda: retained(""))
+
+        ui.key("ctrl+shift+z")
+        ui.wait("redo after save", lambda: retained(newer))
+        copy_all(newer)
+        assert snapshot(path)[0]["revision"] == revision and file.read_text() == saved
+        assert writes.read_text() == "w"
+        ui.evidence(w, f"20-redo-after-{action}")
+
+        # A fresh decision with no intervening edit must still take effect.
+        save()
+        if action == "close":
+            ui.wait("closed editor", lambda: not snapshot(path))
+            close(app)
+        else:
+            assert app.wait(timeout=5) == 0
+        assert file.read_text() == newer and writes.read_text() == "ww"
+        writes.unlink()
+
+
 def failed_quit(log, blank):
     project = ui.PROJECT.parent / "failed-quit"
     project.mkdir()
@@ -700,6 +762,8 @@ if __name__ == "__main__":
         restore(log, path)
         window_crash(log, blank)
         quit_workspaces(log)
+        delayed_save(log, "close")
+        delayed_save(log, "quit")
         failed_quit(log, blank)
         other_checkout(log, path, blank)
     print("PASS clean restart, multi-window crash, isolation, read-only, reconnect, conflicts, workspace quit, failed quit, live shell and no replay")

@@ -466,6 +466,77 @@ test "editing during a quit save cancels quit and preserves the newer draft" {
     assert a.sessions.rows[0].dirty && a.sessions.rows[0].open
 }
 
+priv fn editor_history(id: u64, redo: bool) -> Msg {
+    let event = ui.InputEvent {
+        kind: .Key { key: .Char { ch: 'z' }, repeat: false }, mods: ui.Mods { cmd: true, shift: redo }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 720.0, h: 400.0 }, time_ns: 1
+    }
+    .Editor { id, msg: .Input { event, root: ui.key("root"), cell: 8.0 } }
+}
+
+priv fn undo_to_submitted_text(after: AfterSave) {
+    let a = recovery_fixture()
+    a.recovery.writable = true
+    let id = draft_file(mut a, "a.txt", "save this")
+    let cmds = ui.Cmds.new<Msg>()
+    if after == .Stay { update(mut a, .Editor { id, msg: .Save }, mut cmds) }
+    else {
+        if after == .Quit { a.quit(mut cmds) } else { update(mut a, .Do(.Close(id)), mut cmds) }
+        update(mut a, a.decide_close(.Save), mut cmds)
+    }
+    assert a.pending.len() == 1 && a.files[0].after_save == after
+    desktop.editor.paste(mut a.files[0].buffer, " later")
+    update(mut a, editor_history(id, false), mut cmds)
+    assert desktop.editor.text(a.files[0].buffer) == "save this" && a.files[0].buffer.dirty
+    let peer = draft_file(mut a, "b.txt", "other draft")
+    a.move_window(peer, 0)
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "a.txt", revision: "saved", ok: true }))
+    assert !a.recovery.advance && !a.recovery.quitting && !a.recovery.finishing && cmds.is_empty()
+    assert a.window == 2 && a.sessions.active == peer && a.files.len() == 2
+    assert a.files[0].after_save == .Stay && !a.files[0].buffer.dirty && a.files[0].buffer.revision == "saved"
+    assert a.sessions.rows[0].open && !a.sessions.rows[0].dirty && a.sessions.rows[1].dirty
+    let .Some(s) = a.snapshot() else { assert false; return }
+    assert !s.tabs[0].dirty && s.tabs[0].draft == "" && s.tabs[1].draft == "other draft"
+    a.enter(1)
+    update(mut a, editor_history(id, true), mut cmds)
+    assert desktop.editor.text(a.files[0].buffer) == "save this later" && a.sessions.rows[0].dirty
+    update(mut a, .Editor { id, msg: .Save }, mut cmds)
+    assert a.out.len() == 2 && a.pending.len() == 1 && a.pending[0].sent == "saved"
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "a.txt", revision: "later", ok: true }))
+    assert !a.recovery.advance && !a.recovery.quitting && a.files.len() == 2 && !a.files[0].buffer.dirty
+}
+
+test "Undo to the submitted text preserves Redo after a regular save" { undo_to_submitted_text(.Stay) }
+test "Undo to the submitted text cancels Save and close" { undo_to_submitted_text(.Close) }
+test "Undo to the submitted text cancels Quit after Save" { undo_to_submitted_text(.Quit) }
+
+test "editing a previously saved file interrupts Quit while another editor saves" {
+    let a = recovery_fixture()
+    let one = draft_file(mut a, "a.txt", "first")
+    let two = draft_file(mut a, "b.txt", "second")
+    a.move_window(two, 0)
+    let cmds = ui.Cmds.new<Msg>()
+    a.quit(mut cmds)
+    update(mut a, a.decide_close(.Save), mut cmds)
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "a.txt", revision: "saved", ok: true }))
+    assert a.recovery.advance && !a.files[0].buffer.dirty
+    update(mut a, .Do(.Quit), mut cmds)
+    assert a.target == two && a.window == 2
+    update(mut a, a.decide_close(.Save), mut cmds)
+    a.enter(1)
+    update(mut a, editor_history(one, true), mut cmds)
+    a.accept_paste(one, false, "")
+    assert a.recovery.quitting && a.pending.len() == 1
+    a.accept_paste(one, false, " later")
+    assert a.files[0].buffer.dirty && !a.recovery.quitting
+    update(mut a, editor_history(one, false), mut cmds)
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.write", path: "b.txt", revision: "saved", ok: true }))
+    assert !a.recovery.advance && !a.recovery.quitting && cmds.is_empty()
+    assert !a.files[0].buffer.dirty && !a.files[1].buffer.dirty && a.window == 1
+    update(mut a, editor_history(one, true), mut cmds)
+    assert desktop.editor.text(a.files[0].buffer) == "first later" && a.sessions.rows[0].dirty
+}
+
 test "a blocked quit during a save closes the editor only for an explicit tab close" {
     for tab_close in [true, false] {
         let a = recovery_fixture()
@@ -564,11 +635,7 @@ priv fn undo_during_save() -> App {
     desktop.sessions.set_dirty(mut a.sessions, id, true)
     update(mut a, .Editor { id, msg: .Save }, mut cmds)
     assert a.pending.len() == 1 && a.pending[0].op == "file.write"
-    let event = ui.InputEvent {
-        kind: .Key { key: .Char { ch: 'z' }, repeat: false }, mods: ui.Mods { cmd: true }
-        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 720.0, h: 400.0 }, time_ns: 1
-    }
-    update(mut a, .Editor { id, msg: .Input { event, root: ui.key("root"), cell: 8.0 } }, mut cmds)
+    update(mut a, editor_history(id, false), mut cmds)
     assert a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "original" && a.sessions.rows[0].dirty
     a
 }
