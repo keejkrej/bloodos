@@ -8,9 +8,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import desktop as ui
 
 
+def ready(w):
+    # The green dot appears before "Refreshing… · Local" shortens to "Local".
+    image = ui.screen(w)
+    red, green, blue = image.getpixel((27, 756))
+    return green > max(red, blue) + 32 and image.crop((90, 745, 180, 768)).getextrema()[0][1] < 32
+
+
+def picker(w, chord):
+    ui.key(chord)
+    # Wait for the top edge of the query field's focus ring at either size.
+    _, _, width, height = ui.bounds(w)
+    x, y = width // 2, round(height * .16) + 6
+    ui.wait("focused search field", lambda: ui.screen(w).crop((x, y - 1, x + 1, y + 2)).getextrema()[0][1] > 80)
+
+
 def find(w, text, step):
-    ui.key("ctrl+shift+f")
-    time.sleep(.2)
+    picker(w, "ctrl+shift+f")
     ui.type_text(text)
     time.sleep(.65)
     ui.evidence(w, step)
@@ -28,8 +42,7 @@ def selected(expected):
 def scenario(pid, start, port):
     w = ui.wait("BloodOS window", lambda: next(iter(ui.windows()), None))
     ui.focus(w)
-    ui.wait("workspace", lambda: any(ui.STATE.glob("workspaces/*/userdata/secrets/bloodos-operator.json")))
-    time.sleep(.6)
+    ui.wait("connected local workspace", lambda: ready(w))
     path = ui.PROJECT / "sample.txt"
     original = "first line\n" * 75 + "💡 A.Token here\nlast\n"
     path.write_text(original)
@@ -45,8 +58,7 @@ def scenario(pid, start, port):
     ui.type_text("draft")
     ui.key("Return")
     # Reject a stale full query, then narrow from the file picker.
-    ui.key("ctrl+o")
-    time.sleep(.2)
+    picker(w, "ctrl+o")
     ui.type_text("not-a-filename")
     time.sleep(.35)
     ui.key("Return")

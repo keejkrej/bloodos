@@ -65,3 +65,130 @@ test "late search reads cannot open into a different tab or supersede a newer qu
         assert a.files.is_empty() && a.sessions.active == first
     }
 }
+
+priv fn deliver_path(mut a: App, id: u64, path: str) {
+    a.receive(std.json.encode(Reply { id, op: "file.read", path: path.clone(), text: .Some("saved"), revision: "r1", ok: true }))
+}
+
+test "diff reads never retake focus after switching sessions or returning to the chat" {
+    let a = picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    a.start(.Chat)
+    a.start(.Chat)
+    for back in [false, true] {
+        a.visit(1)
+        update(mut a, .EditPath("slow"), mut cmds)
+        let read = a.seq
+        a.visit(2)
+        if back { a.visit(1) }
+        a.want_focus = false
+        deliver_path(mut a, read, "slow")
+        assert !a.want_focus && a.files.is_empty() && a.pending.is_empty()
+    }
+}
+
+test "diff reads follow the latest click in either reply order and reuse dirty selections" {
+    let cmds = ui.Cmds.new<Msg>()
+    for slow_first in [true, false] {
+        let a = picker_fixture()
+        a.start(.Chat)
+        update(mut a, .EditPath("slow"), mut cmds)
+        let slow = a.seq
+        update(mut a, .EditPath("current"), mut cmds)
+        let current = a.seq
+        if slow_first { deliver_path(mut a, slow, "slow") }
+        deliver_path(mut a, current, "current")
+        if !slow_first { deliver_path(mut a, slow, "slow") }
+        assert a.files.len() == 1 && a.files[0].buffer.path == "current" && a.sessions.active == 2
+        desktop.editor.paste(mut a.files[0].buffer, "draft ")
+        assert desktop.editor.goto_result(mut a.files[0].buffer, 1, 0, "draft")
+        a.visit(1)
+        update(mut a, .EditPath("slow"), mut cmds)
+        let read = a.seq
+        update(mut a, .EditPath("current"), mut cmds)
+        assert a.seq == read && a.sessions.active == 2
+        a.visit(1)
+        a.receive(std.json.encode(Reply { id: read, op: "file.read", error: "obsolete" }))
+        let selection = desktop.editor.recovery_caret(a.files[0].buffer)
+        assert a.warning == "" && selection.anchor == 0 && selection.caret == 5
+        assert a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "draft saved"
+    }
+}
+
+test "diff reads respect dialogs without losing a dismissed search in flight" {
+    let a = picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    a.start(.Chat)
+    update(mut a, .EditPath("slow"), mut cmds)
+    let slow = a.seq
+    a.show(.File)
+    let search = a.seq
+    update(mut a, .EditPath("blocked"), mut cmds)
+    assert a.seq == search && a.modal == .File
+    update(mut a, .Dismiss, mut cmds)
+    deliver_path(mut a, slow, "slow")
+    assert a.files.is_empty()
+    update(mut a, .EditPath("current"), mut cmds)
+    assert a.search.running == search
+    a.receive(std.json.encode(Reply { id: search, op: "file.search", ok: true, paths: ["stale"] }))
+    deliver_path(mut a, a.seq, "current")
+    assert a.search.running == 0 && a.files.len() == 1 && a.files[0].buffer.path == "current"
+}
+
+test "diff reads in separate workspaces follow independent selections" {
+    let a = picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    a.start(.Chat)
+    update(mut a, .EditPath("one"), mut cmds)
+    let first = a.seq
+    a.switch_workspace(0)
+    a.start(.Chat)
+    update(mut a, .EditPath("two"), mut cmds)
+    let second = a.seq
+    a.want_focus = false
+    deliver_path(mut a, first, "one")
+    assert a.window == 2 && !a.want_focus && a.sessions.active == 2 && a.profile(1).active == 3
+    deliver_path(mut a, second, "two")
+    assert a.files.len() == 2 && a.window_of(3) == 1 && a.window_of(4) == 2 && a.sessions.active == 4
+}
+
+test "diff reads stop after Back to chat or typing a new draft" {
+    let a = picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    a.start(.Chat)
+    a.chats[0].diff_open = true
+    update(mut a, .EditPath("slow"), mut cmds)
+    let read = a.seq
+    update(mut a, .Diff(1), mut cmds)
+    deliver_path(mut a, read, "slow")
+    assert !a.chats[0].diff_open && a.files.is_empty()
+    a.chats[0].diff_open = true
+    update(mut a, .EditPath("slow"), mut cmds)
+    let next = a.seq
+    update(mut a, .ChatInput { id: 1, change: ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "x" } }, mut cmds)
+    deliver_path(mut a, next, "slow")
+    assert a.chats[0].draft.value == "x" && a.files.is_empty() && a.sessions.active == 1
+}
+
+test "Quick Open from a terminal survives automatic refocus until the user types" {
+    let a = picker_fixture()
+    a.read_only = false
+    a.start(.Terminal)
+    let cmds = ui.Cmds.new<Msg>()
+    for typing in [true, false] {
+        a.show(.File)
+        a.receive(std.json.encode(Reply { id: a.seq, op: "file.search", ok: true, paths: ["file"] }))
+        a.search_submit()
+        let read = a.seq
+        let event = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 },
+            mods: ui.Mods {}, time_ns: 1_000_000 }
+        update(mut a, .Terminal { id: 1, msg: .Input(event.clone()) }, mut cmds)
+        if typing {
+            event.kind = .Text { text: "x" }
+            update(mut a, .Terminal { id: 1, msg: .Input(move event) }, mut cmds)
+        }
+        deliver_path(mut a, read, "file")
+        if typing { assert a.files.is_empty() && a.sessions.active == 1 }
+        else { assert a.files.len() == 1 && a.sessions.active == 2 }
+    }
+}

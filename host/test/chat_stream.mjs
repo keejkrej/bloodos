@@ -15,12 +15,30 @@ const deliver = line => {
 }
 
 createInterface({ input: process.stdin }).on("line", line => {
-    if (JSON.parse(line).op.startsWith("chat.")) appendFileSync(file("requests"), line + "\n")
+    const { op } = JSON.parse(line)
+    if (op.startsWith("chat.") && op !== "chat.diff") appendFileSync(file("requests"), line + "\n")
 })
 
-let receipt, late, seenHistory = false
+let receipt, late, heldRead, seenHistory = false
 process.stdout.write = line => {
     const frame = JSON.parse(line)
+    if (frame.op === "chat.diff" && frame.ok) {
+        frame.diff = "diff --git a/greeting.txt b/greeting.txt\n--- a/greeting.txt\n+++ b/greeting.txt\n" +
+            "@@ -1 +1 @@\n-Hi\n+Hello\n"
+        mark("diff")
+        return send(JSON.stringify(frame) + "\n")
+    }
+    if (frame.op === "file.read" && frame.ok && !existsSync(file("held-read"))) {
+        heldRead = line
+        mark("held-read")
+        return true
+    }
+    // The newly selected terminal cannot accept input before its snapshot.
+    if (heldRead && frame.event === "terminal.output" && frame.reset) {
+        send(heldRead)
+        heldRead = undefined
+        mark("released-read")
+    }
     if (!(frame.event || frame.op).startsWith("chat.")) return send(line)
     if (seed) {
         seenHistory ||= frame.messages?.at(-1)?.text === history

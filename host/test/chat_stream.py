@@ -46,6 +46,57 @@ def saved_draft(text, *, selected=False):
     recovery.checkpoint(f"draft with {len(text)} characters, selected={selected}", matches)
 
 
+def diff_navigation(w):
+    def click(x, y):
+        ui.x("mousemove", "--window", w, x, y, "click", 1)
+
+    header = (400, 76, 482, 96)
+    before = ui.screen(w).crop(header)
+    click(1025, 735)  # View changes
+    stage("diff")
+    ui.wait("diff displayed", lambda: ui.screen(w).crop(header) != before)
+    diff = ui.evidence(w, "03-diff").crop(header)
+    click(470, 84)  # greeting.txt
+    stage("held-read")
+    ui.key("ctrl+shift+t")
+    stage("released-read")
+    path = recovery.checkpoint("terminal after late read", lambda tabs: any(t["app"] == "terminal" for t in tabs))
+    assert sorted(t["app"] for t in recovery.snapshot(path)) == ["chat", "terminal"]
+    # A slow shell can still be attaching when the checkpoint lands. Wait
+    # for the bright fixture prompt beyond the initial cursor position.
+    ui.wait("terminal prompt", lambda: ui.screen(w).crop((280, 68, 340, 81)).getextrema()[0][1] > 200)
+    ui.evidence(w, "04-terminal")
+    ui.type_text("touch focused")
+    ui.key("Return")
+    ui.wait("terminal retained keyboard focus", (ui.PROJECT / "focused").exists)
+
+    def editing():
+        state = json.loads(path.read_text())
+        return any(t["id"] == state["windows"][0]["active"] and t["path"] == ui.SOURCE.name
+                   for t in state["tabs"])
+
+    def reopen():
+        click(90, 236)  # Chat
+        ui.wait("back to diff", lambda: ui.screen(w).crop(header) == diff)
+        ui.wait("left editor", lambda: not editing())
+        click(470, 84)
+        ui.wait("active editor", editing)
+
+    reopen()
+    recovery.copy_all("Hello\n")
+    ui.key("Right")
+    ui.type_text("x")
+    ui.key("shift+Left")
+    reopen()
+    ui.set_clipboard(b"sentinel")
+    ui.key("ctrl+c")
+    ui.wait("retained editor selection", lambda: ui.clipboard() == b"x")
+    recovery.copy_all("Hello\nx")
+    assert ui.SOURCE.read_text() == "Hello\n"
+    ui.key("ctrl+z")
+    print("PASS diff link kept terminal focus and reused the unsaved editor")
+
+
 def scenario(log):
     with recovery.launch(log) as (app, w):
         recovery.new_draft("Seed the thread")
@@ -100,6 +151,7 @@ def scenario(log):
         ui.x("mousemove", "--window", w, 400, 698, "click", 1)
         recovery.copy_all(DRAFT)
         ui.evidence(w, "02-finished")
+        diff_navigation(w)
         recovery.close(app)
 
 

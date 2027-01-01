@@ -14,8 +14,6 @@ struct SearchHit {
 struct ProjectSearch {
     hits: Vec<SearchHit> = []
     running: u64 = 0
-    opening: u64 = 0
-    origin: u64 = 0
     again: bool = false
     window: u64 = 0
     truncated: bool = false
@@ -60,19 +58,8 @@ fn App.search_submit(mut a: App) {
     a.modal = .None
     a.search = ProjectSearch {}
     a.want_focus = true
-    for i in 0..a.files.len() {
-        let id = a.files[i].id
-        if a.files[i].buffer.path == hit.path && a.window_of(id) == a.window {
-            a.visit(id)
-            a.jump(i, hit)
-            return
-        }
-    }
-    // Carry the location locally with this read, never with the next file
-    // to arrive. The transport checks both its path and originating window.
-    a.issue(0, Request { op: "file.read", path: hit.path.clone() }, .Some(move hit))
-    a.search.opening = a.seq
-    a.search.origin = a.sessions.active
+    let path = hit.path.clone()
+    a.read_path(path, .Some(move hit))
 }
 
 fn App.jump(mut a: App, index: u64, hit: SearchHit) {

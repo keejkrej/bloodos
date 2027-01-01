@@ -134,6 +134,7 @@ fn App.start(mut a: App, kind: desktop.sessions.Kind) {
 }
 
 fn App.show(mut a: App, modal: Panel) {
+    a.cancel_open(search_panel(modal))
     if modal == .Dirty { a.close_serial += 1 }
     a.modal = modal
     a.cursor = 0
@@ -407,7 +408,10 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Diff(id) => {
             let i = a.chat(id) ?? return
-            if a.chats[i].diff_open { a.chats[i].diff_open = false }
+            if a.chats[i].diff_open {
+                a.cancel_open()
+                a.chats[i].diff_open = false
+            }
             else { let key = a.chats[i].key.clone(); a.issue(id, Request { op: "chat.diff", session: key }) }
         }
         .EditPath(path) => a.read_path(path)
@@ -479,7 +483,11 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Terminal { id, msg } => {
             let i = a.term(id) ?? return
-            if desktop.terminal.wants_focus(msg) { desktop.sessions.select(mut a.sessions, id) }
+            // A dismissed picker refocuses the active terminal while its
+            // file is loading. Keep the selection clock until actual input.
+            let refocus = id == a.sessions.active && msg is .Input(e) && e.kind is .Focus
+            if !refocus && desktop.terminal.wants_focus(msg) { desktop.sessions.select(mut a.sessions, id) }
+            if msg is .Input(e) && (e.kind is .Key { .. } || e.kind is .Text { .. }) { a.cancel_open() }
             let sub = ui.Cmds.new<desktop.terminal.Msg>()
             let action = desktop.terminal.on(mut a.terms[i].pane, move msg, mut sub)
             let wrapped: Vec<ui.Effect<Msg>> = []

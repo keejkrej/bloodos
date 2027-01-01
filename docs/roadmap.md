@@ -83,6 +83,8 @@ The [offline chat test](../host/test/chat_stream.py) reopened a thread with a 32
 
 A successful [`chat.send` acknowledgement](../desktop/src/transport.blood) clears only the submitted draft revision. In three private X11 runs, build `c6379ef1` cleared an unchanged prompt and kept an identical prompt retyped while the relay held the acknowledgement. The clipboard and checkpoint both confirmed the new draft after streaming began. [Native tests](../desktop/src/recovery_tests.blood) also preserved a selection through recovery and kept Redo available after Undo restored the submitted text.
 
+On private X11, the [chat test](../host/test/chat_stream.py) delayed a file read from a diff until the user opened Terminal. Terminal kept keyboard focus and ran the next command. Selecting the path again opened BloodEdit, and returning through the same link preserved the unsaved text and selection. Links to individual changed lines still need implementation.
+
 | Available in the preview | What to verify on a candidate |
 | --- | --- |
 | [Keyboard navigation and session names](design.md#sidebar-grouping) | Run `scripts/test-desktop --organization`. Move and rename tabs across multiple windows. Use Back, Forward and the address field from inside a page. Repeat the [interaction checks](design.md#interaction-checks) at both display scales and in both themes. |

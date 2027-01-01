@@ -57,9 +57,13 @@ struct Reply {
     terminals: Option<Vec<Resource>> = .None
 }
 
+@derive(Eq)
+struct OpenOrigin { active: u64, seen: u64 }
+
 struct Pending {
     id: u64, view: u64, window: u64, op: str
     path: str = "", sent: str = "", jump: Option<SearchHit> = .None
+    origin: Option<OpenOrigin> = .None
     draft_rev: Option<u64> = .None
     offered: Option<Approval> = .None
 }
@@ -206,7 +210,8 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
             "file.write" => r.revision.clone()
             _ => ""
         }
-        a.pending.push(Pending { id: r.id, view, window: a.window, jump: move jump, op: r.op.clone(), path: r.path.clone(), sent, draft_rev })
+        let origin: Option<OpenOrigin> = if view == 0 && r.op == "file.read" { .Some(a.open_origin(a.window)) } else { .None }
+        a.pending.push(Pending { id: r.id, view, window: a.window, jump: move jump, origin, op: r.op.clone(), path: r.path.clone(), sent, draft_rev })
     }
     a.out.push(std.json.encode(r))
 }
@@ -258,16 +263,33 @@ fn App.disconnect(mut a: App, why: str) {
     a.checkpoint()
 }
 
-fn App.read_path(mut a: App, path: str) {
-    if path == "" { return }
+// A row's selection clock changes even if the user switches away and back.
+priv fn App.open_origin(a: App, window: u64) -> OpenOrigin {
+    let active = a.profile(window).active
+    let seen = if desktop.sessions.row_index(a.sessions, active) is .Some(i) { a.sessions.rows[i].last_seen } else { 0u64 }
+    OpenOrigin { active, seen }
+}
+
+// Keep obsolete reads pending for protocol checks. The search picker is
+// shared across windows, but independent diff clicks belong to their window.
+fn App.cancel_open(mut a: App, new_search: bool = false) {
+    for p in mut a.pending {
+        if p.window == a.window || (new_search && p.jump is .Some(_)) { p.origin = .None }
+    }
+}
+
+fn App.read_path(mut a: App, path: str, move jump: Option<SearchHit> = .None) {
+    if path == "" || a.modal != .None { return }
+    a.cancel_open()
     for i in 0..a.files.len() {
         if a.files[i].buffer.path == path && a.window_of(a.files[i].id) == a.window {
             let id = a.files[i].id
             a.visit(id)
+            if jump is .Some(hit) { a.jump(i, hit) }
             return
         }
     }
-    a.issue(0, Request { op: "file.read", path: path.clone() })
+    a.issue(0, Request { op: "file.read", path: path.clone() }, move jump)
 }
 
 fn App.write(mut a: App, id: u64, after: AfterSave) {
@@ -552,11 +574,9 @@ priv fn App.reply(mut a: App, r: Reply) {
         return
     }
     if search_op(p.op) { a.search_reply(p, r); return }
-    // A user who moved on while a search result was opening keeps their tab.
-    if p.jump is .Some(_) {
-        if a.search.opening != p.id { return }
-        a.search.opening = 0
-        if a.window != p.window || a.sessions.active != a.search.origin || a.modal != .None { return }
+    if p.op == "file.read" && id == 0 {
+        if p.origin != .Some(a.open_origin(p.window)) || a.modal_visible(p.window) { return }
+        if p.window != a.window && (!r.ok || p.jump is .Some(_)) { return }
     }
     if !r.ok {
         // A gap can already have queued a fresh snapshot behind this

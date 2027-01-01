@@ -191,9 +191,27 @@ priv fn chat_history(chat: Chat, t: Palette, width: f32, height: f32, mut v: ui.
     }
 }
 
-priv fn diff_path(line: str) -> str {
-    if !line.starts_with("+++ b/") { return "" }
-    line[6..line.len()].trim().clone()
+@derive(Eq)
+priv enum DiffRow { Skip, Code, File(str) }
+
+/// Hunk text can imitate both file markers. Only link a complete Git
+/// header, including the first hunk marker in case the patch was cut short.
+priv fn diff_row(mut header: bool, lines: Vec<str>, i: u64) -> DiffRow {
+    let line = lines[i]
+    if line.starts_with("diff --git ") { header = true; return .Skip }
+    if !header { return .Code }
+    if line.starts_with("index ") || line.starts_with("--- ") { return .Skip }
+    if line.starts_with("@@") { header = false }
+    if !line.starts_with("+++ ") { return .Code }
+    header = false
+    if !line.starts_with("+++ b/") || i == 0 || !lines[i - 1].starts_with("--- ")
+        || i + 1 >= lines.len() || !lines[i + 1].starts_with("@@ ") { return .Code }
+    // Git separates an unquoted name containing spaces with one trailing tab.
+    let end = if line.ends_with("\t") { line.len() - 1 } else { line.len() }
+    let path = line[6..end].clone()
+    if path == "" || path.len() > 4096 || path.contains("\0") || path.contains("\r") || path.contains("\t") { return .Code }
+    for part in path.split("/") { if part == "" || part == "." || part == ".." { return .Code } }
+    .File(path)
 }
 
 priv fn review(chat: Chat, width: f32, t: Palette, mut v: ui.View<Msg>) {
@@ -201,12 +219,13 @@ priv fn review(chat: Chat, width: f32, t: Palette, mut v: ui.View<Msg>) {
         pad(mut v, "top", 12.0)
         if chat.diff == "" { label(mut v, "empty", "No changes yet", t.muted, 13.0) }
         let lines = chat.diff.split("\n")
+        let header = false
         for i in 0..lines.len() {
             let line = lines[i]
-            let path = diff_path(line)
-            if path != "" {
+            let row = diff_row(mut header, lines, i)
+            if row is .File(path) {
                 item(mut v, "file-$i", "file", path, "Open", t, false, .EditPath(path.clone()))
-            } else if !line.starts_with("--- ") && !line.starts_with("diff --git ") && !line.starts_with("index ") {
+            } else if row is .Code {
                 let color = if line.starts_with("+") { t.ok } else if line.starts_with("-") { t.warn }
                     else if line.starts_with("@@") { t.accent } else { t.fg }
                 label(mut v, "code-$i", line, color, 13.0, true, 17u8)
@@ -634,7 +653,27 @@ test "chat hard breaks replacing spaces remain undoable even when the normalized
     assert c.draft.value == "one\ntwo"
 }
 
-test "chat review links and wrapped code keep their original message offsets" {
+test "chat review links only complete file headers and preserves spaces in names" {
+    let patch = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- a/literal\n+++ b/literal\n@@ -3 +3 @@\n-a\n+b"
+    let next = "diff --git a/ file  b/ file \n--- /dev/null\n+++ b/ file \t\n@@ -0,0 +1 @@\n+hello"
+    let lines = "$patch\n$next".split("\n")
+    let header = false
+    for i in 0..lines.len() {
+        let row = diff_row(mut header, lines, i)
+        if i == 3 { assert row == .File("x") }
+        else if i == 12 { assert row == .File(" file ") }
+        else if i == 5 || i == 6 { assert row == .Code }
+        else { assert !(row is .File(_)) }
+    }
+    for target in ["/dev/null", "\"b/quoted\"", "b/../other", "b//absolute", "b/file\tunexpected"] {
+        header = true
+        assert diff_row(mut header, ["--- a/x", "+++ $target", "@@ -1 +1 @@"], 1) == .Code
+    }
+    header = true
+    assert diff_row(mut header, ["--- a/x", "+++ b/partial", "", "[truncated]"], 1) == .Code
+}
+
+test "chat review wrapped code keeps its original message offsets" {
     let c = Chat { id: 1, key: "test", messages: [
         Line { role: "user", text: "Check 🧑‍💻 fixtures" },
         Line { role: "assistant", text: "## Changed\n```blood\nlet π = 3.14\n```\nDone" },
@@ -650,8 +689,6 @@ test "chat review links and wrapped code keep their original message offsets" {
         }
     }
     assert seen && rows[rows.len() - 1].kind == .Tool
-    assert diff_path("+++ b/src/first file.blood") == "src/first file.blood"
-    assert diff_path("+++ /dev/null") == ""
     assert scroll_to(10, 10, -22.4) == 10 && scroll_to(9, 10, 22.4) == 0
 }
 
