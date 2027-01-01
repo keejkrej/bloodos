@@ -87,7 +87,7 @@ test "recovery requests the saved owner after mapping its peers, including an em
     assert c.sessions.active == 0 && c.want_focus && c.recovery.focus_window == 1
 }
 
-test "recovery distinguishes a missing dirty draft from an intentional empty file" {
+test "recovery distinguishes incomplete editor state from an intentional empty file" {
     let a = recovery_fixture()
     a.start(.Chat)
     let _ = draft_file(mut a, "draft.txt", "unsaved")
@@ -95,11 +95,17 @@ test "recovery distinguishes a missing dirty draft from an intentional empty fil
     let raw = std.json.encode(s)
     let missing = raw.replace(",\"draft\":\"unsaved\"", "")
     assert missing != raw
-    let b = recovery_fixture()
-    assert !b.restore_checkpoint(missing)
-    assert b.windows.is_empty() && b.chats.is_empty() && b.files.is_empty()
     s.tabs[1].draft = ""
-    assert b.restore_checkpoint(std.json.encode(s))
+    let deletion = std.json.encode(s)
+    let omitted = deletion.replace(",\"dirty\":true", "")
+    let flipped = deletion.replace("\"dirty\":true", "\"dirty\":false")
+    let b = recovery_fixture()
+    for damaged in [missing, omitted, flipped] {
+        assert damaged != deletion
+        assert !b.restore_checkpoint(damaged)
+        assert b.windows.is_empty() && b.sessions.rows.is_empty() && b.chats.is_empty() && b.files.is_empty()
+    }
+    assert b.restore_checkpoint(deletion)
     assert desktop.editor.refresh_recovery(mut b.files[0].buffer, "on disk", "base", false)
     assert desktop.editor.text(b.files[0].buffer) == "" && desktop.editor.can_save(b.files[0].buffer)
 }
@@ -217,6 +223,9 @@ test "recovery excludes clean file contents and restores caret after reading fro
     let raw = std.json.encode(s)
     assert !raw.contains("PRIVATE-FILE")
     let b = recovery_fixture()
+    let missing = raw.replace(",\"dirty\":false", "")
+    assert missing != raw && !b.restore_checkpoint(missing)
+    assert b.windows.is_empty() && b.sessions.rows.is_empty() && b.files.is_empty()
     assert b.restore_checkpoint(raw)
     assert !b.files[0].buffer.dirty && b.files[0].buffer.truncated
     assert desktop.editor.refresh_recovery(mut b.files[0].buffer, "PRIVATE-FILE\nnew", "new", false)

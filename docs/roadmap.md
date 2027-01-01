@@ -16,7 +16,9 @@ The same suite quit with two files named `notes.txt` in different workspaces. Ea
 
 On private X11, the [recovery test](../tests/recovery.py) delayed a successful save reply during tab close and **Quit BloodOS**. The test typed a character and undid the edit before the reply arrived. Build `e41a90ca` closed the tab or quit. Build `478c14df` marked the file saved and kept the tab open in both cases. Redo restored the edit, and a fresh **Save** completed each action. [Native tests](../desktop/src/recovery_tests.blood) also verified that editing another file during the save cancels Quit.
 
-The [checkpoint tests](../desktop/src/recovery_tests.blood) distinguish missing tab lists and draft fields from intentional empty values. BloodOS rejects an incomplete checkpoint and leaves it untouched.
+The [checkpoint tests](../desktop/src/recovery_tests.blood) distinguish missing tab lists and draft fields from intentional empty values. A saved editor can have an empty draft because the user deleted all its text. Each V1 tab must include the `dirty` flag, and only editors with unsaved edits carry a base revision. Existing V1 checkpoints already use this format.
+
+On private X11, removing `dirty` from an intentionally emptied editor's checkpoint made build `66989e54` reload the disk text and replace the checkpoint on Quit. The [restart test](../tests/recovery.py) now checks that BloodOS opens a blank workspace and leaves both the damaged checkpoint and the file untouched after Quit.
 
 BloodOS creates the first [device checkpoint](../desktop/src/device/recovery.c) atomically with Linux `renameat2` and `RENAME_NOREPLACE`. The [native tests](../desktop/test_recovery_store.py) put another file in place just before the rename. BloodOS reported a conflict, preserved that file and saved successfully after its removal. When the tests simulated an unsupported filesystem, the save returned a storage error and left no checkpoint or temporary file.
 

@@ -415,6 +415,19 @@ def window_crash(log, blank):
         crash(app)
     assert path.read_bytes() == malformed
 
+    # An empty deletion can look like a clean editor if its dirty flag is
+    # lost. Even quitting the blank fallback must leave that evidence intact.
+    editor = saved["tabs"][0]
+    editor.update(draft="", anchor=0, caret=0)
+    assert editor["dirty"] and editor["revision"]
+    del editor["dirty"]
+    deletion = json.dumps(saved).encode()
+    path.write_bytes(deletion)
+    with launch(log, project) as (app, w):
+        assert ui.screen(w).crop(APP_ROWS) == blank
+        close(app)
+    assert path.read_bytes() == deletion and file.read_text() == "Original"
+
 
 def quit_workspaces(log):
     project = ui.PROJECT.parent / "quit-workspaces"

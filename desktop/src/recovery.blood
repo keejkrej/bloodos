@@ -50,8 +50,8 @@ struct SavedTab {
     ended: bool = false
     path: str = ""
     revision: str = ""
-    dirty: bool = false
-    // V1 always writes this field. Missing text is not an empty deletion.
+    // V1 always writes both fields. An empty draft can be a pending deletion.
+    dirty: bool
     draft: str
     caret: u64 = 0
     anchor: u64 = 0
@@ -102,7 +102,8 @@ priv fn saved_window(p: Profile, restore: bool) -> SavedWindow {
 
 priv fn App.saved_tab(a: App, row: desktop.sessions.Row) -> Option<SavedTab> {
     let id = row.id
-    let tab = SavedTab { id, window: row.window, app: app_key(row.kind), alias: row.alias.clone(), open: row.open, seen: row.last_seen, draft: "" }
+    let tab = SavedTab { id, window: row.window, app: app_key(row.kind), alias: row.alias.clone(),
+        open: row.open, seen: row.last_seen, dirty: false, draft: "" }
     match row.kind {
         .Chat => {
             let i = a.chat(id) ?? return .None
@@ -179,7 +180,7 @@ priv fn valid_tab(t: SavedTab) -> bool {
     if !valid_name(t.alias) || !t.open && t.app != "chat" && !(t.app == "terminal" && t.alias != "") { return false }
     if t.app == "editor" {
         if t.path == "" || t.path.len() > 4096 || t.path.starts_with("/") || t.path.contains("\0") || t.path.split("/").contains("..") { return false }
-        if t.revision.len() > 256 || t.dirty && t.revision == "" { return false }
+        if t.revision.len() > 256 || t.dirty != (t.revision != "") { return false }
     } else if t.path != "" || t.revision != "" || t.dirty { return false }
     if t.app == "chat" || t.app == "terminal" {
         if !valid_key(t.key) { return false }
