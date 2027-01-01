@@ -248,31 +248,40 @@ priv fn draft_change(move change: ui.FieldChange, start: u64, length: u64, total
     c
 }
 
-/// Keep the widget's selection, revision and undo semantics. TextField
-/// normalizes LF to one space. Restore each explicit line break at the same
-/// byte offset in the backing draft after its native edit.
+/// Apply native filtering between hard breaks and tabs. Both occupy the
+/// same byte as the space TextField would insert, including a CRLF pair.
+priv fn draft_text(raw: str) -> str {
+    let text = ""
+    std.text.reserve(mut text, raw.len())
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b != '\n' && b != '\t' { continue }
+        let end = if b == '\n' && i > start && raw.byte(i - 1) == '\r' { i - 1 } else { i }
+        if end > start { text.push(ui.field_single_line(raw[start..end])) }
+        text.push(if b == '\n' { "\n" } else { "\t" })
+        start = i + 1
+    }
+    if start < raw.len() { text.push(ui.field_single_line(raw[start..raw.len()])) }
+    text
+}
+
+/// Keep the widget's selection, revision and undo semantics. Restore each
+/// explicit break and tab in the backing draft after its native edit.
 fn apply_draft(mut field: ui.TextField, change: ui.FieldChange) {
-    if !change.text.contains("\n") { let _ = field.apply_change(change); return }
+    if !change.text.contains("\n") && !change.text.contains("\t") { let _ = field.apply_change(change); return }
     if change.basis is .Some(rev) && rev != field.rev { return }
     let at = change.selection.start()
     let end = change.selection.end()
     let inserted = ui.field_single_line(change.text)
-    let parts = change.text.split("\n")
-    let text = ""
-    for i in 0..parts.len() {
-        if i > 0 { text.push("\n") }
-        let part = parts[i]
-        if i + 1 < parts.len() && part.ends_with("\r") {
-            text.push(ui.field_single_line(part[0..part.len() - 1]))
-        } else { text.push(ui.field_single_line(part)) }
-    }
+    let text = draft_text(change.text)
     let before = field.rev
     if end <= field.value.len() && field.value[at..end] == inserted {
         // A normalized replacement identical to the selection would skip
-        // the widget's undo entry. Use a distinct byte for LF until restored.
+        // the widget's undo entry. Use distinct bytes until restored.
         let _ = field.apply_change(ui.FieldChange {
             operation: change.operation, selection: change.selection, basis: change.basis,
-            time_ns: change.time_ns, text: text.replace("\n", "!")
+            time_ns: change.time_ns, text: text.replace("\n", "!").replace("\t", "!")
         })
     } else { let _ = field.apply_change(change) }
     if field.rev == before || text.len() != inserted.len() || at + text.len() > field.value.len() { return }
@@ -293,9 +302,11 @@ fn DraftTarget.newline(t: DraftTarget) -> Msg {
     } }
 }
 
-priv fn bound_field(w: ui.Scene<Routed>, key: ui.Id) -> Option<ui.engine.FieldBinding> {
-    // A previous edit in the batch can already have staged a new line.
-    if w.staged {
+priv fn bound_field(w: ui.Scene<Routed>, key: ui.Id, paste: bool) -> Option<ui.engine.FieldBinding> {
+    // At native paste dispatch Blood has restored the current draft after
+    // the field probe, but cleared staged. The displayed field may predate
+    // a selection or edit in the same batch. Shortcuts don't run that probe.
+    if w.staged || paste {
         for f in w.draft.fields { if f.id == key { return .Some(f) } }
     } else {
         for f in w.slab.v.fields { if f.id == key { return .Some(f) } }
@@ -306,6 +317,10 @@ priv fn bound_field(w: ui.Scene<Routed>, key: ui.Id) -> Option<ui.engine.FieldBi
 /// Keyboard navigation and pointer selection live in the scene. The model
 /// only remembers the selection that was last declared to the text field.
 fn newline_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64) -> Option<DraftTarget> {
+    draft_target(a, w, win, id, false)
+}
+
+priv fn draft_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64, paste: bool) -> Option<DraftTarget> {
     if a.window_of(id) != win || a.modal_visible(win) { return .None }
     let p = a.profile(win)
     if a.placement_in(id, p) is .None { return .None }
@@ -313,7 +328,7 @@ fn newline_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64) -> Option<Draf
     if w.focused() != key || w.eph.preedit is .Some(_) || w.eph.press == key { return .None }
     let owner = w.eph.focus_owner ?? return .None
     let decl = w.eph.declared_selection ?? return .None
-    let f = bound_field(w, key) ?? return .None
+    let f = bound_field(w, key, paste) ?? return .None
     let i = a.chat(id) ?? return .None
     let draft = a.chats[i].draft
     if owner != decl.owner || owner.key != key.bits || f.read_only || f.text_rev != draft.rev
@@ -341,6 +356,21 @@ fn newline_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64) -> Option<Draf
     let caret = base + local.caret
     if ui.doc.boundary(draft.value, anchor, .Before) != anchor || ui.doc.boundary(draft.value, caret, .Before) != caret { return .None }
     .Some(DraftTarget { id, selection: ui.FieldSelection { anchor, caret }, rev: draft.rev })
+}
+
+/// TextField flattens clipboard text before dispatch. Recover only the
+/// matching paste from the originating scene, without reading the host again.
+fn restore_chat_paste(a: App, w: ui.Scene<Routed>, win: u64, mut msg: Msg) {
+    let .ChatInput { id, change } = msg else { return }
+    if !(change.operation is .Paste) || w.clipboard.len() > ui.FIELD_HISTORY_BYTES { return }
+    if !w.clipboard.contains("\n") && !w.clipboard.contains("\t") { return }
+    let target = draft_target(a, w, win, id, true) ?? return
+    if change.basis != .Some(target.rev) || change.selection.anchor != target.selection.anchor
+        || change.selection.caret != target.selection.caret || ui.field_single_line(w.clipboard) != change.text { return }
+    msg = .ChatInput { id, change: ui.FieldChange {
+        operation: .Paste, selection: change.selection, text: w.clipboard.clone(),
+        basis: change.basis, time_ns: change.time_ns
+    } }
 }
 
 priv fn jump_draft(chat: Chat, at: u64) -> Msg {
@@ -504,6 +534,60 @@ fn chat_pane(a: App, b: Placement, chat: Chat, t: Palette, mut v: ui.View<Msg>) 
         }
         pad(mut v, "bottom", 12.0)
     }
+}
+
+priv fn paste_view(a: App, mut v: ui.View<Routed>) { draw_main(1, a, mut v) }
+
+test "chat paste restores indentation and line breaks only for the matching native field" {
+    let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+    a.start(.Chat)
+    a.chats[0].draft.set("before")
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, paste_view)
+    w.input_with(mut a, .Focus { id: input_id(a, 1) }, paste_view, |mut app, move event, move cmds| {
+        route(mut app, move event, mut cmds)
+        cmds
+    })
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, paste_view)
+    w.input_with(mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, paste_view,
+        |mut app, move event, move cmds| { route(mut app, move event, mut cmds); cmds })
+    assert w.staged && a.chats[0].draft.selected() == "before"
+    // Blood clears the staged flag while forwarding a native field probe.
+    // Its draft still contains the selection from Ctrl+A in this input batch.
+    w.staged = false
+    let raw = "if ready:\r\n\tprint('世界')\n"
+    let normalized = ui.field_single_line(raw)
+    let event = Msg.ChatInput { id: 1, change: ui.FieldChange {
+        operation: .Paste, text: normalized.clone(), selection: a.chats[0].draft.selection,
+        basis: .Some(a.chats[0].draft.rev)
+    } }
+    w.clipboard = "other\n"
+    restore_chat_paste(a, w, 1, mut event)
+    assert event is .ChatInput { change, .. } && change.text == normalized
+    w.clipboard = raw.clone()
+    restore_chat_paste(a, w, 2, mut event)
+    assert event is .ChatInput { change, .. } && change.text == normalized
+    restore_chat_paste(a, w, 1, mut event)
+    route(mut a, Routed { id: 1, msg: move event }, mut ui.Cmds.new<Routed>())
+    assert a.chats[0].draft.value == "if ready:\n\tprint('世界')\n"
+    assert a.chats[0].draft.selection.caret == a.chats[0].draft.value.len()
+    assert a.out.is_empty()
+    apply_draft(mut a.chats[0].draft, ui.FieldChange { operation: .Undo, selection: ui.FieldSelection {} })
+    assert a.chats[0].draft.selected() == "before"
+}
+
+test "chat paste preserves tabs replacing spaces and filters control characters" {
+    let draft = ui.TextField {}
+    draft.set("a b")
+    draft.select(1, 2)
+    apply_draft(mut draft, ui.FieldChange { operation: .Paste, selection: draft.selection, text: "\t" })
+    assert draft.value == "a\tb" && draft.selection.caret == 2
+    apply_draft(mut draft, ui.FieldChange { operation: .Undo, selection: draft.selection })
+    assert draft.value == "a b" && draft.selected() == " "
+    apply_draft(mut draft, ui.FieldChange { operation: .Redo, selection: draft.selection })
+    assert draft.value == "a\tb"
+    assert draft_text("\t\r\n\t\tX\n") == "\t\n\t\tX\n"
+    assert draft_text("\tA\x1bB\n") == "\tAB\n"
 }
 
 test "chat hard breaks, wrapped continuation and undo update the complete draft" {

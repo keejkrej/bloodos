@@ -305,10 +305,10 @@ test "terminal subscription loss cancels pending paste and blocks input without 
     a.term_action(1, .Paste)
     assert a.effects.len() == 1
     a.target = 1
-    a.paste = "unsafe"
+    a.paste = .Some(TerminalPaste { id: 1, window: a.window, stream: a.terms[0].stream, text: "unsafe" })
     a.show(.Paste)
     a.receive(std.json.encode(Reply { event: "terminal.error", session: "view-1" }))
-    assert a.modal == .None && a.paste == "" && !a.terms[0].ended
+    assert a.modal == .None && a.paste is .None && !a.terms[0].ended
     a.term_action(1, .Send { data: "blocked" })
     a.term_action(1, .Resize { cols: 200, rows: 60 })
     a.term_action(1, .Paste)
@@ -405,5 +405,126 @@ test "late close receipts do not stop a newer terminal subscription" {
         assert a.terms[0].stream == retry && a.terms[0].refreshing && !a.terms[0].ended
         a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", stream: retry, reset: true }))
         assert a.term_active(0)
+    }
+}
+
+priv fn paste_fixture() -> App {
+    let a = relay_fixture()
+    a.start(.Terminal)
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-1", reset: true }))
+    a.out = []
+    a
+}
+
+test "terminal paste confirms the captured bytes and only for the originating stream" {
+    let a = paste_fixture()
+    a.accept_paste(1, true, "first")
+    a.term_action(1, .Send { data: "\r" })
+    a.effects.push(.Copy("later"))
+    assert a.take_clip(1) is .Some(.Copy("later"))
+    let .TerminalPaste(p) = a.effects.pop()? else { assert false; return }
+    a.deliver_paste(move p)
+    assert a.modal == .Paste && a.paste is .Some(captured) && captured.text == "first" && a.out.is_empty()
+    a.want_focus = false
+    update(mut a, .ConfirmPaste, mut ui.Cmds.new<Msg>())
+    assert a.modal == .None && a.paste is .None && a.out.is_empty() && !a.want_focus
+    let .TerminalPaste(confirmed) = a.effects.pop()? else { assert false; return }
+    a.deliver_paste(move confirmed)
+    assert a.out.len() == 1 && a.want_focus
+    let r: Request = std.json.decode(a.out[0])?
+    assert r.op == "terminal.input" && r.session == "view-1" && r.data == "first" && !r.reply
+
+    a.remote = false
+    a.accept_paste(1, true, "line\n")
+    a.term_action(1, .Send { data: "\r" })
+    let .TerminalPaste(control) = a.effects.pop()? else { assert false; return }
+    a.deliver_paste(move control)
+    assert a.modal == .Paste && a.out.len() == 1
+    a.want_focus = false
+    update(mut a, .ConfirmPaste, mut ui.Cmds.new<Msg>())
+    a.terms[0].stream += 1
+    let .TerminalPaste(stale) = a.effects.pop()? else { assert false; return }
+    a.deliver_paste(move stale)
+    assert a.modal == .None && a.paste is .None && a.out.len() == 1 && !a.want_focus
+}
+
+test "confirmed terminal paste respects a newer sidebar focus request" {
+    let a = paste_fixture()
+    a.accept_paste(1, true, "first")
+    let .TerminalPaste(p) = a.effects.pop()? else { assert false; return }
+    a.deliver_paste(move p)
+    update(mut a, .ConfirmPaste, mut ui.Cmds.new<Msg>())
+    a.focus_row(1, mut ui.Cmds.new<Msg>())
+    let .TerminalPaste(confirmed) = a.effects.pop()? else { assert false; return }
+    a.deliver_paste(move confirmed)
+    assert a.out.len() == 1 && a.row_focus == 1 && !a.want_focus
+}
+
+test "captured terminal paste is discarded on loss, refresh, retarget or modal" {
+    for step in 0..9 {
+        let a = paste_fixture()
+        a.remote = false
+        a.accept_paste(1, true, if step == 8 { "" } else { "local" })
+        a.term_action(1, .Send { data: "\r" })
+        assert a.effects.len() == 1 && a.out.is_empty()
+        if step == 0 { a.disconnect("lost") }
+        if step == 1 { a.drop_stream(0, false) }
+        if step < 2 { assert a.effects.is_empty(); continue }
+        if step == 2 { a.terms[0].stream += 1 }
+        if step == 3 { a.terms[0].refreshing = true }
+        if step == 4 { a.show(.Commands) }
+        if step == 5 { a.start(.Chat) }
+        if step == 6 { a.move_window(1, 0) }
+        let .TerminalPaste(p) = a.effects.pop()? else { assert false; return }
+        a.deliver_paste(move p)
+        assert a.paste is .None && a.out.len() == (if step == 7 { 2u64 } else { 0u64 })
+    }
+}
+
+test "terminal keys wait for their own paste, never unrelated sessions or VT replies" {
+    let a = paste_fixture()
+    a.remote = false
+    a.start(.Terminal)
+    a.receive(std.json.encode(Reply { event: "terminal.output", session: "view-2", reset: true }))
+    a.visit(1)
+    a.out = []
+    a.accept_paste(1, true, "one")
+    a.term_action(1, .Send { data: "!" })
+    a.accept_paste(1, true, "two")
+    a.term_action(1, .Send { data: "\r" })
+    assert a.out.is_empty()
+    a.term_action(2, .Send { data: "peer" })
+    a.term_action(1, .Send { data: "reply" }, true)
+    assert a.out.len() == 2
+    let events = std.mem.replace(mut a.effects, [])
+    for event in move events {
+        let .TerminalPaste(p) = move event else { assert false; return }
+        a.deliver_paste(move p)
+    }
+    let expect = ["peer", "reply", "one", "!", "two", "\r"]
+    assert a.out.len() == expect.len()
+    for i in 0..expect.len() {
+        let r: Request = std.json.decode(a.out[i])?
+        assert r.op == "terminal.input" && r.reply == (i == 1) && r.data == expect[i]
+        assert r.session == (if i == 0 { "view-2" } else { "view-1" })
+    }
+}
+
+test "terminal C1 controls and tabs require confirmation while ordinary Unicode pastes directly" {
+    for text in ["a\u{85}b", "a\tb", "Ж"] {
+        let a = paste_fixture()
+        a.remote = false
+        a.accept_paste(1, true, text.clone())
+        a.term_action(1, .Send { data: "\r" })
+        let .TerminalPaste(p) = a.effects.pop()? else { assert false; return }
+        a.deliver_paste(move p)
+        if text == "Ж" {
+            assert a.modal == .None && a.out.len() == 2
+            let r: Request = std.json.decode(a.out[0])?
+            assert r.data == text
+        } else {
+            assert a.modal == .Paste && a.out.is_empty()
+            assert a.paste is .Some(preview) && preview.text == text && preview.following.is_empty()
+        }
     }
 }

@@ -51,7 +51,15 @@ The same desktop reconnected read-only, then regained write access. An active Br
 
 [BloodEdit](../desktop/src/editor/input.blood) checks the active session, document revision and selection before cutting. A rejected clipboard write or a selection over the 1 MiB paste limit leaves the text intact. On private X11 the [desktop test](../tests/desktop.py) read the cut line with `xclip` and verified that one Undo restored the text and cleared the modified indicator. Clipboard acceptance cannot guarantee delivery to another app.
 
+On private X11, build `9448fe54` passed eight BloodEdit [clipboard sequences](../desktop/src/clipboard.blood) with and without a pause between shortcuts. After Ctrl+V, Ctrl+A selected the updated draft, Ctrl+S saved the pasted text and Ctrl+W prompted before closing. Both detached editors kept their own drafts. Arrow and deletion keys at either end of empty and edited files no longer crashed the desktop.
+
+Terminal binds each paste to its original window, session and stream. [Losing the stream](../desktop/src/transport_tests.blood) discards pending input without replay. In five local checks the terminal test reader received plain text before a queued Return.
+
+Twelve confirmation checks covered local multiline text, local tabs and plain text over simulated SSH. The reader received no bytes before approval or when canceling with a queued Escape, Return on the focused **Cancel** button or a click on **Cancel**. After the clipboard changed, clicking **Paste** sent only the original text and discarded the queued Return. The next keystrokes arrived exactly once without refocusing the terminal.
+
 The [chat composer](../desktop/src/chat.blood) reads the focused field’s caret or selection when Shift+Enter arrives. If it cannot verify the field, draft revision or selection, it leaves the draft unchanged. On each Blood upgrade, compare the [desktop event loop](../desktop/src/turn.blood) with `Runner.next` and rerun the [window and workspace tests](../desktop/src/shell_tests.blood).
+
+Build `9448fe54` passed 34 isolated chat checks. In seven paste cases the draft stayed unsent. The clipboard and checkpoint preserved tabs, Unicode and line breaks, with CRLF converted to LF. Undo restored the previous text in all seven cases.
 
 On private X11, build `cbf1cdec` passed 12 cases with settled and delayed input. After Ctrl+A, Right and Shift+Enter, the [desktop test](../tests/desktop.py) copied all 39 bytes, including the final newline. After Ctrl+A and a click, the newline landed where ordinary typing did. Checks also covered narrowed and second-line selections, Unicode, soft wraps and repeated newlines. Editing each of three chats across two tiles and a detached window preserved both other drafts.
 
@@ -68,6 +76,8 @@ On private X11, the [Browser lifecycle test](performance.md#browser-lifecycle) p
 In the [offline agent test](../host/test/agent.py), closing a detached window returned the shared tab with its form draft intact. The agent verified the draft again while access to a previously revoked tab stayed blocked. The [handoff tests](../desktop/src/control/handoff_tests.blood) kept access scoped to the same tab and document through repeated moves and revoked it on workspace switch.
 
 The [offline chat test](../host/test/chat_stream.py) reopened a thread with a 32 KiB answer, repeated one update and delayed another until after an approval arrived. One fresh snapshot recovered the reply and pending approval. The draft survived, the final reply matched the provider text byte for byte and the provider received one denial. Repeat this [traffic measurement](performance.md#chat-stream-recovery) with a real provider and devbox.
+
+Next, delay a [`chat.send` acknowledgement](../desktop/src/transport.blood), clear the draft and retype the same prompt. Verify the new draft survives the reply. The client currently compares the text with the submitted prompt without checking the draft revision.
 
 | Available in the preview | What to verify on a candidate |
 | --- | --- |

@@ -64,7 +64,7 @@ priv fn confirm(a: App, w: f32, top: f32, t: Palette, mut v: ui.View<Msg>) {
         } else if a.modal == .Paste {
             label(mut v, "destination", "${a.host} · ${a.checkout()}", t.fg, 13.0, true)
             label(mut v, "note", "The pasted text may execute commands.", t.warn, 13.0, true)
-            label(mut v, "sample", short(a.paste, 60), t.muted, 13.0, true, 17u8)
+            if a.paste is .Some(p) { label(mut v, "sample", short(p.text, 60), t.muted, 13.0, true, 17u8) }
         } else {
             let details = control_details(a)
             for i in 0..details.len() { label(mut v, "detail-$i", details[i], if !open && i == 3 { t.warn } else { t.fg }, 13.0, true) }

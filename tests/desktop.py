@@ -55,6 +55,12 @@ def clipboard():
     return sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3)
 
 
+def set_clipboard(data):
+    sp.run(["xclip", "-selection", "clipboard", "-i"], input=data, check=True,
+           stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=3)
+    wait("private clipboard owner", lambda: clipboard() == data)
+
+
 def copy_all():
     key("ctrl+a")
     key("ctrl+c")
@@ -75,7 +81,28 @@ def check_clipboard(expected):
         )
 
 
-def draft_newlines(w):
+def key_batch(pid, started, w, *chords):
+    # Deliver shortcuts in one batch to the verified fixture only.
+    proc = Path(f"/proc/{pid}")
+    fd = os.pidfd_open(pid)
+    try:
+        fields = process_fields(pid)
+        if (int(fields[1]) != os.getpid() or fields[19] != started
+                or not (proc / "exe").samefile(ROOT / "out/bloodos")
+                or not (proc / "cwd").samefile(PROJECT)
+                or x("getactivewindow") != w or x("getwindowfocus", "-f") != w):
+            raise AssertionError("Expected the focused private desktop client")
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        try:
+            wait("paused desktop", lambda: process_fields(pid)[0] == "T", timeout=3)
+            x("key", "--clearmodifiers", *chords)
+        finally:
+            signal.pidfd_send_signal(fd, signal.SIGCONT)
+    finally:
+        os.close(fd)
+
+
+def draft_newlines(pid, started, w):
     type_text("Inspect the parser")
     key("shift+Return")
     type_text("Check its row limit")
@@ -109,6 +136,41 @@ def draft_newlines(w):
     click_selected()
     key("shift+Return")
     check_clipboard(marked.replace(b"X", b"\n"))
+
+    def saved_draft(text):
+        store = Path.home() / ".local/state/bloodos/device"
+        return any(tab["draft"] == text and not tab["started"]
+                   and tab["anchor"] == tab["caret"] == len(text.encode())
+                   for path in store.glob("*.json") for tab in json.loads(path.read_text())["tabs"])
+
+    # Start with a collapsed caret. Select All and Paste share one frame.
+    type_text("replace me")
+    wait("unselected draft", lambda: saved_draft("replace me"))
+    code = "if ready:\r\n\tprint('雪')\n"
+    expected = code.replace("\r\n", "\n")
+    set_clipboard(code.encode())
+    key_batch(pid, started, w, "ctrl+a", "ctrl+v")
+    wait("unsent multiline paste", lambda: saved_draft(expected))
+    set_clipboard(b"sentinel")
+    check_clipboard(expected.encode())
+
+
+def paste_and_undo(pid, started, w):
+    original = MODULE.read_bytes()
+    check_clipboard(original)
+    key("Right")  # Collapse the selection at EOF.
+    key("Right")
+    key("Delete")
+    set_clipboard(b"PASTE")
+
+    key_batch(pid, started, w, "ctrl+v", "ctrl+a", "ctrl+c")
+    wait("paste before select and copy", lambda: clipboard() == original + b"PASTE")
+    key("ctrl+z")
+    key("ctrl+Home")
+    key("Left")
+    key("BackSpace")
+    check_clipboard(original)
+    assert MODULE.read_bytes() == original
 
 
 def cut_and_undo(w):
@@ -272,6 +334,7 @@ class Preview(BaseHTTPRequestHandler):
 
 
 def scenario(pid, start, port):
+    started = process_fields(pid)[19]
     first = wait("BloodOS window", lambda: next(iter(windows()), None))
     focus(first)
     wait("first rendered frame", lambda: screen(first).getextrema()[0][1] > 170)
@@ -282,7 +345,7 @@ def scenario(pid, start, port):
     sample(pid, "Main screen")
     key("ctrl+n")
     time.sleep(0.2)
-    draft_newlines(first)
+    draft_newlines(pid, started, first)
     type_text("Check the CSV import")
     key("Return")
     fixture = Path.home() / "stand-in.log"
@@ -309,6 +372,7 @@ def scenario(pid, start, port):
     time.sleep(0.4)
     key("Return")
     time.sleep(0.5)
+    paste_and_undo(pid, started, first)
     cut_and_undo(first)
     key("ctrl+Home")
     key("shift+End")

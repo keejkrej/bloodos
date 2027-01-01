@@ -110,10 +110,20 @@ struct Choice { title: str, hint: str = "", icon: str = "", job: Job }
 
 struct Snapshot { window: u64, path: str }
 
+struct TerminalPaste {
+    id: u64
+    window: u64
+    stream: u64
+    text: str
+    confirmed: bool = false
+    following: Vec<str> = []
+}
+
 enum Fx {
     Copy(str)
     Cut { id: u64, cut: desktop.editor.Cut }
     Paste { id: u64, terminal: bool }
+    TerminalPaste(TerminalPaste)
     Capture(Snapshot)
     WebOpen { id: u64, url: str, preview: Preview }
     WebInvalidate(u64)
@@ -223,7 +233,7 @@ struct App {
     target: u64 = 0
     cursor: u64 = 0
     capture_due: Option<Snapshot> = .None
-    paste: str = ""
+    paste: Option<TerminalPaste> = .None
     search: ProjectSearch = ProjectSearch {}
     seq: u64 = 0
     pending: Vec<Pending> = []

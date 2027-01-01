@@ -217,8 +217,8 @@ fn App.disconnect(mut a: App, why: str) {
     if a.modal == .Unstored { a.modal = .None; a.want_focus = true }
     a.host_fd = -1
     if a.modal == .Paste { a.modal = .None; a.want_focus = true }
-    a.paste = ""
-    a.effects.retain(|fx| !(fx is .Paste { terminal: true, .. }))
+    a.paste = .None
+    a.effects.retain(|fx| !(fx is .Paste { terminal: true, .. } || fx is .TerminalPaste(_)))
     for chat in mut a.chats {
         chat.approvals = []
         chat.answered = []
@@ -323,10 +323,11 @@ fn App.drop_stream(mut a: App, i: u64, ended: bool) {
     a.terms[i].resize_due = false
     if a.modal == .Paste && a.target == id {
         a.modal = .None
-        a.paste = ""
+        a.paste = .None
         a.want_focus = true
     }
-    a.effects.retain(|fx| !(fx is .Paste { id: dest, terminal } && terminal && dest == id))
+    a.effects.retain(|fx| !(fx is .Paste { id: dest, terminal } && terminal && dest == id)
+        && !(fx is .TerminalPaste(p) && p.id == id))
     if ended {
         a.terms[i].ended = true
         a.checkpoint()
@@ -339,8 +340,10 @@ fn App.term_action(mut a: App, id: u64, move action: desktop.terminal.Action, re
     match action {
         .None => {}
         .Send { data } => {
+            if !active { return }
+            if !reply && a.after_paste(id, a.terms[i].stream, data) { return }
             let key = a.terms[i].key.clone()
-            if active { a.issue(id, Request { op: "terminal.input", session: key, data, reply }) }
+            a.issue(id, Request { op: "terminal.input", session: key, data, reply })
         }
         .Resize { cols, rows } => {
             let key = a.terms[i].key.clone()
@@ -361,10 +364,12 @@ fn App.term_action(mut a: App, id: u64, move action: desktop.terminal.Action, re
     }
 }
 
-fn App.paste_term(mut a: App, id: u64, text: str) {
+fn App.paste_term(mut a: App, id: u64, text: str, move following: Vec<str> = []) {
     let i = a.term(id) ?? return
     let action = desktop.terminal.paste(mut a.terms[i].pane, text)
+    if !(action is .Send { .. }) { return }
     a.term_action(id, move action)
+    for data in move following { a.term_action(id, .Send { data: move data }) }
 }
 
 priv fn App.restore_resources(mut a: App, view: u64, r: Reply) {

@@ -191,6 +191,15 @@ fn input(mut b: Buffer, e: ui.InputEvent, root: ui.Id, cell: f32, mut cmds: ui.C
     .None
 }
 
+priv fn adjacent_grapheme(value: str, at: u64, back: bool) -> u64 {
+    if back {
+        if at == 0 { return at }
+        return std.text.prev_grapheme(value, at)
+    }
+    if at == value.len() { return at }
+    std.text.next_grapheme(value, at)
+}
+
 fn key_press(mut b: Buffer, key: ui.KeyIn, mods: ui.Mods) -> Action {
     let cmd = mods.cmd || mods.ctrl
     let lo = smaller(b.anchor, b.caret)
@@ -228,10 +237,7 @@ fn key_press(mut b: Buffer, key: ui.KeyIn, mods: ui.Mods) -> Action {
         .Space => insert(mut b, " ")
         .Escape => { b.finding = false; b.query_focused = false }
         .Backspace | .Delete if !b.truncated => {
-            if lo == hi {
-                b.anchor = if key is .Backspace { std.text.prev_grapheme(b.value, at) }
-                    else { std.text.next_grapheme(b.value, at) }
-            }
+            if lo == hi { b.anchor = adjacent_grapheme(b.value, at, key is .Backspace) }
             if b.anchor != at { insert(mut b, "") }
         }
         .Home => place(mut b, if cmd { 0u64 } else { start }, mods.shift)
@@ -241,8 +247,7 @@ fn key_press(mut b: Buffer, key: ui.KeyIn, mods: ui.Mods) -> Action {
         }
         .Left | .Right => {
             let to = if !mods.shift && hi != lo { if key is .Left { lo } else { hi } }
-                else if key is .Left { std.text.prev_grapheme(b.value, at) }
-                else { std.text.next_grapheme(b.value, at) }
+                else { adjacent_grapheme(b.value, at, key is .Left) }
             place(mut b, to, mods.shift)
         }
         .Up | .Down | .PageUp | .PageDown => {

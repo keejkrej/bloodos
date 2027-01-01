@@ -196,7 +196,7 @@ fn App.act(mut a: App, job: Job, mut cmds: ui.Cmds<Msg>) {
         .Theme => a.dark = !a.dark
         .Show(panel) => a.show(panel)
         .Reconnect => a.effects.push(.Reconnect)
-        .Cancel => a.paste = ""
+        .Cancel => a.paste = .None
     }
 }
 
@@ -365,11 +365,12 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .ConfirmPaste => {
             if a.modal != .Paste { return }
-            let data = a.paste.clone()
-            let id = a.target
             a.modal = .None
-            a.paste = ""
-            a.paste_term(id, data)
+            let p = std.mem.replace(mut a.paste, .None) ?? return
+            if p.id == a.target {
+                p.confirmed = true
+                a.effects.push(.TerminalPaste(move p))
+            }
         }
         .Send(id) => a.send_chat(id)
         .Stop(id) => {

@@ -454,3 +454,48 @@ test "desktop turn driver follows Blood Runner.next across window and workspace 
         assert actual == [1, 2, 3, 2, 1]
     }
 }
+
+priv fn editor_key(mut a: App, id: u64, ch: u32) {
+    let event = ui.InputEvent {
+        kind: .Key { key: .Char { ch }, repeat: false }, mods: ui.Mods { cmd: true }
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 720.0, h: 400.0 }, time_ns: 1
+    }
+    let msg = Msg.Editor { id, msg: .Input { event, root: ui.key("root"), cell: 8.0 } }
+    route(mut a, Routed { id: a.window, msg: move msg }, mut ui.Cmds.new<Routed>())
+}
+
+test "editor paste precedes selection and save even with unrelated work pending" {
+    let a = fixture()
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "a.txt", false)
+    a.files.push(File { id, buffer: desktop.editor.open("a.txt", "keep", "base") })
+    a.effects.push(.WebInvalidate(7))
+    editor_key(mut a, id, 'v')
+    let .Some(.Paste { id: dest, terminal: false }) = a.take_clip(1) else { assert false; return }
+    a.accept_paste(dest, false, "new ")
+    editor_key(mut a, id, 'a')
+    assert desktop.editor.text(a.files[0].buffer) == "new keep" && a.sessions.rows[0].dirty
+    let sel = desktop.editor.recovery_caret(a.files[0].buffer)
+    assert sel.anchor == 0 && sel.caret == 8
+    editor_key(mut a, id, 's')
+    let request: Request = std.json.decode(a.out[0])?
+    assert request.op == "file.write" && request.text == "new keep"
+    assert a.effects.len() == 1 && a.effects[0] is .WebInvalidate(7)
+}
+
+test "editor paste cannot target a hidden tab or a modal and can undo offline" {
+    let a = fixture()
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "a.txt", false)
+    a.files.push(File { id, buffer: desktop.editor.open("a.txt", "keep", "base") })
+    a.start(.Chat)
+    a.accept_paste(id, false, "hidden")
+    a.visit(id)
+    a.show(.Commands)
+    a.accept_paste(id, false, "covered")
+    assert desktop.editor.text(a.files[0].buffer) == "keep"
+    a.modal = .None
+    a.disconnect("offline")
+    a.accept_paste(id, false, "local ")
+    assert desktop.editor.text(a.files[0].buffer) == "local keep" && a.out.is_empty()
+    editor_key(mut a, id, 'z')
+    assert desktop.editor.text(a.files[0].buffer) == "keep" && !a.sessions.rows[0].dirty
+}

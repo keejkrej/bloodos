@@ -8,13 +8,17 @@
 namespace desktop
 
 priv fn resolve_shortcut(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, a: App, mut event: Routed) {
-    let .ChatNewline(id) = event.msg else { return }
+    if !(event.msg is .ChatNewline(_) || event.msg is .ChatInput { change, .. } && change.operation is .Paste) { return }
     let ix = slot ?? return
     if r.slot_id(ix) != event.id { return }
     let win = r.take_slot(ix) ?? return
     defer r.restore_slot(ix, move win)
-    let edit = newline_target(a, win.session.scene, event.id, id) ?? return
-    event.msg = edit.newline()
+    if event.msg is .ChatNewline(id) {
+        let edit = newline_target(a, win.session.scene, event.id, id) ?? return
+        event.msg = edit.newline()
+    } else {
+        restore_chat_paste(a, win.session.scene, event.id, mut event.msg)
+    }
 }
 
 /// Complete a phase, returning every borrowed slot before advancing the
@@ -40,7 +44,14 @@ priv fn drain_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App, move start: ui
             .On { slot, msg } => {
                 resolve_shortcut(mut r, slot, a, mut msg)
                 let cmds = r.begin_on_any(slot)
+                let window = msg.id
+                let before = a.effects.len()
                 route(mut a, move msg, mut cmds)
+                // Clipboard operations belong to this input. Later keys can
+                // change the selection, save the draft or replace the clipboard.
+                if a.take_clip(before) is .Some(clip) && slot is .Some(ix) && r.slot_id(ix) == window && a.window == window {
+                    a.clipboard(r.window_handle(window), move clip)
+                }
                 work = r.end_on_any(slot, move cmds)
             }
         }

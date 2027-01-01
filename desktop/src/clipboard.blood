@@ -1,0 +1,103 @@
+namespace desktop
+
+/// One input may request one clipboard operation. Consume only its own
+/// effect, leaving host work and earlier terminal deliveries in order.
+fn App.take_clip(mut a: App, before: u64) -> Option<Fx> {
+    if before >= a.effects.len() { return .None }
+    match a.effects[before] {
+        .Copy(_) | .Cut { .. } | .Paste { .. } => .Some(a.effects.remove(before) ?? return .None)
+        _ => .None
+    }
+}
+
+fn App.clipboard(mut a: App, handle: u64, move op: Fx) needs { ui.WindowHost } {
+    if a.modal != .None { return }
+    match move op {
+        .Copy(s) => { if !desktop.device.copy(handle, s) { a.warning = "Clipboard unavailable." } }
+        .Cut { id, cut } => a.cut_clip(handle, id, cut)
+        .Paste { id, terminal } => {
+            if !a.clip_target(id) { return }
+            let text = desktop.device.read(handle) ?? {
+                // A failed paste must also suppress a queued Return.
+                if terminal { a.accept_paste(id, true, "") }
+                a.warning = "Clipboard unavailable."
+                return
+            }
+            a.accept_paste(id, terminal, move text)
+        }
+        _ => {}
+    }
+}
+
+priv fn App.clip_target(a: App, id: u64) -> bool {
+    a.modal == .None && a.window_of(id) == a.window && a.sessions.active == id && a.placement(id) is .Some(_)
+}
+
+fn App.cut_clip(mut a: App, handle: u64, id: u64, cut: desktop.editor.Cut) needs { ui.WindowHost } {
+    let i = a.file(id) ?? return
+    if a.sessions.active != id || a.modal != .None || a.files[i].refreshing
+        || !desktop.editor.cut_current(a.files[i].buffer, cut) {
+        a.warning = "Cut canceled. Select the text and try again."
+        return
+    }
+    let copied = desktop.device.copy(handle, cut.data)
+    if !desktop.editor.finish_cut(mut a.files[i].buffer, cut, copied) {
+        a.warning = "Clipboard unavailable."
+        return
+    }
+    let dirty = a.files[i].buffer.dirty
+    desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+}
+
+fn App.accept_paste(mut a: App, id: u64, terminal: bool, move text: str) {
+    if !a.clip_target(id) { return }
+    if terminal {
+        let i = a.term(id) ?? return
+        if !a.term_active(i) { return }
+        // Read in key order. Let queued host events invalidate the stream
+        // before any terminal input or confirmation is delivered.
+        a.effects.push(.TerminalPaste(TerminalPaste { id, window: a.window, stream: a.terms[i].stream, text: move text }))
+    } else if a.file(id) is .Some(i) {
+        desktop.editor.paste(mut a.files[i].buffer, text)
+        let dirty = a.files[i].buffer.dirty
+        desktop.sessions.set_dirty(mut a.sessions, id, dirty)
+    }
+}
+
+/// Keep a burst of keystrokes with the preceding paste. Only a successful
+/// delivery to this same stream may release those bytes to the PTY.
+fn App.after_paste(mut a: App, id: u64, stream: u64, data: str) -> bool {
+    let i = a.effects.len()
+    while i > 0 {
+        i -= 1
+        if a.effects[i] is .TerminalPaste(p) && p.id == id && p.stream == stream {
+            let item = std.mem.replace(mut a.effects[i], .Paste { id, terminal: true })
+            let .TerminalPaste(queued) = move item else { return true }
+            queued.following.push(data.clone())
+            a.effects[i] = .TerminalPaste(move queued)
+            return true
+        }
+    }
+    false
+}
+
+fn App.deliver_paste(mut a: App, move p: TerminalPaste) {
+    if p.text.is_empty() { return }
+    let i = a.term(p.id) ?? return
+    if a.window != p.window || !a.clip_target(p.id) || !a.term_active(i) || a.terms[i].stream != p.stream { return }
+    // VT permits tabs, but a shell can interpret them as completion requests.
+    let confirm = a.remote || vt.check_paste(p.text) is .Unsafe { .. } || p.text.contains("\t")
+    if confirm && !p.confirmed {
+        // Keys typed before the prompt appeared cannot authorize or
+        // accompany the paste, even after the user later approves it.
+        p.following = []
+        a.target = p.id
+        a.paste = .Some(move p)
+        a.show(.Paste)
+    } else {
+        // The confirmation button is gone. Restore its terminal unless
+        // the user has since requested focus in the sidebar.
+        if p.confirmed && a.row_focus == 0 { a.want_focus = true }
+        a.paste_term(p.id, p.text, move p.following)
+    }
+}

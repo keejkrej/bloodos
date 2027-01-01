@@ -40,7 +40,7 @@ test "recovery serializes only device state and restores order, detached windows
     a.dark = false
     a.sessions.grouped = false
     desktop.sessions.toggle_group(mut a.sessions, .Browser)
-    a.paste = "PRIVATE-CLIPBOARD"
+    a.paste = .Some(TerminalPaste { id: 4, window: a.window, stream: 7, text: "PRIVATE-CLIPBOARD" })
     let .Some(s) = a.snapshot() else { assert false; return }
     let raw = std.json.encode(s)
     assert !raw.contains("PRIVATE-") && !raw.contains("https://")

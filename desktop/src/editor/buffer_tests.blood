@@ -92,6 +92,37 @@ test "Line and grapheme movement, selection, clipboard, and CRLF replacement" {
     assert text(b) == "AB\r\n\r\nsecond"
 }
 
+test "Editor boundary keys leave empty and nonempty drafts unchanged" {
+    for data in ["", "keep-", "é✌️\r\n"] {
+        let b = open("main", data, "a")
+        let rev = edit_version(b)
+        for key in [ui.KeyIn.Left, .Backspace, .Right, .Delete] {
+            let edge = if key is .Right || key is .Delete { data.len() } else { 0u64 }
+            place(mut b, edge, false)
+            let _ = key_press(mut b, key, ui.Mods {})
+            let _ = key_press(mut b, key, ui.Mods { shift: true })
+            assert b.caret == edge && b.anchor == edge
+            assert text(b) == data && !b.dirty && edit_version(b) == rev
+        }
+    }
+}
+
+test "Editor boundary keys preserve extended selections and delete whole graphemes" {
+    let b = open("main", "é✌️", "a")
+    let extend = ui.Mods { shift: true }
+    let _ = key_press(mut b, .Right, extend)
+    let _ = key_press(mut b, .Right, extend)
+    let _ = key_press(mut b, .Right, extend)
+    assert b.anchor == 0 && b.caret == b.value.len()
+    let _ = key_press(mut b, .Left, ui.Mods {})
+    assert b.anchor == 0 && b.caret == 0
+    let _ = key_press(mut b, .Delete, ui.Mods {})
+    assert text(b) == "✌️" && b.caret == 0
+    let _ = key_press(mut b, .Right, ui.Mods {})
+    let _ = key_press(mut b, .Backspace, ui.Mods {})
+    assert text(b) == "" && b.caret == 0
+}
+
 test "Cut preserves the selection until the clipboard accepts it" {
     let b = open("main", "A✌️B", "a")
     place(mut b, 1, false)
