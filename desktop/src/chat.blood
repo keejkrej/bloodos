@@ -333,8 +333,8 @@ priv fn bound_field(w: ui.Scene<Routed>, key: ui.Id, paste: bool) -> Option<ui.e
     .None
 }
 
-/// Keyboard navigation and pointer selection live in the scene. The model
-/// only remembers the selection that was last declared to the text field.
+/// Keyboard navigation and pointer selection can move ahead of the model
+/// until the next message or the end of the current input batch.
 fn newline_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64) -> Option<DraftTarget> {
     draft_target(a, w, win, id, false)
 }
@@ -377,6 +377,33 @@ priv fn draft_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64, paste: bool
     .Some(DraftTarget { id, selection: ui.FieldSelection { anchor, caret }, rev: draft.rev })
 }
 
+/// Arrow keys and pointer hits can repaint the native field without a
+/// ChatInput. Mirror only a settled selection in its owning visible pane.
+fn App.sync_draft(mut a: App, mut w: ui.Scene<Routed>, win: u64) -> bool {
+    let decl = w.eph.declared_selection ?? return false
+    let caret = w.eph.caret ?? return false
+    let anchor = if w.eph.selection is .Some(s) { s.anchor } else { caret.at }
+    // Skip layout and session lookups on idle turns and ordinary edits.
+    if decl.anchor == anchor.to_u64() && decl.caret == caret.at.to_u64() { return false }
+    if w.eph.deferred_selection is .Some(_) || w.eph.grip is .Some(g) && g.target.owner.key == caret.field.bits { return false }
+    let panes = geometry(a.profile(win))
+    for id in [panes.first.id, panes.second.id] {
+        if id == 0 { continue }
+        let target = draft_target(a, w, win, id, false) ?? continue
+        let i = a.chat(id) ?? continue
+        a.chats[i].draft.select(target.selection.anchor, target.selection.caret)
+        // Acknowledge the local offsets we accepted. End at a soft wrap
+        // can redeclare zero on the next row after starting at zero here.
+        // Blood otherwise keeps the previous row's end as a live offset.
+        decl.anchor = anchor.to_u64()
+        decl.caret = caret.at.to_u64()
+        w.eph.declared_selection = .Some(decl)
+        a.checkpoint()
+        return true
+    }
+    false
+}
+
 /// TextField flattens clipboard text before dispatch. Recover only the
 /// matching paste from the originating scene, without reading the host again.
 fn restore_chat_paste(a: App, w: ui.Scene<Routed>, win: u64, mut msg: Msg) {
@@ -400,8 +427,12 @@ priv fn jump_draft(chat: Chat, at: u64) -> Msg {
 
 priv fn draft_lines(chat: Chat, width: f32) -> Vec<ChatRow> {
     let rows: Vec<ChatRow> = []
-    // Keep multi-line selections intact for native copy, cut and replacement.
-    if chat.draft.selection.empty() { append_lines(mut rows, 0, chat.draft.value, width - 34.0, false) }
+    // Only selections spanning rows need a single field for copy and edits.
+    let sel = chat.draft.selection
+    append_lines(mut rows, 0, chat.draft.value, width - 34.0, false)
+    if !sel.empty() && rows.find_index(|r| r.start <= sel.start() && sel.end() <= r.end) is .None {
+        rows.clear()
+    }
     if rows.is_empty() { rows.push(ChatRow { message: 0, end: chat.draft.value.len() }) }
     else if chat.draft.value.ends_with("\n") {
         let last = chat.draft.value.len()
@@ -412,9 +443,11 @@ priv fn draft_lines(chat: Chat, width: f32) -> Vec<ChatRow> {
 
 priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, fill: ui.Color, t: Palette, mut v: ui.View<Msg>) {
     let id = chat.id
-    let caret = chat.draft.selection.caret
+    let sel = chat.draft.selection
+    let caret = sel.caret
     let at_break = caret < chat.draft.value.len() && chat.draft.value.byte(caret) == 10
-    let active = lines.find_index(|r| r.end > caret || (r.end == caret && at_break)) ?? (lines.len() - 1)
+    let active = if !sel.empty() { lines.find_index(|r| r.end >= sel.end()) ?? 0 }
+        else { lines.find_index(|r| r.end > caret || (r.end == caret && at_break)) ?? (lines.len() - 1) }
     let first = if active >= limit { active + 1 - limit } else { 0u64 }
     let hint = if chat.status == "running" { "Draft a follow-up" } else { "Ask anything…" }
     let st = v.style(ui.Style {
@@ -431,13 +464,15 @@ priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, fill: ui.Color,
                 v.text_field("draft", hint, chat.draft, spec, { move ch => Msg.ChatInput { id, change: ch } })
             } else {
                 let part = ui.TextField { value: text.clone(), rev: chat.draft.rev }
-                part.select(caret - start, caret - start)
+                part.select(sel.anchor - start, caret - start)
                 v.text_field("draft", hint, part, spec, { move ch => Msg.ChatInput {
                     id, change: draft_change(move ch, start, text.len(), chat.draft.value.len())
                 } })
                 if i > 0 {
                     v.on_key(.Up, ui.Mods {}, jump_draft(chat, lines[i - 1].start))
-                    if caret == start { v.on_key(.Left, ui.Mods {}, jump_draft(chat, std.text.prev_grapheme(chat.draft.value, start))) }
+                    if sel.empty() && caret == start {
+                        v.on_key(.Left, ui.Mods {}, jump_draft(chat, std.text.prev_grapheme(chat.draft.value, start)))
+                    }
                 }
                 if i + 1 < lines.len() { v.on_key(.Down, ui.Mods {}, jump_draft(chat, lines[i + 1].start)) }
             }
@@ -710,6 +745,18 @@ priv fn selected_draft(mut c: Chat) -> ui.Scene<Msg> {
     let _ = w.step_with(c, mut sh, ui.OutlineText {}, draft_test_draw)
     w.input_with(mut c, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draft_test_draw, draft_test_handle)
     w
+}
+
+test "chat row selection stays wrapped until it crosses a visual line" {
+    let c = Chat { id: 1, key: "test" }
+    c.draft.set("words that wrap for a small window")
+    let lines = draft_lines(c, 156.0)
+    assert lines.len() > 1
+    let at = lines[0].end
+    c.draft.select(at - 2, at)
+    assert draft_lines(c, 156.0).len() == lines.len()
+    c.draft.select(at + 1, at - 2)
+    assert draft_lines(c, 156.0).len() == 1
 }
 
 test "chat Ctrl+A reselects after Right collapses a previous selection" {

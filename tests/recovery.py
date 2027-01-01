@@ -140,12 +140,24 @@ def clean_restart(log):
         ui.evidence(w, "01-initial-draft")
         path = checkpoint("initial chat draft on private disk", lambda tabs: draft(tabs, DRAFT))
         assert not path.stat().st_mode & 0o077 and not path.parent.stat().st_mode & 0o077
+        # Copy selected the whole draft. Move the caret without editing.
+        ui.key("Right")
+        ui.key("Left")
         close(app)
+        chat, = snapshot(path)
+        assert chat["anchor"] == chat["caret"] == len(DRAFT) - 1
     return path, blank
+
+
+def followup_selection(tabs, anchor, caret):
+    return any(t["draft"] == FOLLOWUP and (t["anchor"], t["caret"]) == (anchor, caret) for t in tabs)
 
 
 def populate_and_kill(log, port, path):
     with launch(log) as (app, w):
+        ui.type_text("x")
+        copy_all(DRAFT[:-1] + "x" + DRAFT[-1])
+        ui.type_text(DRAFT)
         copy_all(DRAFT)
         ui.evidence(w, "02-normal-restart")
         ui.key("Return")
@@ -153,6 +165,10 @@ def populate_and_kill(log, port, path):
         time.sleep(.5)
         ui.type_text(FOLLOWUP)
         copy_all(FOLLOWUP)
+        ui.key("Right")
+        ui.key("shift+Left")
+        end = len(FOLLOWUP)
+        ui.wait("backward chat selection", lambda: followup_selection(snapshot(path), end, end - 1))
 
         ui.key("ctrl+t")
         time.sleep(.25)
@@ -169,10 +185,15 @@ def populate_and_kill(log, port, path):
         edit(ui.MODULE.name, EDITOR)
         edit(ui.SOURCE.name, CONFLICT)
         ui.command(DRAFT)
+        ui.type_text("x")
+        copy_all(FOLLOWUP[:-1] + "x")
+        ui.type_text(FOLLOWUP)
         copy_all(FOLLOWUP)
+        ui.key("Left")
+        ui.key("shift+Right")
 
         def complete(tabs):
-            return (len(tabs) == 5 and all(draft(tabs, text) for text in (EDITOR, CONFLICT, FOLLOWUP))
+            return (len(tabs) == 5 and draft(tabs, EDITOR) and draft(tabs, CONFLICT) and followup_selection(tabs, 0, 1)
                     and sum(t.get("dirty", False) for t in tabs) == 2)
 
         assert checkpoint("two hidden dirty editors and follow-up", complete) == path
@@ -268,6 +289,11 @@ def reload_confirmation(w, path):
 def restore(log, path):
     ui.SOURCE.write_text(EXTERNAL)
     with launch(log) as (app, w):
+        ui.set_clipboard(b"sentinel")
+        ui.key("ctrl+c")
+        ui.wait("chat selection after crash", lambda: ui.clipboard() == FOLLOWUP[:1].encode())
+        ui.key("shift+Left")
+        ui.wait("forward selection collapsed to start", lambda: followup_selection(snapshot(path), 0, 0))
         copy_all(FOLLOWUP)
         ui.evidence(w, "06-restored")
         with launch(log) as (other, second):

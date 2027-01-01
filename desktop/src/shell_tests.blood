@@ -165,6 +165,88 @@ priv fn chat_break(mut w: ui.Scene<Routed>, mut a: App) {
         })
 }
 
+test "chat selection persists across repeated caret moves without editing the draft" {
+    let a = fixture()
+    let w = chat_scene(mut a, "one\nb🧑‍💻c")
+    a.recovery.writable = true
+    let rev = a.chats[0].draft.rev
+    let clock = a.sessions.clock
+    assert !a.sync_draft(mut w, 1)
+    assert a.recovery.due == 0
+    for step in [(ui.KeyIn.Left, "c"), (ui.KeyIn.Left, "🧑‍💻c"), (ui.KeyIn.Right, "c"), (ui.KeyIn.Right, "")] {
+        let (key, selected) = step
+        w.input_with(mut a, .Key { key, mods: ui.Mods { shift: true } }, test_stage, test_route)
+        assert a.sync_draft(mut w, 1)
+        assert a.recovery.due != 0 && a.chats[0].draft.rev == rev && a.sessions.clock == clock
+        let .Some(s) = a.snapshot() else { assert false; return }
+        assert s.tabs[0].anchor == "one\nb🧑‍💻c".len() && s.tabs[0].caret == s.tabs[0].anchor - selected.len()
+        assert a.chats[0].draft.selected() == selected
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        assert !a.sync_draft(mut w, 1)
+    }
+    w.input_with(mut a, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    assert a.chats[0].draft.value == ""
+}
+
+test "chat Left and Right collapse a backwards visual line selection to its own edges" {
+    for key in [ui.KeyIn.Left, ui.KeyIn.Right] {
+        let a = fixture()
+        let w = chat_scene(mut a, "one\nbc")
+        for _ in 0..2 {
+            w.input_with(mut a, .Key { key: .Left, mods: ui.Mods { shift: true } }, test_stage, test_route)
+        }
+        assert a.sync_draft(mut w, 1) && a.chats[0].draft.selected() == "bc"
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        w.input_with(mut a, .Key { key }, test_stage, test_route)
+        w.input_with(mut a, .Commit { text: "!" }, test_stage, test_route)
+        let expected = if key is .Left { "one\n!bc" } else { "one\nbc!" }
+        assert a.chats[0].draft.value == expected
+    }
+}
+
+test "chat End advances exactly once when adjacent soft wraps both declare offset zero" {
+    let a = fixture()
+    let text = ""
+    for _ in 0..300 { text.push("x") }
+    let w = chat_scene(mut a, text.clone())
+    a.chats[0].draft.select(1, 1)
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    for key in [ui.KeyIn.Home, ui.KeyIn.End] {
+        w.input_with(mut a, .Key { key }, test_stage, test_route)
+        assert a.sync_draft(mut w, 1)
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    }
+    let at = a.chats[0].draft.selection.caret
+    assert at > 0 && at * 3 < text.len() && !a.sync_draft(mut w, 1)
+    w.input_with(mut a, .Commit { text: "!" }, test_stage, test_route)
+    assert a.chats[0].draft.value == "${text[0..at]}!${text[at..text.len()]}"
+}
+
+test "chat ignores unsettled, obscured and stale scene selections" {
+    let a = fixture()
+    let w = chat_scene(mut a, "draft")
+    w.input_with(mut a, .Key { key: .Left }, test_stage, test_route)
+    let field = w.focused()
+    w.eph.press = field
+    assert !a.sync_draft(mut w, 1)
+    w.eph.press = ui.Id.none()
+    w.eph.deferred_selection = w.eph.declared_selection
+    assert !a.sync_draft(mut w, 1)
+    w.eph.deferred_selection = .None
+    let _ = w.eph.set_preedit(field, std.bytes.of_str("x").view_of(), 0, 1)
+    assert !a.sync_draft(mut w, 1)
+    let _ = w.eph.clear_preedit()
+    a.show(.History)
+    assert !a.sync_draft(mut w, 1)
+    a.modal = .None
+    a.chats[0].draft.set("new draft")
+    assert !a.sync_draft(mut w, 1) && a.chats[0].draft.selection.caret == 9
+}
+
 test "chat Shift+Enter follows the collapsed native selection, even before another frame" {
     let a = fixture()
     let w = chat_scene(mut a, "abc")
@@ -422,6 +504,9 @@ test "chat Shift+Enter reads a visual line in the correct tile even from another
     assert a.window != 1
     let .Some(snapshot) = newline_target(a, w, 1, 1) else { assert false; return }
     assert snapshot.selection.caret == caret && snapshot.selection.anchor == caret
+    assert !a.sync_draft(mut w, 2)
+    assert a.sync_draft(mut w, 1)
+    assert a.window == 2 && a.sessions.active == 3 && a.chats[0].draft.selection.caret == caret
     route(mut a, Routed { id: 1, msg: snapshot.newline() }, mut ui.Cmds.new<Routed>())
     assert a.chats[0].draft.value == "${before[0..caret]}\n."
     assert a.window == 1 && a.chats[1].draft.value == "other"

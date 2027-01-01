@@ -65,6 +65,8 @@ Twelve confirmation checks covered local multiline text, local tabs and plain te
 
 The [chat composer](../desktop/src/chat.blood) reads the focused field’s caret or selection when Shift+Enter arrives. If it cannot verify the field, draft revision or selection, it leaves the draft unchanged. On each Blood upgrade, compare the [desktop event loop](../desktop/src/turn.blood) with `Runner.next` and rerun the [window and workspace tests](../desktop/src/shell_tests.blood).
 
+On private X11, narrowing a full chat selection to the last letter and switching tabs in build `ae1cd9c9` left the entire draft selected on return. In build `8945bb01`, the [recovery test](../tests/recovery.py) replaced only that letter. A caret moved without typing survived Quit, and a forward selection survived a forced stop. Separate checks covered selecting `é` in a multiline draft and clicking before Shift+Right. Dragging to select text still needs work.
+
 Build `9448fe54` passed 34 isolated chat checks. In seven paste cases the draft stayed unsent. The clipboard and checkpoint preserved tabs, Unicode and line breaks, with CRLF converted to LF. Undo restored the previous text in all seven cases.
 
 On private X11, build `cbf1cdec` passed 12 cases with settled and delayed input. After Ctrl+A, Right and Shift+Enter, the [desktop test](../tests/desktop.py) copied all 39 bytes, including the final newline. After Ctrl+A and a click, the newline landed where ordinary typing did. Checks also covered narrowed and second-line selections, Unicode, soft wraps and repeated newlines. Editing each of three chats across two tiles and a detached window preserved both other drafts.
