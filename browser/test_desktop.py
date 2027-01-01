@@ -116,13 +116,23 @@ def open_page(url):
     key("Return")
 
 
-def check_address(url):
-    sp.run(["xclip", "-selection", "clipboard", "-i"], input=b"sentinel",
-           stdout=sp.DEVNULL, stderr=sp.DEVNULL, check=True, timeout=3)
-    key("ctrl+l")
-    key("ctrl+c")
-    text = sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3).decode()
-    assert text == url, "Fresh address copy did not match the expected URL"
+def check_address(url, *, pending=()):
+    # A same-document URL update can arrive between selection and copy,
+    # clearing the selection. Only retry observation, never the history step.
+    deadline = time.monotonic() + 9
+    while True:
+        sp.run(["xclip", "-selection", "clipboard", "-i"], input=b"sentinel",
+               stdout=sp.DEVNULL, stderr=sp.DEVNULL, check=True, timeout=3)
+        key("ctrl+l")
+        key("ctrl+c")
+        text = sp.check_output(["xclip", "-selection", "clipboard", "-o"], timeout=3).decode()
+        if text == url:
+            return
+        if text != "sentinel" and text not in pending:
+            raise AssertionError("Copied an unexpected address")
+        if not pending or time.monotonic() >= deadline:
+            raise AssertionError("Clipboard still holds the sentinel" if text == "sentinel"
+                                 else "Address still shows a previous history entry")
 
 
 def local_lifecycle(folder, app, w, color, server, helper):
@@ -340,12 +350,11 @@ def scenario(folder, binary, decoy, first, second, local=False):
         # Push four same-document entries, then traverse two interior ones.
         # Both history controls stay enabled, so WebKit need not emit a load.
         x("mousemove", "--window", w, 530, 155, "click", 1)
-        time.sleep(.4)
-        check_address(logical + "/phase-4")
-        key("alt+Left")
-        check_address(logical + "/phase-3")
-        key("alt+Left")
-        check_address(logical + "/phase-2")
+        history = [logical + "/next"] + [f"{logical}/phase-{n}" for n in range(1, 5)]
+        check_address(history[4], pending=history[:4])
+        for n in (3, 2):
+            key("alt+Left")
+            check_address(history[n], pending=[history[n + 1]])
         # A stuck Loading label occupies the trailing edge of the toolbar.
         bar = ImageGrab.grab(bbox=(x0+1120, y0+63, x0+1183, y0+92))
         assert not any(b > r + 35 and b > 180 for r, _, b in bar.getdata()), "stuck Loading"
