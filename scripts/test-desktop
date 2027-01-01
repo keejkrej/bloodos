@@ -12,11 +12,12 @@ case "${1:-}" in
     --startup) entry=tests/startup.py ;;
     --browser-lifecycle) entry=tests/browser_lifecycle.py; options=("${@:2}") ;;
     --window-lifecycle) entry=tests/window_lifecycle.py; options=("${@:2}") ;;
+    --trim-latency) entry=tests/trim_latency.py; options=("${@:2}") ;;
     --stress) entry=tests/stress.py ;;
     --recovery) entry=tests/recovery.py ;;
     --organization) entry=tests/organization.py ;;
     --search) entry=tests/project_search.py ;;
-    *) echo "Usage: scripts/test-desktop [--agent | --chat-stream | --ssh | --startup | --browser-lifecycle [cycles [idle_seconds]] | --window-lifecycle [cycles [settle_seconds]] | --stress | --recovery | --organization | --search]" >&2; exit 2 ;;
+    *) echo "Usage: scripts/test-desktop [--agent | --chat-stream | --ssh | --startup | --browser-lifecycle [cycles [idle_seconds]] | --window-lifecycle [cycles [settle_seconds]] | --trim-latency [pairs] | --stress | --recovery | --organization | --search]" >&2; exit 2 ;;
 esac
 for tool in xvfb-run dbus-run-session openbox xdotool xwininfo xclip node git python3; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
@@ -49,6 +50,9 @@ cleanup_desktop() {
     exit "$status"
 }
 trap cleanup_desktop EXIT
+if [[ "$entry" == tests/trim_latency.py ]]; then
+    cc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared tests/trim_observer.c -o "$lab/trim_observer.so" -ldl
+fi
 proof=$(mktemp -d /tmp/bloodos-evidence.XXXXXXXX)
 echo "Evidence saved to $proof"
 mkdir -p "$lab"/{home,run,bin,project,state}

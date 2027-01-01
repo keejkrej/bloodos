@@ -1,6 +1,7 @@
 """Measure the echo in the private Xvfb window without spawning a process per key."""
 
 import ctypes as C
+from contextlib import contextmanager
 from time import monotonic_ns, sleep
 
 from PIL import ImageChops
@@ -13,7 +14,8 @@ def _bind(library, name, result, *args):
     return f
 
 
-def measure(window, screen, panel, label, content_left):
+@contextmanager
+def calibrated(window, screen, panel, label, content_left):
     # Both libraries are dependencies of xdotool. Sample through the same X11
     # connection as the injected keys. No mirror renderer or app hooks.
     ptr, byte, integer, uint, ulong = C.c_void_p, C.c_ubyte, C.c_int, C.c_uint, C.c_ulong
@@ -27,6 +29,7 @@ def measure(window, screen, panel, label, content_left):
     pixel = _bind(x11, "XGetPixel", ulong, ptr, integer, integer)
     release = _bind(x11, "XDestroyImage", integer, ptr)
     flush = _bind(x11, "XFlush", integer, ptr)
+    sync = _bind(x11, "XSync", integer, ptr, integer)
     display = open_display(None)
     if not display:
         raise RuntimeError("The X11 echo probe needs the private test display.")
@@ -82,19 +85,36 @@ def measure(window, screen, panel, label, content_left):
         inject(delete_x)
         sleep(.3)
         assert before != after and before == sample(), f"Unstable {label} echo"
-        samples = []
-        for code in [type_x, delete_x] * 50:
-            expected = after if code == type_x else before
+
+        def echo(delete=False, confirm=False):
+            expected = before if delete else after
+            if confirm and sample() == expected:
+                raise AssertionError(f"Stale {label} echo at {rect}")
             start = monotonic_ns()
-            inject(code)
+            inject(delete_x if delete else type_x)
+            delivered = None
+            if confirm:
+                # Bound when X11 processed both events on this connection.
+                sync(display, 0)
+                delivered = monotonic_ns()
             while sample() != expected:
                 if monotonic_ns() - start > 1_000_000_000:
                     raise AssertionError(f"No {label} echo at {rect}")
                 sleep(.001)
-            samples.append((monotonic_ns() - start) / 1e6)
+            return start, delivered, monotonic_ns()
+
+        yield echo, width, height
+    finally:
+        close_display(display)
+
+
+def measure(window, screen, panel, label, content_left):
+    with calibrated(window, screen, panel, label, content_left) as (echo, width, height):
+        samples = []
+        for delete in [False, True] * 50:
+            start, _, visible = echo(delete)
+            samples.append((visible - start) / 1e6)
             sleep(.015)
         samples.sort()
         print(f"{label} visible echo on X11, {width}×{height} px, 100 keys, "
               f"median {samples[49]:.2f} ms, p95 {samples[94]:.2f} ms")
-    finally:
-        close_display(display)

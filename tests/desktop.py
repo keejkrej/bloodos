@@ -528,12 +528,18 @@ def workspace(preview=Preview):
 
 
 @contextmanager
-def client(log, project=PROJECT, *args, read_only=False):
+def client(log, project=PROJECT, *args, read_only=False, trim_fd=None):
     env = dict(os.environ)
     if read_only:
         env["BLOODOS_READ_ONLY"] = "1"
-    app = sp.Popen([ROOT / "scripts/run", "--workspace", project, *args],
-                   cwd=project, stdout=log, stderr=log, env=env)
+    launcher = ROOT / "scripts/run"
+    if trim_fd is not None:
+        # On private X11 launch the desktop directly so no shell loads the observer.
+        launcher = ROOT / "out/bloodos"
+        env.update(LD_PRELOAD=str(PROJECT.parent / "trim_observer.so"), BLOODOS_TEST_TRIM_FD=str(trim_fd))
+    app = sp.Popen([launcher, "--workspace", project, *args],
+                   cwd=project, stdout=log, stderr=log, env=env,
+                   pass_fds=() if trim_fd is None else (trim_fd,))
     try:
         yield app
     except Exception:

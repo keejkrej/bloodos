@@ -228,7 +228,19 @@ On glibc, `ad39705c` schedules one [synchronous trim](../desktop/src/main.blood)
 
 To check the cost of reopening, a private Xvfb test on lavapipe moved a chat 12 times per run with two seconds idle after each return. From mouse release it timed two events. First, a 170 × 45 pixel region matched the logo. Then Ctrl+A and Ctrl+C put an exact copy of the draft on the clipboard. Each comparison used medians for opens 2–12 and ran both orders against `cbf1cdec`.
 
-With a 600 ms delay (`2bdd069e`), median paint took 4.2 and 14.3 ms longer. The five-second delay kept pages available for reuse between moves. Median paint was 1.0 ms faster with the baseline first and 5.1 ms slower with it second. All 48 draft checks in the five-second comparison passed, with median copy confirmation within 0.6 ms of baseline. Host load varied and timings include automation overhead. Check input latency during cleanup separately.
+With a 600 ms delay (`2bdd069e`), median paint took 4.2 and 14.3 ms longer. The five-second delay kept pages available for reuse between moves. Median paint was 1.0 ms faster with the baseline first and 5.1 ms slower with it second. All 48 draft checks in the five-second comparison passed, with median copy confirmation within 0.6 ms of baseline. Host load varied and timings include automation overhead.
+
+### Typing during cleanup
+
+On glibc Linux, run `scripts/test-desktop --trim-latency` for six pairs or append a count from 1 to 60. The launcher uses `cc` to build a temporary [observer](../tests/trim_observer.c) and preloads it only in the test client. [CI tests](../tests/test_trim_latency.py) check the observer protocol, sample selection, pair limits and statistics. The desktop timing run is opt-in.
+
+The [probe](../tests/trim_latency.py) types `x` in BloodEdit under two conditions, alternating their order between pairs. In the control, the editor stays idle for five seconds before the keypress. In the other case, the probe detaches the unsaved editor, closes its window and types during cleanup. It checks the session ID, draft, caret and unchanged file before an explicit save.
+
+Echo runs from XTest injection until `XGetImage` reads the calibrated glyph pixels. A pair counts only if injection and X server confirmation (`XSync`) both fall inside the main thread's `malloc_trim(0)` call and the probe sees the glyph after return. The probe allows two extra attempts per run.
+
+In one private Xvfb run with lavapipe (LLVM 22.1.2) on release `478c14df` (SHA-256 prefix) and host `33d56af`, all six pairs qualified. Median echo was 14.635 ms at idle and 19.045 ms during cleanup. The median trim took 5.944 ms. Subtracting idle echo from cleanup echo **within each pair** gave a median increase of 4.294 ms and a maximum of 5.787 ms.
+
+The idle control omits the window move, so the difference cannot isolate the cost of glibc cleanup. These deliberately timed samples measure X11 readback and cannot establish physical display latency or the [100-key p95](#typing-and-idle-cost). The NVIDIA run produced no samples. Vulkan device enumeration also failed without the observer and `nvidia-smi` reported a driver/library version mismatch.
 
 ## Remaining release measurements
 

@@ -48,6 +48,7 @@ jobs:
           scripts/blood lint
           scripts/blood test --all-errors
           /usr/bin/python3 -I -B tests/test_thread_usage.py
+          /usr/bin/python3 -I -B tests/test_trim_latency.py
           node host/test/run.mjs
 
       - name: Exercise WebKit and native desktop with the offline provider

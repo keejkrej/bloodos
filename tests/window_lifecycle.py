@@ -14,6 +14,22 @@ DRAFT = "Keep this edit"
 IDLE = 1.5
 
 
+def detach(first):
+    ui.drag(first, 77, 267, ui.WIDTH + 85, 270)
+    child = ui.wait("detached editor", lambda: next((w for w in ui.windows() if w != first), None))
+    ui.focus(child)
+    recovery.copy_all(DRAFT)
+    return child
+
+
+def close_detached(first):
+    ui.key("alt+F4")
+    # A hidden window would also disappear from the visible list.
+    ui.wait("retired window", lambda: ui.x("search", "--name", "^BloodOS($| )", search=True) == first)
+    ui.focus(first)
+    recovery.copy_all(DRAFT)
+
+
 def sample(pid, server, label):
     ui.usage(pid, stable_host=server, expect_web=False)
     proc = Path(f"/proc/{pid}")
@@ -46,18 +62,11 @@ def exercise(pid, first, cycles, settle):
 
     for i in range(1, cycles + 1):
         start = time.monotonic()
-        ui.drag(first, 77, 267, ui.WIDTH + 85, 270)
-        child = ui.wait("detached editor", lambda: next((w for w in ui.windows() if w != first), None))
-        ui.focus(child)
-        recovery.copy_all(DRAFT)
+        child = detach(first)
         if i == 1:
             ui.evidence(child, "02-detached")
             sample(pid, server, "Two windows")
-        ui.key("alt+F4")
-        # A hidden window would also disappear from the visible list.
-        ui.wait("retired window", lambda: ui.x("search", "--name", "^BloodOS($| )", search=True) == first)
-        ui.focus(first)
-        recovery.copy_all(DRAFT)
+        close_detached(first)
         # Allow idle cleanup after the last input, not just X11 retirement.
         time.sleep(IDLE)
         assert ui.SOURCE.read_bytes() == original, "Moving the editor saved the draft"

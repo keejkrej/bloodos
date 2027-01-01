@@ -119,7 +119,9 @@ Run `scripts/test-desktop --browser-lifecycle` for the short WebKit check. A [te
 
 In [two cycles with the desktop on an RTX 5090](performance.md#two-live-browser-pages), the second tab added 142.8 and 67.8 MiB of client PSS. Both pages kept their state through tiling and switching. After the helper exited, client PSS was 2.6 MiB above baseline in each cycle. Check for growth over a full workday with real pages, window moves and suspend.
 
-After [20 native editor moves](performance.md#native-window-lifecycle) and 30 seconds idle, desktop anonymous PSS on lavapipe was 136.3 MiB on `cbf1cdec` and 61.8 MiB on `ad39705c`. On the RTX 5090 it was 97.0 and 64.0 MiB respectively. All four runs preserved the unsaved draft. Check input latency during deferred memory cleanup and repeat with windows closing and reopening throughout a workday.
+After [20 native editor moves](performance.md#native-window-lifecycle) and 30 seconds idle, desktop anonymous PSS on lavapipe was 136.3 MiB on `cbf1cdec` and 61.8 MiB on `ad39705c`. On the RTX 5090 it was 97.0 and 64.0 MiB respectively. All four runs preserved the unsaved draft.
+
+Across six [paired BloodEdit measurements](performance.md#typing-during-cleanup) on Xvfb with lavapipe, keys sent during deferred cleanup took a median 4.294 ms longer to appear than idle controls without a window move. Repeat on a hardware GPU, measure physical display latency and track memory as windows close and reopen throughout a workday.
 
 Compare measurements against the [performance budget](mvp.md#performance-budget) on local and remote hosts. Record launch times, input latency, idle CPU and memory separately for the desktop, host and WebView processes. Report both the software renderer and a hardware GPU. Repeat with live inference and a long conversation to catch stalls during streaming.
 

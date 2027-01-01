@@ -59,9 +59,9 @@ def online(w):
 
 
 @contextmanager
-def launch(log, project=ui.PROJECT, *args, read_only=False):
+def launch(log, project=ui.PROJECT, *args, read_only=False, trim_fd=None):
     before = set(ui.windows())
-    with ui.client(log, project, *args, read_only=read_only) as app:
+    with ui.client(log, project, *args, read_only=read_only, trim_fd=trim_fd) as app:
         def opened():
             assert app.poll() is None, "Desktop exited before mapping a window"
             return next(iter(set(ui.windows()) - before), None)
