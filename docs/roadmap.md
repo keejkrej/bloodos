@@ -71,6 +71,8 @@ In build `8945bb01`, dragging in either direction left the caret where the mouse
 
 On private X11, build `ed3ac64f` scrolled to either end of a [12-line draft](../tests/desktop.py) when the pointer stayed above or below the composer during a drag. Releasing over **Send** left the draft unsent. With 64 wheel events queued, mouse release, Copy and Cut each used the same 35-byte selection.
 
+In four separate X11 checks on `d165cfb7` with drafts over 1 MiB, releasing the mouse, pressing Ctrl+C and reading back the exact 703-byte selection took 51.7–54.3 ms.
+
 In [native tests](../desktop/src/shell_tests.blood), forward and backward selections in a two-row pane ended at the intended soft wrap. Typing before release replaced only the selection. Ctrl+O followed by Escape ended the drag even with the mouse button held. The composer skips drawing the full draft behind the wrapped rows and keeps the native text visible during composition.
 
 Simulated composition immediately after Down inserted `é` on the correct row. After a resize rewrapped the draft, committing `é` or canceling and typing it replaced only the backward selection. The caret landed just after `é`. Undo restored the original text and selection direction. In both the composer and Blood’s native field, a click cancels the temporary text before placing the caret, so characters beyond it can shift under the pointer.
@@ -92,6 +94,8 @@ Pressing Home and immediately dismissing the Cut warning kept the caret at the s
 On private X11, build `cbf1cdec` passed 12 cases with settled and delayed input. After Ctrl+A, Right and Shift+Enter, the [desktop test](../tests/desktop.py) copied all 39 bytes, including the final newline. After Ctrl+A and a click, the newline landed where ordinary typing did. Checks also covered narrowed and second-line selections, Unicode, soft wraps and repeated newlines. Editing each of three chats across two tiles and a detached window preserved both other drafts.
 
 On private X11, typing `new workspace` and pressing Enter immediately after Ctrl+Shift+P could open a blank chat in build `30f44d7a`. In build `73f7d28c`, the [desktop test](../tests/desktop.py) opened a new workspace. From chat and BloodEdit, the command palette, Quick Open, session switcher and project text search accepted the full query before the first redraw. In [native tests](../desktop/src/picker_tests.blood), Escape restored focus to the chat reached with Tab. Typing replaced only its selection and left the other tile untouched.
+
+On private X11, sending Ctrl+T and a local URL together from a native field left the address blank in all five checks on build `02a00256`. In build `d165cfb7`, all eight checks with and without a pause copied the full URL before Enter. Each page loaded once. A detached window also loaded its page once and preserved both drafts. [F6 then Ctrl+T](../desktop/src/picker_tests.blood) kept focus in the address bar across a redraw, while Ctrl+T then F6 focused the sidebar.
 
 In the [WebKit test](../browser/test_webview.py), the helper discarded `mi` and Enter queued for the page after each of the four picker shortcuts, then delivered the first `z` exactly once when the page regained focus.
 
@@ -139,7 +143,9 @@ In an isolated Linux home directory, the installer preserved files that replaced
 
 Run `scripts/test-desktop --stress` for the [local workload](../tests/stress.py). Each set includes a 100-message offline chat, a 100 KiB file and a shell with 1,000 lines of scrollback. Keep older draft-only runs separate. Report the input driver and screen readback method alongside the results.
 
-In one [lavapipe run](performance.md#local-sidebar-measurements) with three and 63 sessions, p95 visible echo stayed at or below 15.10 ms in chat and 17.67 ms in BloodEdit across all three sidebar states. Terminal echo reached 40.14 ms. Desktop PSS grew by 33.1 MiB and idle CPU stayed below 1% of one core. The test verified that the active session, caret and selection anchor survived sidebar changes.
+Release `d165cfb7` repeated the [sidebar measurements from `670b5069`](performance.md#local-sidebar-measurements) on Xvfb configured for Mesa lavapipe. [XTest](../tests/x11_echo.py) sent keystrokes and `XGetImage` checked calibrated glyph pixels. Across all three sidebar states at three and 63 sessions, the highest p95 visible echo was 15.44 ms in chat, 17.71 ms in BloodEdit and 39.63 ms in Terminal.
+
+Settled desktop PSS grew from 191.2 to 224.2 MiB (+33.0 MiB). In 60-second idle samples, the desktop used 0.32% of one core at three sessions and 0.35% at 63. Sidebar changes preserved the active session, caret and selection anchor.
 
 The [RTX 5090 run](performance.md#hardware-gpu-on-private-x11) met the typing and memory targets on Xvfb. Desktop idle CPU exceeded the budget in both workloads, reaching 1.03% of one core at three sessions and 1.05% at 63.
 

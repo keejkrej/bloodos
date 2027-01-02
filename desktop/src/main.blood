@@ -337,6 +337,7 @@ priv fn run(args: Vec<str>) -> u8 needs {
         }
         // Offscreen buttons do not accept focus until their scrolled
         // placement has been presented. Only retry deliberate row navigation.
+        if a.reveal_page != 0 { row_due = 0 }
         if a.want_focus || a.modal != .None {
             a.row_focus = 0
             row_due = 0
@@ -354,7 +355,7 @@ priv fn run(args: Vec<str>) -> u8 needs {
             }
         }
         // A previous pane's delayed focus must not undo Tab or a click
-        // after a newly opened picker has already taken focus.
+        // after a newly opened picker or address has already taken focus.
         if focus_due && !a.want_focus {
             focus_due = false
             let win = a.window
@@ -367,7 +368,7 @@ priv fn run(args: Vec<str>) -> u8 needs {
                 let _ = desktop.device.Native.activate(std.bytes.of_str(window_title(win)).view_of(), if explicit { 0 } else { 1 })
             }
             if a.modal == .None && reveal_tab(mut r, win, id) { dirty = true }
-            if !a.modal.has_query() { send(mut r, mut a, win, .FocusInput(id)) }
+            if !a.modal.has_query() && a.reveal_page == 0 { send(mut r, mut a, win, .FocusInput(id)) }
         }
         if a.want_focus {
             a.want_focus = false

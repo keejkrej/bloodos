@@ -40,6 +40,148 @@ priv fn picker_text(mut sh: ui.Window, mut w: ui.Scene<Routed>, mut a: App, asci
     true
 }
 
+test "new browser tab accepts a queued address and Enter without touching the old selection" {
+    provide { ui.WindowHost } {
+        let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+        a.start(.Chat)
+        a.chats[0].draft.set("keep")
+        a.chats[0].draft.select_all()
+        let sh = ui.Window.headless(.Dark)
+        let w = picker_scene(mut sh, mut a)
+        let address = "http://127.0.0.1:8000/test"
+        assert picker_shortcut(mut sh, mut w, mut a, 't')
+        assert a.sessions.active == 2 && a.pages.len() == 1
+        assert picker_text(mut sh, mut w, mut a, address)
+        assert a.pages[0].location.value == address
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER)
+        assert a.effects.len() == 1 && a.effects[0] is .WebOpen { id: 2, url, .. } && url == address
+        assert a.chats[0].draft.selected() == "keep"
+    }
+}
+
+test "new browser tab supersedes an earlier F6 but honors a later one" {
+    provide { ui.WindowHost } {
+        let a = App { project: "/work", host: "Local", prefix: "view" }
+        a.start(.Chat)
+        let sh = ui.Window.headless(.Dark)
+        let w = picker_scene(mut sh, mut a)
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_F6)
+        assert a.region_step == 1
+        assert picker_shortcut(mut sh, mut w, mut a, 't')
+        assert picker_text(mut sh, mut w, mut a, "http://127.")
+        // A pending region request here would send the next batch to the sidebar.
+        assert a.region_step == 0
+        let _ = w.step_host_with(a, mut sh, picker_stage)
+        assert picker_text(mut sh, mut w, mut a, "0.0.1/")
+        assert a.pages[0].location.value == "http://127.0.0.1/"
+        assert picker_shortcut(mut sh, mut w, mut a, 't')
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_F6)
+        assert a.region_step == 1 && a.next_region(a.region_step, false) is .Some(Region { id: 0, .. })
+    }
+}
+
+test "new browser tabs separate queued addresses after Tab focuses a different tile" {
+    provide { ui.WindowHost } {
+        let a = App { project: "/work", host: "Local", prefix: "view", sidebar: false }
+        a.start(.Chat)
+        a.chats[0].draft.set("keep")
+        a.chats[0].draft.select_all()
+        a.new_page("")
+        a.pages[0].location.set("original")
+        desktop.sessions.tile(mut a.sessions, 1, false)
+        a.visit(2)
+        let sh = ui.Window.headless(.Dark)
+        let w = picker_scene(mut sh, mut a)
+        for _ in 0..64 {
+            if w.focused() == input_id(a, 1) { break }
+            assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB)
+            let _ = w.step_host_with(a, mut sh, picker_stage)
+        }
+        assert w.focused() == input_id(a, 1) && a.sessions.active == 2
+        for address in ["first", "second"] {
+            assert picker_shortcut(mut sh, mut w, mut a, 't')
+            assert picker_text(mut sh, mut w, mut a, address)
+        }
+        assert a.sessions.active == 4 && a.pages.len() == 3 && a.effects.is_empty()
+        assert a.chats[0].draft.selected() == "keep" && a.pages[0].location.value == "original"
+        assert a.pages[1].location.value == "first" && a.pages[2].location.value == "second"
+        assert a.sessions.primary == 2 && a.sessions.secondary == 1
+    }
+}
+
+test "new browser tab from the sidebar receives text on pointer release" {
+    provide { ui.WindowHost } {
+        let a = App { project: "/work", host: "Local", prefix: "view" }
+        let sh = ui.Window.headless(.Dark)
+        let w = picker_scene(mut sh, mut a)
+        let add = sidebar_key().child("sessions").child("Browser").child("add").child("hit")
+        let .Some(box) = w.rect_of(add) else { assert false; return }
+        let x = ((box.x + box.w / 2.0) * 16.0).to_i32()
+        let y = ((box.y + box.h / 2.0) * 16.0).to_i32()
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_DOWN, x, y)
+        assert a.pages.is_empty()
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_UP, x, y)
+        assert picker_text(mut sh, mut w, mut a, "draft")
+        assert a.pages.len() == 1 && a.pages[0].location.value == "draft"
+    }
+}
+
+test "new browser tab from the command palette receives the next queued edit" {
+    provide { ui.WindowHost } {
+        let a = App { project: "/work", host: "Local", prefix: "view" }
+        let sh = ui.Window.headless(.Dark)
+        let w = picker_scene(mut sh, mut a)
+        assert picker_shortcut(mut sh, mut w, mut a, 'p', true)
+        assert picker_text(mut sh, mut w, mut a, "new web tab")
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER)
+        assert a.modal == .None && a.picker_focus is .None
+        assert picker_text(mut sh, mut w, mut a, "first")
+        assert a.pages.len() == 1 && a.pages[0].location.value == "first"
+    }
+}
+
+test "new browser tab focus is confined to the originating native input" {
+    let a = App { project: "/work", host: "Local", prefix: "view" }
+    let cmds = ui.Cmds.new<Routed>()
+    route_input(mut a, 2, ui.Id.none(), Routed { id: 1, msg: .Do(.Start(.Browser)) }, mut cmds)
+    assert cmds.is_empty() && a.reveal_page == 0
+    // Runner.send (including WebKit shortcuts) has no input redeclaration.
+    route(mut a, Routed { id: 1, msg: .Do(.Start(.Browser)) }, mut cmds)
+    assert cmds.is_empty() && a.want_focus && a.reveal_page == 0
+    a.switch_workspace(0)
+    a.region_step = -1
+    route_input(mut a, 1, ui.Id.none(), Routed { id: 1, msg: .Do(.Start(.Browser)) }, mut cmds)
+    assert cmds.is_empty() && a.reveal_page == 0 && a.sessions.active == 0 && a.region_step == -1
+}
+
+test "new browser tab reveals its sidebar row without undoing a subsequent Tab" {
+    provide { ui.WindowHost } {
+        let a = App { project: "/work", host: "Local", prefix: "view", height: 440.0 }
+        let r = ui.app.Runner.open_headless<u64, Routed>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        for _ in 0..18 { a.start(.Chat) }
+        assert next_turn(mut r, mut a)
+        let .Some(win) = r.take_slot(0) else { assert false; return }
+        assert picker_shortcut(mut win.sh, mut win.session.scene, mut a, 't')
+        let id = a.sessions.active
+        assert id == 19 && !a.want_focus
+        assert picker_event(mut win.sh, mut win.session.scene, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB)
+        let tabbed = win.session.scene.focused()
+        assert !tabbed.is_none() && tabbed != input_id(a, id)
+        r.restore_slot(0, move win)
+        r.invalidate(1)
+        assert next_turn(mut r, mut a)
+        assert next_turn(mut r, mut a)
+        let .Some(ready) = r.take_slot(0) else { assert false; return }
+        defer r.restore_slot(0, move ready)
+        assert ready.session.scene.focused() == tabbed
+        let .Some(viewport) = ready.session.scene.rect_of(sidebar_key().child("sessions")) else { assert false; return }
+        let .Some(row) = ready.session.scene.rect_of(row_key(id)) else { assert false; return }
+        assert row.y >= viewport.y && row.y + row.h <= viewport.y + viewport.h
+    }
+}
+
 test "picker command palette accepts a whole queued query before Enter" {
     provide { ui.WindowHost } {
         let a = App { project: "/work", host: "Local", prefix: "view", connected: true }

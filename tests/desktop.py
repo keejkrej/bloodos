@@ -126,6 +126,12 @@ def pointer_at(w, point, *, held):
         x11.XCloseDisplay(display)
 
 
+def saved_tabs():
+    store = Path.home() / ".local/state/bloodos/device"
+    for path in store.glob("*.json"):
+        yield from json.loads(path.read_text())["tabs"]
+
+
 def draft_newlines(pid, started, w):
     type_text("Inspect the parser")
     key("shift+Return")
@@ -165,12 +171,11 @@ def draft_newlines(pid, started, w):
     check_clipboard(marked.replace(b"X", b"\n"))
 
     def saved_draft(text, selection=None):
-        store = Path.home() / ".local/state/bloodos/device"
         if selection is None:
             selection = (len(text.encode()),) * 2
         return any(tab["draft"] == text and not tab["started"]
                    and (tab["anchor"], tab["caret"]) == selection
-                   for path in store.glob("*.json") for tab in json.loads(path.read_text())["tabs"])
+                   for tab in saved_tabs())
 
     def copy_selection(text, anchor, caret):
         lo, hi = sorted((anchor, caret))
@@ -548,9 +553,16 @@ def scenario(pid, start, port):
     wait("saved draft after tear-off", lambda: MODULE.read_text() == original.replace("25", "50"))
     x("mousemove", "--window", second, 405, 151, "click", 1)
     check_clipboard(MODULE.read_bytes())
-    key("ctrl+t")
-    time.sleep(0.3)
-    type_text(f"http://127.0.0.1:{port}/")
+    # The address must reach the new tab even with all editor text selected.
+    url = f"http://127.0.0.1:{port}/"
+    with input_batch(pid, started, second):
+        key("ctrl+t")
+        type_text(url)
+    wait("new browser tab", lambda: any(t["app"] == "browser" for t in saved_tabs()))
+    assert any(t["path"] == MODULE.name and not t["dirty"] for t in saved_tabs()), "Address edited the file"
+    key("ctrl+a")
+    key("ctrl+c")
+    wait("queued browser address", lambda: clipboard() == url.encode())
     start = time.monotonic()
     key("Return")
     wait("local WebView", lambda: screen(second).getpixel((850, 600)) == (237, 242, 247))

@@ -79,11 +79,14 @@ priv fn App.picker_origin(a: App, field: ui.Id) -> PickerFocus {
 }
 
 // A routed event redeclares its window before Blood drains Focus. The
-// new query then owns even the next text event in this input batch.
+// new field then owns even the next text event in this input batch.
 fn route_input(mut a: App, source: u64, focused: ui.Id, move event: Routed, mut cmds: ui.Cmds<Routed>) {
     let win = event.id
     let before = if win == a.window { a.modal } else { Panel.None }
     let cancel = before.has_query() && event.msg is .Dismiss
+    let launch = (before == .None && event.msg is .Do(.Start(.Browser)))
+        || ((before == .New || before == .Commands) && (event.msg is .Submit || event.msg is .Choose(_)))
+    let next = a.sessions.next_id
     route(mut a, move event, mut cmds)
     if source != win { return }
     if a.take_query_focus(win, before) {
@@ -95,6 +98,17 @@ fn route_input(mut a: App, source: u64, focused: ui.Id, move event: Routed, mut 
             a.want_focus = false
             if a.picker_origin(field) == origin { cmds.focus(field) }
         }
+    }
+    // Only focus a blank tab created and selected by this native action.
+    // WebKit shortcuts and background agent opens use separate paths.
+    if launch && a.window == win && a.want_focus && a.modal == .None && a.sessions.active == next
+        && a.page(next) is .Some(i) && a.pages[i].location.value == ""
+        && a.window_of(next) == win && a.placement(next) is .Some(_) {
+        a.want_focus = false
+        a.row_focus = 0
+        a.region_step = 0
+        a.reveal_page = next
+        cmds.focus(input_id(a, next))
     }
 }
 
@@ -204,6 +218,14 @@ fn next_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App) -> bool needs { ui.W
         let win = r.take_slot(ix) ?? continue
         defer r.restore_slot(ix, move win)
         a.chats[i].present_mark(win.session.scene)
+    }
+    // The address already took focus. Only its sidebar row needed a frame.
+    if a.reveal_page != 0 {
+        let id = std.mem.replace(mut a.reveal_page, 0)
+        if a.modal == .None && a.sessions.active == id && reveal_tab(mut r, a.window, id) {
+            r.invalidate(a.window)
+            r.wake_now()
+        }
     }
     if a.picker_focus is .Web { .. } { focus_web_picker(mut r, mut a) }
     r.reconcile_wakes()

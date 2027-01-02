@@ -264,6 +264,7 @@ struct App {
     host_fd: i32 = -1
     web_fd: i32 = -1
     web_focused: u64 = 0
+    reveal_page: u64 = 0
     picker_focus: PickerFocus = .None
     probe_preedit: bool = false
     region_step: i32 = 0
