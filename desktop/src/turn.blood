@@ -19,7 +19,7 @@ priv fn resolve_input(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, mut 
         a.resolve_hit(event.id, handle, mut win.session.scene, mut hit)
         event.msg = .ChatSelect(hit)
     } else if event.msg is .ChatJump { id, step, .. } {
-        let target = newline_target(a, win.session.scene, event.id, id)
+        let target = jump_target(a, win.session.scene, event.id, id, step)
         event.msg = .ChatJump { id, step, target }
     } else if event.msg is .ChatNewline(id) {
         let edit = newline_target(a, win.session.scene, event.id, id) ?? return focused
@@ -46,9 +46,16 @@ fn App.draw_slot(mut a: App, id: u64, mut w: ui.Scene<Routed>) -> Option<CutPres
     // Composition can start or end between two keys in one batch.
     a.probe_preedit = w.draft.is_probe && w.eph.preedit is .Some(_)
     defer { a.probe_preedit = false }
+    // A real redeclaration after cancellation must already use the new
+    // visual row. Edit probes still need the old span for the callback.
+    if !w.draft.is_probe && w.eph.preedit is .None { let _ = a.sync_preedit(w, id) }
+    let marking = w.draft.is_probe && w.draft.input_request is .Some(req) && req.key == w.focused().bits
+        && req.event.kind is .Composing { text, .. } && !text.is_empty()
     let to = if w.draft.is_probe && a.cut_notice is .Some(_) && w.draft.input_request is .Some(req)
         && req.event.kind is .Down { button: .Left, .. } { req.key } else { 0u64 }
     draw_main(id, a, mut w.draft)
+    if !w.draft.is_probe { a.stage_draft_spans(w, id) }
+    if marking { a.begin_preedit(w, id, w.focused()) }
     if to == 0 { .None } else { a.cut_press(w, id, to) }
 }
 
@@ -155,7 +162,7 @@ priv fn drain_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App, move start: ui
 fn next_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App) -> bool needs { ui.WindowHost } {
     if r.should_exit() { return false }
     let done = false
-    defer { if !done { r.abort_turn() } }
+    defer { if !done { a.end_draft_drag(); r.abort_turn() } }
     let retries: u64 = 0
     let declare_windows = true
     loop {
@@ -189,19 +196,39 @@ fn next_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App) -> bool needs { ui.W
         if quit is .Done { break }
         drain_turn(mut r, mut a, move quit)
     }
+    // Capture marked fields before input can change their byte offsets.
+    // Slots without an active or recently cleared mark need no inspection.
+    for i in 0..a.chats.len() {
+        let mark = a.chats[i].marked ?? (a.chats[i].displayed_mark ?? continue)
+        let ix = r.find_slot(mark.window) ?? continue
+        let win = r.take_slot(ix) ?? continue
+        defer r.restore_slot(ix, move win)
+        a.chats[i].present_mark(win.session.scene)
+    }
     if a.picker_focus is .Web { .. } { focus_web_picker(mut r, mut a) }
     r.reconcile_wakes()
     r.begin_post_route()
     let events = r.poll_and_begin_route()
     drain_turn(mut r, mut a, move events)
+    let drag = a.draft_drag.window
+    if drag != 0 && !r.is_open(drag) { a.end_draft_drag() }
+    let now = if drag != 0 { r.now_ns() } else { 0u64 }
+    let capture: DraftCapture = if a.draft_drag.drain_input(now) { .Pending }
+        else if a.draft_drag.due == 0 || now < a.draft_drag.due || (r.window(drag) is .Some(info) && info.focused) { .Held }
+        else { .Blurred }
     // A caret move alone emits no message. Refresh the field declaration
     // before another input batch can use the previous visual line offsets.
     for ix in 0..r.open_count() {
         let win = r.take_slot(ix) ?? continue
         defer r.restore_slot(ix, move win)
         let composing = a.sync_preedit(win.session.scene, win.id)
-        if a.sync_draft(mut win.session.scene, win.id) || composing { win.session.invalidate() }
+        let changed = a.sync_draft(mut win.session.scene, win.id)
+        let held = win.id == a.draft_drag.window
+        let scrolled = held && a.scroll_draft(win.session.scene, win.sh.host_handle(), now, capture)
+        // A silent key or lost capture can also release a pinned row.
+        if changed || composing || scrolled || (held && a.draft_drag.id == 0) { win.session.invalidate() }
     }
+    if capture is .Pending && a.draft_drag.due != 0 { r.wake_now() }
     done = true
     !r.should_exit()
 }

@@ -23,6 +23,9 @@ struct Chat {
     selecting: Option<DraftGrip> = .None
     metrics: DraftMetrics = DraftMetrics {}
     composing: bool = false
+    staged_span: Option<DraftMark> = .None
+    marked: Option<DraftMark> = .None
+    displayed_mark: Option<DraftMark> = .None
     messages: Vec<Line> = []
     approvals: Vec<Approval> = []
     answered: Vec<str> = []
@@ -245,6 +248,7 @@ struct App {
     side_w: f32 = 240.0
     warning: str = ""
     cut_notice: Option<CutNotice> = .None
+    draft_drag: DraftDrag = DraftDrag {}
     query: ui.TextField = ui.TextField {}
     modal: Panel = .None
     close_serial: u64 = 0

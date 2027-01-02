@@ -404,6 +404,15 @@ test "chat mouse drag row jumps replace stale local carets even on identical row
 // Scene.input_with hides the live field during dispatch. Drive the same
 // InputDriver phases so tests can exercise the turn adapter's caret checks.
 priv fn chat_input(mut w: ui.Scene<Routed>, mut a: App, input: ui.Input) {
+    chat_input_with(mut w, mut a, input, |mut _app, mut _scene, mut _hit| {})
+}
+
+priv fn held_input(mut w: ui.Scene<Routed>, mut a: App, input: ui.Input) needs { ui.WindowHost } {
+    chat_input_with(mut w, mut a, input, |mut app, mut scene, mut hit| app.resolve_hit(1, 0, mut scene, mut hit))
+}
+
+@inline
+priv fn chat_input_with(mut w: ui.Scene<Routed>, mut a: App, input: ui.Input, resolve: |mut App, mut ui.Scene<Routed>, mut DraftHit| -> ()) {
     let (drv, pump) = ui.engine.InputDriver.begin_input(mut w, input, 0u64)
     loop {
         match move pump {
@@ -415,8 +424,13 @@ priv fn chat_input(mut w: ui.Scene<Routed>, mut a: App, input: ui.Input) {
             }
             .On { msg } => {
                 if msg.msg is .ChatJump { id, step, .. } {
-                    let target = newline_target(a, w, 1, id)
+                    let target = jump_target(a, w, 1, id, step)
                     msg.msg = .ChatJump { id, step, target }
+                } else if msg.msg is .ChatCut(id) && newline_target(a, w, 1, id) is .Some(target) {
+                    msg.msg = fake_cut(mut a, target, true)
+                } else if msg.msg is .ChatSelect(hit) {
+                    resolve(mut a, mut w, mut hit)
+                    msg.msg = .ChatSelect(hit)
                 }
                 let cmds = ui.dispatch_prepare(mut w)
                 if msg.msg is .ChatSelect(_) { cmds = test_route(mut a, move msg, move cmds) }
@@ -824,6 +838,9 @@ test "chat mouse drag does not cover cross-row preedit or lose composition undo"
     let a = fixture()
     let w = chat_scene(mut a, "abc\ndef")
     let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+    let field = input_id(a, 1)
+    let .Some(initial) = w.slab.v.decl.find(field) else { assert false; return }
+    assert w.slab.v.decl.style_of(initial.to_u64()).color == .Some(theme(a.dark).fg)
     let x = box.x + 8.0 + 8.4
     w.input_with(mut a, .Down { x, y: box.y + 10.0 }, test_stage, test_route)
     w.input_with(mut a, .Up { x, y: box.y + 31.0 }, test_stage, test_route)
@@ -832,11 +849,15 @@ test "chat mouse drag does not cover cross-row preedit or lose composition undo"
     let ink = pane.child("column").child("composer").child("dock").child("input").child("ink")
     let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
     assert w.rect_of(ink) is .Some(_)
+    let .Some(hidden) = w.slab.v.decl.find(field) else { assert false; return }
+    assert w.slab.v.decl.style_of(hidden.to_u64()).color is .Some(c) && c.a == 0.0
     w.input_with(mut a, .Preedit { text: "é", cursor_start: 2u32, cursor_end: 2u32 }, test_stage, test_route)
     assert a.sync_preedit(w, 1) && a.chats[0].composing && !a.sync_preedit(w, 1)
     w.invalidate()
     let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
     assert w.slab.shown.field_preedit_node != ui.NO_NODE && w.rect_of(ink) is .None
+    let .Some(marked) = w.slab.v.decl.find(field) else { assert false; return }
+    assert w.slab.v.decl.style_of(marked.to_u64()).color == .Some(theme(a.dark).fg)
     w.input_with(mut a, .Commit { text: "é", composed: true }, test_stage, test_route)
     assert a.sync_preedit(w, 1) && !a.chats[0].composing
     assert a.chats[0].draft.value == "aéef"
@@ -1195,7 +1216,8 @@ test "chat Cut preedit cancellation on the peer composer keeps focus in that til
     let y = box.y + 10.0
     chat_input(mut w, mut a, .Preedit { text: "é", cursor_start: 2u32, cursor_end: 2u32 })
     chat_navigation(mut w, mut a, .Escape)
-    assert w.eph.preedit is .Some(_) && w.eph.selection is .None && a.chats[0].draft.selected() == "one\ntwo"
+    assert w.eph.preedit is .Some(_) && w.eph.selection is .None && w.eph.caret is .Some(c) && c.at == 7u32
+    assert a.chats[0].draft.selection.empty() && a.chats[0].draft.selection.caret == 7
     chat_input(mut w, mut a, .Down { x, y })
     chat_input(mut w, mut a, .Up { x, y })
     assert w.eph.preedit is .None && w.focused() == input_id(a, 2) && a.sessions.active == 2
@@ -1559,4 +1581,730 @@ test "editor paste cannot target a hidden tab or a modal and can undo offline" {
     assert desktop.editor.text(a.files[0].buffer) == "local keep" && a.out.is_empty()
     editor_key(mut a, id, 'z')
     assert desktop.editor.text(a.files[0].buffer) == "keep" && !a.sessions.rows[0].dirty
+}
+
+priv fn hold_frame(mut w: ui.Scene<Routed>, mut a: App, now: u64) -> bool needs { ui.WindowHost } {
+    w.input_with(mut a, .Tick { now_ns: now }, test_stage, test_route)
+    a.prepare_drafts(1, 0)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    for i in 0..a.chats.len() { a.chats[i].present_mark(w) }
+    let composing = a.sync_preedit(w, 1)
+    let changed = a.sync_draft(mut w, 1)
+    let scrolled = a.draft_drag.id != 0 && a.scroll_draft(w, 0, now, .Held)
+    if scrolled { w.invalidate() }
+    changed || composing || scrolled
+}
+
+test "chat held selection scrolls one visual row per due turn in either direction" {
+    provide { ui.WindowHost } {
+        for reverse in [false, true] {
+            let a = fixture()
+            let w = chat_scene(mut a, "abc\ndef\nghi\njkl\nmno\npqr\nstu\nvwx\nyza\nbcd\nefg\nhij")
+            if !reverse { a.chats[0].draft.select(0, 0) }
+            w.invalidate()
+            let _ = hold_frame(mut w, mut a, 1)
+            let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+            let x = box.x + 16.4
+            let y = if reverse { box.y - 5.0 } else { box.y + box.h + 5.0 }
+            let down = if reverse { box.y + box.h - 10.0 } else { box.y + 10.0 }
+            w.input_with(mut a, .Down { x, y: down }, test_stage, test_route)
+            w.input_with(mut a, .Move { x, y }, test_stage, test_route)
+            let anchor = if reverse { 45u64 } else { 1u64 }
+            let sel = a.chats[0].draft.selection
+            assert sel.anchor == anchor && sel.caret == (if reverse { 17u64 } else { 29u64 })
+            let _ = hold_frame(mut w, mut a, 10_000_000)
+            let _ = hold_frame(mut w, mut a, 60_000_000)
+            assert a.chats[0].draft.selection.caret == sel.caret
+            for n in 1..5u64 {
+                let _ = hold_frame(mut w, mut a, n * 1_000_000_000)
+                let current = a.chats[0].draft.selection
+                assert current.anchor == anchor
+                assert current.caret == (if reverse { 17 - n * 4 } else { 29 + n * 4 })
+                assert a.chats[0].draft_top == (if reverse { 4 - n } else { n })
+            }
+            assert !hold_frame(mut w, mut a, 6_000_000_000)
+            w.input_with(mut a, .Up { x, y }, test_stage, test_route)
+            assert a.chats[0].selecting is .None
+            assert a.chats[0].draft.selected() == "bc\ndef\nghi\njkl\nmno\npqr\nstu\nvwx\nyza\nbcd\nefg\nh"
+        }
+    }
+}
+
+test "chat held selection does not resume after a picker opens and closes in the same batch" {
+    let a = fixture()
+    let w = chat_scene(mut a, "abc\ndef\nghi")
+    let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+    let x = box.x + 16.4
+    w.input_with(mut a, .Down { x, y: box.y + 10.0 }, test_stage, test_route)
+    w.input_with(mut a, .Move { x, y: box.y + 31.0 }, test_stage, test_route)
+    assert a.chats[0].draft.selected() == "bc\nd"
+    let cmds = ui.Cmds.new<Routed>()
+    route_input(mut a, 1, w.focused(), Routed { id: 1, msg: .Do(.Start(.Editor)) }, mut cmds)
+    assert a.modal == .File
+    route_input(mut a, 1, input_id(a, 1), Routed { id: 1, msg: .Dismiss }, mut cmds)
+    assert a.modal == .None
+    w.input_with(mut a, .Move { x: x + 8.4, y: box.y + 52.0 }, test_stage, test_route)
+    w.input_with(mut a, .Up { x: x + 8.4, y: box.y + 52.0 }, test_stage, test_route)
+    w.input_with(mut a, .Commit { text: "z" }, test_stage, test_route)
+    assert a.chats[0].draft.value == "azef\nghi"
+}
+
+priv fn hold_short(mut w: ui.Scene<Routed>, mut a: App) -> ui.Rect needs { ui.WindowHost } {
+    a.chats[0].draft.select(0, 0)
+    w.invalidate()
+    let _ = hold_frame(mut w, mut a, 1)
+    let box = w.rect_of(input_id(a, 1)) ?? return ui.Rect.zero()
+    let x = box.x + 16.4
+    w.input_with(mut a, .Down { x, y: box.y + 10.0 }, test_stage, test_route)
+    w.input_with(mut a, .Move { x, y: box.y + box.h }, test_stage, test_route)
+    let _ = hold_frame(mut w, mut a, 1_000_000)
+    box
+}
+
+test "chat held selection follows x, resets on reentry and reverses through two-row viewports" {
+    provide { ui.WindowHost } {
+        let a = fixture()
+        a.height = 380.0
+        let w = chat_scene(mut a, "abc\ndef\nghi\njkl\nmno")
+        let box = hold_short(mut w, mut a)
+        assert box.h == 42.0 && a.chats[0].draft.selection.caret == 5
+        let x = box.x + 24.8
+        let below = box.y + box.h + 4.0
+        w.input_with(mut a, .Move { x, y: below }, test_stage, test_route)
+        assert !hold_frame(mut w, mut a, 100_000_000)
+        a.read_path("held.txt")
+        assert a.pending[0].origin is .Some(_)
+        a.recovery.writable = true
+        a.recovery.due = 0
+        assert hold_frame(mut w, mut a, 150_000_000)
+        assert a.chats[0].draft_top == 1 && a.chats[0].draft.selection.caret == 10
+        assert a.pending[0].origin is .None && a.recovery.due > 0
+        let _ = hold_frame(mut w, mut a, 155_000_000)
+        w.input_with(mut a, .Move { x, y: box.y + 20.0 }, test_stage, test_route)
+        let _ = hold_frame(mut w, mut a, 160_000_000)
+        assert a.draft_drag.due == 0
+        assert !hold_frame(mut w, mut a, 1_000_000_000)
+        assert a.chats[0].draft_top == 1 && a.chats[0].draft.selection.caret == 6
+        w.input_with(mut a, .Move { x, y: below }, test_stage, test_route)
+        assert !hold_frame(mut w, mut a, 1_010_000_000)
+        w.input_with(mut a, .Move { x, y: box.y - 1.0 }, test_stage, test_route)
+        assert !hold_frame(mut w, mut a, 1_125_000_000)
+        assert !hold_frame(mut w, mut a, 1_160_000_000)
+        assert hold_frame(mut w, mut a, 1_300_000_000)
+        assert a.chats[0].draft_top == 0 && a.chats[0].draft.selected() == "b"
+        let _ = hold_frame(mut w, mut a, 1_310_000_000)
+        assert a.draft_drag.due == 0
+        a.recovery.due = 0
+        assert !hold_frame(mut w, mut a, 2_500_000_000)
+        assert a.recovery.due == 0
+        w.input_with(mut a, .Up { x, y: box.y - 1.0 }, test_stage, test_route)
+        assert a.draft_drag.id == 0 && a.chats[0].draft.selected() == "b"
+    }
+}
+
+test "chat held selection ignores a stale or interrupted capture before its first step" {
+    provide { ui.WindowHost } {
+        for reason in ["release", "cancel", "blur", "epoch", "button", "rev", "selection", "resize", "exit", "tab", "keyboard", "remove", "compose"] {
+            let a = fixture()
+            a.height = 380.0
+            let w = chat_scene(mut a, "abc\ndef\nghi\njkl")
+            let box = hold_short(mut w, mut a)
+            assert a.draft_drag.due != 0 && a.chats[0].draft.selection.caret == 5
+            if reason == "release" { w.input_with(mut a, .Up { x: box.x + 16.4, y: box.y + box.h }, test_stage, test_route) }
+            if reason == "cancel" { w.input_with(mut a, .Cancel, test_stage, test_route) }
+            if reason == "exit" { w.eph.input_grip = .None }
+            if reason == "epoch" || reason == "button" {
+                let .Some(grip) = w.eph.input_grip else { assert false; return }
+                if reason == "epoch" { grip.epoch += 1 } else { grip.button = .Right }
+                w.eph.input_grip = .Some(grip)
+            }
+            if reason == "rev" { a.chats[0].draft.set("new") }
+            if reason == "selection" { a.chats[0].draft.select(1, 3) }
+            if reason == "resize" { a.window_changed(1, a.width + 10.0, a.height, a.scale) }
+            if reason == "remove" { a.close(1, false) }
+            if reason == "tab" {
+                a.start(.Chat)
+                a.visit(1)
+                for _ in 0..2 { route(mut a, Routed { id: 1, msg: .Cycle(1) }, mut ui.Cmds.new<Routed>()) }
+                assert a.sessions.active == 1
+            }
+            if reason == "keyboard" { chat_navigation(mut w, mut a, .Up) }
+            if reason == "compose" { w.input_with(mut a, .Preedit { text: "é" }, test_stage, test_route) }
+            let before = a.chats[0].draft.selection
+            assert !a.scroll_draft(w, 0, 1_000_000_000, if reason == "blur" { .Blurred } else { .Held })
+            assert a.draft_drag.id == 0 && a.chats[0].selecting is .None && a.chats[0].draft_top == 0
+            assert a.chats[0].draft.selection.anchor == before.anchor && a.chats[0].draft.selection.caret == before.caret
+        }
+    }
+}
+
+test "chat held selection advances over empty rows, graphemes and soft wraps" {
+    provide { ui.WindowHost } {
+        let a = fixture()
+        a.height = 380.0
+        let w = chat_scene(mut a, "abc\ndef\n\néxx\néxy")
+        let _ = hold_short(mut w, mut a)
+        for step in 1..4u64 {
+            assert hold_frame(mut w, mut a, step * 1_000_000_000)
+            let expected = match step { 1 => "bc\ndef\n", 2 => "bc\ndef\n\né", _ => "bc\ndef\n\néxx\né" }
+            assert a.chats[0].draft.selected() == expected
+        }
+        let b = fixture()
+        b.height = 380.0
+        let text = ""
+        for _ in 0..600 { text.push("x") }
+        let v = chat_scene(mut b, move text)
+        let box = hold_short(mut v, mut b)
+        let span = b.chats[0].draft.selection.caret - 1
+        let x = box.x + box.w + 20.0
+        let y = box.y + box.h + 10.0
+        v.input_with(mut b, .Move { x, y }, test_stage, test_route)
+        assert b.chats[0].draft.selection.caret == span * 2
+        assert hold_frame(mut v, mut b, 1_000_000_000)
+        assert b.chats[0].draft.selection.caret == span * 3 && b.chats[0].draft_top == 1
+        let _ = hold_frame(mut v, mut b, 1_010_000_000)
+        v.input_with(mut b, .Up { x, y }, test_stage, test_route)
+        assert b.chats[0].draft.selected().len() == span * 3 - 1
+    }
+}
+
+test "chat held selection at a newly exposed wrap never paints a hidden row over the hit" {
+    provide { ui.WindowHost } {
+        for edit in ["type", "cut", "compose", "marked", "resized"] {
+            let reverse = edit != "type"
+            let a = fixture()
+            a.height = 380.0
+            let text = ""
+            for ch in ["a", "b", "c", "d"] { for _ in 0..81 { text.push(ch) } }
+            let w = chat_scene(mut a, text.clone())
+            if !reverse { a.chats[0].draft.select(0, 0) }
+            w.invalidate()
+            let _ = hold_frame(mut w, mut a, 1)
+            let key = input_id(a, 1)
+            let .Some(box) = w.rect_of(key) else { assert false; return }
+            let x = box.x + 8.0 + 40.0 * 8.4
+            let y = if reverse { box.y + box.h - 10.0 } else { box.y + 10.0 }
+            held_input(mut w, mut a, .Down { x, y })
+            held_input(mut w, mut a, .Move { x, y: if reverse { box.y - 2.0 } else { box.y + box.h + 2.0 } })
+            let _ = hold_frame(mut w, mut a, 10_000_000)
+            assert hold_frame(mut w, mut a, 250_000_000)
+            assert a.chats[0].draft_top == 1
+            let _ = hold_frame(mut w, mut a, 270_000_000)
+            held_input(mut w, mut a, .Move { x: if reverse { box.x + box.w } else { box.x }, y })
+            let _ = hold_frame(mut w, mut a, 280_000_000)
+            let sel = a.chats[0].draft.selection
+            assert sel.caret == (if reverse { 243u64 } else { 81u64 })
+            let .Some(ix) = w.slab.v.fields.find_index(|f| f.id == key) else { assert false; return }
+            assert w.slab.v.fields[ix].value_len.to_u64() == text.len()
+            let cut = if edit == "cut" { "" } else if edit == "type" { "!" } else { "é" }
+            let expected = "${text[0..sel.start()]}${cut}${text[sel.end()..text.len()]}"
+            if edit == "cut" {
+                assert chat_cut(mut w, mut a, 'x') == 1
+                assert w.clipboard == text[sel.start()..sel.end()]
+            } else if edit == "type" { held_input(mut w, mut a, .Commit { text: "!" }) }
+            else {
+                held_input(mut w, mut a, .Preedit { text: "é" })
+                if edit == "marked" || edit == "resized" {
+                    let _ = hold_frame(mut w, mut a, 300_000_000)
+                    if edit == "resized" { a.window_changed(1, a.width, 500.0, a.scale) }
+                    w.invalidate()
+                    let _ = hold_frame(mut w, mut a, 330_000_000)
+                }
+                held_input(mut w, mut a, .Commit { text: "é", composed: true })
+            }
+            assert a.chats[0].draft.value == expected
+            assert a.chats[0].draft.selection.caret == sel.start() + cut.len()
+        }
+    }
+}
+
+test "chat native preedit after a same-batch row jump takes the new row length" {
+    provide { ui.WindowHost } {
+        for sample in [("a\néx", 2u64, 5u64), ("abcde\nx\nrest", 6u64, 7u64)] {
+            let (text, start, end) = sample
+            let a = fixture()
+            let w = chat_scene(mut a, text.clone())
+            a.chats[0].draft.select(0, 0)
+            w.invalidate()
+            let _ = hold_frame(mut w, mut a, 1)
+            held_input(mut w, mut a, .Key { key: .Down })
+            assert a.chats[0].draft.selection.caret == start
+            held_input(mut w, mut a, .Preedit { text: "e" })
+            let .Some(m) = a.chats[0].marked else { assert false; return }
+            assert m.start == start
+            assert m.end == end
+            let _ = a.sync_preedit(w, 1)
+            w.invalidate()
+            let _ = hold_frame(mut w, mut a, 2)
+            held_input(mut w, mut a, .Commit { text: "é", composed: true })
+            assert a.chats[0].draft.value == "${text[0..start]}é${text[start..text.len()]}"
+        }
+    }
+}
+
+test "chat native preedit keeps the original row offsets across a rewrap" {
+    provide { ui.WindowHost } {
+        for finish in ["commit", "cancel", "empty", "resize-first", "blur", "home", "empty-home"] {
+            let a = fixture()
+            let w = rewrapped_mark(mut a, 283, 243, finish == "resize-first")
+            let text = a.chats[0].draft.value.clone()
+            let key = input_id(a, 1)
+            held_input(mut w, mut a, .Preedit { text: "é" })
+            let commit = finish == "commit" || finish == "resize-first"
+            if finish == "empty" || finish == "empty-home" { held_input(mut w, mut a, .Commit { text: "", composed: true }) }
+            if finish == "cancel" || finish == "home" { held_input(mut w, mut a, .Preedit { text: "" }) }
+            if finish == "home" || finish == "empty-home" {
+                held_input(mut w, mut a, .Key { key: .Home })
+                assert a.chats[0].draft.selection.caret == 0
+                held_input(mut w, mut a, .Commit { text: "!" })
+                assert a.chats[0].draft.value == "!$text"
+                continue
+            }
+            if finish == "blur" {
+                held_input(mut w, mut a, .Key { key: .Tab })
+                assert w.focused() != key && w.eph.preedit is .None
+                assert !a.chats[0].composing && a.chats[0].marked is .None
+                w.invalidate()
+                let _ = hold_frame(mut w, mut a, 3)
+                assert w.slab.v.fields.any(|f| f.id == key && f.value_len.to_u64() == text.len())
+                held_input(mut w, mut a, .Focus { id: key })
+            }
+            assert a.chats[0].draft.value == text
+            assert a.chats[0].draft.selection.anchor == 283 && a.chats[0].draft.selection.caret == 243
+            held_input(mut w, mut a, .Commit { text: "é", composed: commit })
+            assert a.chats[0].draft.value == "${text[0..243]}é${text[283..text.len()]}"
+            assert a.chats[0].draft.selection.caret == 245
+            let _ = a.sync_preedit(w, 1)
+            held_input(mut w, mut a, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+            assert a.chats[0].draft.value == text
+            assert a.chats[0].draft.selection.anchor == 283 && a.chats[0].draft.selection.caret == 243
+        }
+    }
+}
+
+priv fn rewrapped_mark(mut a: App, anchor: u64, caret: u64, resize_first: bool = false, tail: u64 = 81) -> ui.Scene<Routed> needs { ui.WindowHost } {
+    let text = ""
+    for ch in ["a", "b", "c"] { for _ in 0..81 { text.push(ch) } }
+    for _ in 0..tail { text.push("d") }
+    let w = chat_scene(mut a, move text)
+    a.chats[0].draft.select(anchor, caret)
+    w.invalidate()
+    let _ = hold_frame(mut w, mut a, 1)
+    let key = input_id(a, 1)
+    assert w.slab.v.fields.any(|f| f.id == key && f.value_len.to_u64() == tail)
+    if resize_first { a.window_changed(1, 684.0, 380.0, a.scale) }
+    held_input(mut w, mut a, .Preedit { text: "e" })
+    let _ = a.sync_preedit(w, 1)
+    a.window_changed(1, 684.0, 380.0, a.scale)
+    w.invalidate()
+    let _ = hold_frame(mut w, mut a, 2)
+    w
+}
+
+test "chat native preedit silent cancellation preserves live movement and transfer" {
+    provide { ui.WindowHost } {
+        for key in [ui.KeyIn.Home, ui.KeyIn.Tab, ui.KeyIn.Delete, ui.KeyIn.Backspace] {
+            for paused in [true, false] {
+                let a = fixture()
+                let step = key is .Home || key is .Tab
+                let w = if step { rewrapped_mark(mut a, 283, 243) } else { rewrapped_mark(mut a, 250, 250) }
+                let text = a.chats[0].draft.value.clone()
+                if step { held_input(mut w, mut a, .Key { key: .Escape }) }
+                assert w.eph.preedit is .Some(_) && w.eph.selection is .None
+                held_input(mut w, mut a, .Commit { text: "", composed: true })
+                if paused {
+                    let _ = a.sync_preedit(w, 1)
+                    let _ = a.sync_draft(mut w, 1)
+                    w.invalidate()
+                    let _ = hold_frame(mut w, mut a, 3)
+                }
+                held_input(mut w, mut a, .Key { key, mods: ui.Mods { shift: key is .Home, cmd: !step } })
+                if key is .Tab {
+                    assert w.focused() != input_id(a, 1)
+                    held_input(mut w, mut a, .Focus { id: input_id(a, 1) })
+                }
+                if step { held_input(mut w, mut a, .Commit { text: "!" }) }
+                let (start, end) = match key {
+                    .Home => (225u64, 243u64)
+                    .Tab => (243u64, 243u64)
+                    .Delete => (250u64, 270u64)
+                    _ => (225u64, 250u64)
+                }
+                let added = if step { "!" } else { "" }
+                assert a.chats[0].draft.value == "${text[0..start]}$added${text[end..text.len()]}"
+                assert a.chats[0].draft.selection.caret == start + added.len()
+            }
+        }
+    }
+}
+
+test "chat native preedit empty and rejected Cut respect the live range" {
+    provide { ui.WindowHost } {
+        for reject in [false, true] {
+            let a = fixture()
+            let w = rewrapped_mark(mut a, 283, 243)
+            let text = a.chats[0].draft.value.clone()
+            held_input(mut w, mut a, .Key { key: .Escape })
+            if reject { held_input(mut w, mut a, .Key { key: .Right, mods: ui.Mods { shift: true } }) }
+            held_input(mut w, mut a, .Commit { text: "", composed: true })
+            if reject { assert chat_cut(mut w, mut a, 'x', false) == 1 }
+            else { held_input(mut w, mut a, .Key { key: .Char { ch: 'x' }, mods: ui.Mods { cmd: true } }) }
+            assert a.effects.is_empty() && a.chats[0].draft.value == text
+            held_input(mut w, mut a, .Commit { text: "!" })
+            let end = if reject { 244u64 } else { 243u64 }
+            assert a.chats[0].draft.value == "${text[0..243]}!${text[end..text.len()]}"
+        }
+    }
+}
+
+test "chat native preedit movement survives Tab and unhandled padding focus loss" {
+    provide { ui.WindowHost } {
+        for via_tab in [false, true] {
+            for extend in [false, true] {
+                let a = fixture()
+                let w = rewrapped_mark(mut a, 283, 243)
+                let text = a.chats[0].draft.value.clone()
+                let key = input_id(a, 1)
+                let .Some(box) = w.rect_of(key) else { assert false; return }
+                held_input(mut w, mut a, .Key { key: .Escape })
+                assert w.eph.preedit is .Some(_) && w.eph.selection is .None
+                if extend { held_input(mut w, mut a, .Key { key: .Right, mods: ui.Mods { shift: true } }) }
+                let end = if extend { 244u64 } else { 243u64 }
+                assert a.chats[0].draft.selection.anchor == 243 && a.chats[0].draft.selection.caret == end
+                if via_tab { held_input(mut w, mut a, .Key { key: .Tab }) }
+                else {
+                    let x = box.x + 8.0
+                    let y = box.y - 5.0
+                    held_input(mut w, mut a, .Down { x, y })
+                    held_input(mut w, mut a, .Up { x, y })
+                }
+                assert w.focused() != key
+                held_input(mut w, mut a, .Focus { id: key })
+                held_input(mut w, mut a, .Commit { text: "!" })
+                assert a.chats[0].draft.value == "${text[0..243]}!${text[end..text.len()]}"
+            }
+        }
+    }
+}
+
+test "chat native preedit select all rebinds the whole draft under the mark" {
+    provide { ui.WindowHost } {
+        for collapse in [false, true] {
+            let a = fixture()
+            let w = chat_scene(mut a, "abc\ndef")
+            held_input(mut w, mut a, .Preedit { text: "e" })
+            held_input(mut w, mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+            assert a.chats[0].draft.selected() == "abc\ndef" && w.eph.preedit is .Some(_)
+            assert a.chats[0].marked is .Some(m) && m.start == 0 && m.end == 7
+            if collapse {
+                held_input(mut w, mut a, .Key { key: .Escape })
+                assert a.chats[0].draft.selection.empty() && a.chats[0].draft.selection.caret == 7
+                held_input(mut w, mut a, .Key { key: .Tab })
+                held_input(mut w, mut a, .Focus { id: input_id(a, 1) })
+            }
+            held_input(mut w, mut a, .Commit { text: "!", composed: !collapse })
+            let expected = if collapse { "abc\ndef!" } else { "!" }
+            assert a.chats[0].draft.value == expected
+            assert a.chats[0].draft.selection.caret == expected.len()
+        }
+    }
+}
+
+test "chat native preedit on a newly staged row cannot displace an equal length displayed row" {
+    provide { ui.WindowHost } {
+        let a = fixture()
+        let w = chat_scene(mut a, "abc\ndef")
+        let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+        let x = box.x + 8.0
+        let y = box.y + 31.0
+        held_input(mut w, mut a, .Key { key: .Up })
+        held_input(mut w, mut a, .Preedit { text: "e" })
+        assert a.chats[0].marked is .Some(m) && m.start == 0 && m.end == 3
+        held_input(mut w, mut a, .Down { x, y })
+        assert a.chats[0].draft.selection.caret == 4
+        held_input(mut w, mut a, .Up { x, y })
+        held_input(mut w, mut a, .Commit { text: "!" })
+        assert a.chats[0].draft.value == "abc\n!def"
+    }
+}
+
+test "chat native preedit retains the displayed row origin across a rebind until repaint" {
+    provide { ui.WindowHost } {
+        for action in ["cancel", "select-all", "repaint"] {
+            let a = fixture()
+            let w = rewrapped_mark(mut a, 250, 250)
+            let text = a.chats[0].draft.value.clone()
+            let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+            let x = box.x + 8.0
+            let y = box.y + 31.0
+            if action == "select-all" {
+                held_input(mut w, mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+                assert a.chats[0].draft.selected() == text
+            } else {
+                held_input(mut w, mut a, .Preedit { text: "" })
+                assert w.eph.preedit is .None && w.slab.shown.field_preedit_node != ui.NO_NODE
+            }
+            if action == "repaint" { let _ = hold_frame(mut w, mut a, 3) }
+            let at = if action == "repaint" { 225u64 } else { 243u64 }
+            held_input(mut w, mut a, .Down { x, y })
+            assert a.chats[0].draft.selection.caret == at
+            held_input(mut w, mut a, .Up { x, y })
+            assert a.chats[0].draft.selection.caret == at
+            held_input(mut w, mut a, .Commit { text: "!" })
+            assert a.chats[0].draft.value == "${text[0..at]}!${text[at..text.len()]}"
+        }
+    }
+}
+
+test "chat native preedit restart on a retained span revokes the previous grip" {
+    provide { ui.WindowHost } {
+        let a = fixture()
+        let w = rewrapped_mark(mut a, 250, 250)
+        let text = a.chats[0].draft.value.clone()
+        let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+        let x = box.x + 8.0
+        let y = box.y + 31.0
+        held_input(mut w, mut a, .Down { x, y })
+        assert a.chats[0].marked is .Some(m) && m.start == 243 && a.chats[0].selecting is .Some(_)
+        assert a.chats[0].draft.selection.caret == 243 && w.eph.preedit is .None
+        held_input(mut w, mut a, .Preedit { text: "é" })
+        assert w.eph.preedit is .Some(_) && a.draft_drag.id == 0 && a.chats[0].selecting is .None
+        held_input(mut w, mut a, .Commit { text: "", composed: true })
+        assert w.eph.preedit is .None
+        held_input(mut w, mut a, .Up { x: x + 8.4, y })
+        assert a.chats[0].draft.selection.anchor == 243
+        assert a.chats[0].draft.selection.caret == 243
+        held_input(mut w, mut a, .Commit { text: "!" })
+        assert a.chats[0].draft.value == "${text[0..243]}!${text[243..text.len()]}"
+    }
+}
+
+test "chat native preedit repeat presses still hit the retained span until the next presentation" {
+    provide { ui.WindowHost } {
+        for frame in ["immediate", "held", "released"] {
+            let a = fixture()
+            let w = rewrapped_mark(mut a, 250, 250)
+            let text = a.chats[0].draft.value.clone()
+            let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+            let x = box.x + 8.0
+            let y = box.y + 31.0
+            held_input(mut w, mut a, .Down { x, y })
+            assert a.chats[0].draft.selection.caret == 243 && w.eph.preedit is .None
+            if frame != "immediate" {
+                let _ = hold_frame(mut w, mut a, 3)
+                assert w.slab.shown.field_preedit_node == ui.NO_NODE
+                assert w.slab.v.fields.any(|f| f.id == input_id(a, 1) && f.value_len == 81u32)
+            }
+            held_input(mut w, mut a, .Up { x, y })
+            assert a.chats[0].draft.selection.caret == 243
+            if frame == "released" { let _ = hold_frame(mut w, mut a, 4) }
+            let at = if frame == "released" { 225u64 } else { 243u64 }
+            held_input(mut w, mut a, .Down { x, y })
+            assert a.chats[0].draft.selection.caret == at
+            held_input(mut w, mut a, .Up { x, y })
+            held_input(mut w, mut a, .Commit { text: "!" })
+            assert a.chats[0].draft.value == "${text[0..at]}!${text[at..text.len()]}"
+        }
+    }
+}
+
+test "chat native preedit held repaint can replace the original row with an equally long one" {
+    provide { ui.WindowHost } {
+        for restart in [false, true] {
+            let a = fixture()
+            let w = rewrapped_mark(mut a, 275, 275, false, 45)
+            let text = a.chats[0].draft.value.clone()
+            let key = input_id(a, 1)
+            let .Some(box) = w.rect_of(key) else { assert false; return }
+            let x = box.x + 8.0
+            let y = box.y + 10.0
+            assert a.chats[0].marked is .Some(m) && m.start == 243 && m.end == 288
+            held_input(mut w, mut a, .Down { x, y: y + 21.0 })
+            held_input(mut w, mut a, .Move { x, y })
+            assert a.chats[0].draft.selection.anchor == 243 && a.chats[0].draft.selection.caret == 225
+            let _ = hold_frame(mut w, mut a, 3)
+            // The native row now starts at 225, with local selection 18→0.
+            // Only the other visual row is painted by the transparent overlay.
+            let .Some(k) = w.slab.v.fields.find_index(|f| f.id == key) else { assert false; return }
+            let f = w.slab.v.fields[k]
+            assert f.value_len == 45u32 && f.selection.anchor == 18 && f.selection.caret == 0
+            assert w.slab.v.decl.style_of(f.node.to_u64()).color == .Some(theme(a.dark).fg)
+            let pane = ui.key("window").child("root").child("desktop").child("body").child("pane-1")
+            let ink = pane.child("column").child("composer").child("dock").child("input").child("ink")
+            let .Some(overlay) = w.slab.v.decl.find(ink) else { assert false; return }
+            assert w.slab.v.decl.style_of(overlay.to_u64()).bg is .None
+            if restart {
+                held_input(mut w, mut a, .Preedit { text: "é" })
+                assert w.eph.preedit is .Some(_) && a.draft_drag.id == 0
+                assert a.chats[0].marked is .Some(next) && next.start == 225 && next.end == 270
+                held_input(mut w, mut a, .Key { key: .Escape })
+                assert a.chats[0].draft.selection.empty() && a.chats[0].draft.selection.caret == 225
+                held_input(mut w, mut a, .Commit { text: "", composed: true })
+            } else {
+                held_input(mut w, mut a, .Up { x, y: y + 21.0 })
+                held_input(mut w, mut a, .Down { x, y })
+                assert a.chats[0].draft.selection.caret == 225
+                held_input(mut w, mut a, .Up { x, y })
+            }
+            held_input(mut w, mut a, .Commit { text: "!" })
+            assert a.chats[0].draft.value == "${text[0..225]}!${text[225..text.len()]}"
+        }
+    }
+}
+
+test "chat native preedit click and drag hit the visible marked line after rewrap" {
+    provide { ui.WindowHost } {
+        for drag in [false, true] {
+            for paused in [true, false] {
+                let a = fixture()
+                let w = rewrapped_mark(mut a, 250, 250)
+                let text = a.chats[0].draft.value.clone()
+                let key = input_id(a, 1)
+                let .Some(box) = w.rect_of(key) else { assert false; return }
+                let .Some(ix) = w.routing.displayed.fields.find_index(|f| f.target.owner.key == key.bits) else { assert false; return }
+                let shown = w.routing.displayed.fields[ix]
+                assert shown.text_rect.y == box.y + 21.0 && shown.slide_dx == 0.0 && shown.value_len == 81u32
+                assert a.chats[0].marked is .Some(m) && m.start == 243
+                let x = box.x + 8.0
+                let y = box.y + 31.0
+                held_input(mut w, mut a, .Down { x, y })
+                assert a.chats[0].draft.selection.caret == 243 && w.eph.preedit is .None
+                if paused { let _ = hold_frame(mut w, mut a, 3) }
+                let to = if drag { x + 8.4 } else { x }
+                if drag { held_input(mut w, mut a, .Move { x: to, y }) }
+                if paused { let _ = hold_frame(mut w, mut a, 4) }
+                held_input(mut w, mut a, .Up { x: to, y })
+                let end = if drag { 244u64 } else { 243u64 }
+                assert a.chats[0].draft.selection.anchor == 243 && a.chats[0].draft.selection.caret == end
+                held_input(mut w, mut a, .Commit { text: "!" })
+                assert a.chats[0].draft.value == "${text[0..243]}!${text[end..text.len()]}"
+            }
+        }
+    }
+}
+
+test "chat held selection keeps scrolling during continuous horizontal motion" {
+    provide { ui.WindowHost } {
+        let a = fixture()
+        a.height = 380.0
+        let w = chat_scene(mut a, "abc\ndef\nghi\njkl\nmno")
+        let box = hold_short(mut w, mut a)
+        for n in 1..4u64 {
+            let _ = hold_frame(mut w, mut a, n * 250_000_000 - 230_000_000)
+            let x = box.x + (if n == 2 { 16.4f32 } else { 24.8f32 })
+            held_input(mut w, mut a, .Move { x, y: box.y + box.h + 3.0 })
+            assert w.staged
+            assert !a.sync_draft(mut w, 1)
+            assert a.scroll_draft(w, 0, n * 250_000_000, .Held)
+            assert a.chats[0].draft_top == n
+            assert a.chats[0].draft.selection.caret == (n + 1) * 4 + (if n == 2 { 1u64 } else { 2u64 })
+            w.invalidate()
+        }
+    }
+}
+
+test "chat held selection drains the bounded input queue before a repeat or clipboard command" {
+    provide { ui.WindowHost } {
+        for action in ["copy", "cut", "repeat"] {
+            let a = fixture()
+            a.height = 380.0
+            let w = chat_scene(mut a, "abc\ndef\nghi\njkl")
+            let _ = hold_short(mut w, mut a)
+            assert !a.draft_drag.drain_input(100_000_000)
+            for n in 0..3u64 {
+                let now = 250_000_000 + n
+                assert a.draft_drag.drain_input(now)
+                assert !a.scroll_draft(w, 0, now, .Pending)
+                assert a.chats[0].draft.selected() == "bc\nd"
+            }
+            assert !a.draft_drag.drain_input(250_000_003)
+            if action == "repeat" {
+                assert a.scroll_draft(w, 0, 250_000_003, .Held)
+                assert a.chats[0].draft.selected() == "bc\ndef\ng" && a.draft_drag.polls == 0
+                assert !a.draft_drag.drain_input(260_000_000)
+                assert a.draft_drag.drain_input(350_000_000)
+            } else {
+                if action == "copy" {
+                    held_input(mut w, mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+                } else {
+                    assert chat_cut(mut w, mut a, 'x') == 1
+                    assert a.chats[0].draft.value == "aef\nghi\njkl"
+                }
+                assert !a.scroll_draft(w, 0, 250_000_003, .Held)
+                assert w.clipboard == "bc\nd" && a.draft_drag.id == 0
+            }
+        }
+    }
+}
+
+test "chat held selection defers a repeat when the real release is queued beyond a full poll" {
+    provide { ui.WindowHost } {
+        let a = fixture()
+        a.height = 380.0
+        let w = chat_scene(mut a, "abc\ndef\nghi\njkl")
+        let box = hold_short(mut w, mut a)
+        // A release pending in a later poll must still resolve its own x.
+        assert !a.scroll_draft(w, 0, 250_000_000, .Pending)
+        assert a.draft_drag.id == 1 && a.chats[0].draft_top == 0
+        assert a.chats[0].draft.selection.caret == 5
+        held_input(mut w, mut a, .Up { x: box.x + 24.8, y: box.y + box.h + 1.0 })
+        assert a.draft_drag.id == 0 && a.chats[0].draft.selected() == "bc\nde"
+        // A second press may already be held when the first Up drains.
+        // The same screen position must still hit the original top row.
+        held_input(mut w, mut a, .Down { x: box.x + 24.8, y: box.y + 10.0 })
+        held_input(mut w, mut a, .Up { x: box.x + 24.8, y: box.y + 10.0 })
+        held_input(mut w, mut a, .Commit { text: "z" })
+        assert a.chats[0].draft.value == "abzc\ndef\nghi\njkl"
+    }
+}
+
+test "chat held selection restarts dwell after reentry in one batch and stops for Copy" {
+    provide { ui.WindowHost } {
+        let a = fixture()
+        a.height = 380.0
+        let w = chat_scene(mut a, "abc\ndef\nghi\njkl\nmno")
+        let box = hold_short(mut w, mut a)
+        let x = box.x + 16.4
+        let y = box.y + box.h + 3.0
+        held_input(mut w, mut a, .Move { x, y: box.y + 10.0 })
+        held_input(mut w, mut a, .Move { x, y })
+        assert !hold_frame(mut w, mut a, 250_000_000)
+        assert !hold_frame(mut w, mut a, 350_000_000)
+        assert hold_frame(mut w, mut a, 400_000_000)
+        let _ = hold_frame(mut w, mut a, 410_000_000)
+        held_input(mut w, mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+        assert w.clipboard == "bc\ndef\ng"
+        assert !a.scroll_draft(w, 0, 900_000_000, .Held)
+        assert a.draft_drag.id == 0 && a.chats[0].selecting is .None
+        held_input(mut w, mut a, .Move { x: box.x + 50.0, y })
+        held_input(mut w, mut a, .Up { x: box.x + 50.0, y })
+        assert a.chats[0].draft.selected() == w.clipboard
+    }
+}
+
+test "chat held selection ignores a release as soon as native preedit starts" {
+    provide { ui.WindowHost } {
+        for finish in ["composing", "commit", "cancel"] {
+            let a = fixture()
+            let w = chat_scene(mut a, "abc\ndef\nghi")
+            let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+            let x = box.x + 16.4
+            held_input(mut w, mut a, .Down { x, y: box.y + 10.0 })
+            held_input(mut w, mut a, .Move { x, y: box.y + 31.0 })
+            let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+            assert a.chats[0].draft.selected() == "bc\nd"
+            let .Some(hidden) = w.slab.v.decl.find(input_id(a, 1)) else { assert false; return }
+            assert w.slab.v.decl.style_of(hidden.to_u64()).color is .Some(c) && c.a == 0.0
+            held_input(mut w, mut a, .Preedit { text: "é" })
+            assert w.eph.preedit is .Some(_)
+            assert a.draft_drag.id == 0 && a.chats[0].selecting is .None
+            if finish == "commit" { held_input(mut w, mut a, .Commit { text: "", composed: true }) }
+            if finish == "cancel" { held_input(mut w, mut a, .Preedit { text: "" }) }
+            held_input(mut w, mut a, .Up { x: x + 8.4, y: box.y + 52.0 })
+            assert a.chats[0].draft.selected() == "bc\nd"
+            assert (w.eph.preedit is .Some(_)) == (finish == "composing")
+            held_input(mut w, mut a, .Commit { text: "é", composed: finish == "composing" })
+            assert a.chats[0].draft.value == "aéef\nghi"
+        }
+    }
 }

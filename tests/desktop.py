@@ -109,7 +109,7 @@ def key_batch(pid, started, w, *chords):
         x("key", "--clearmodifiers", *chords)
 
 
-def released_at(w, point):
+def pointer_at(w, point, *, held):
     # Openbox can hold a pointer event while X11 dispatches a later key.
     # Check the server's window-relative position and Button1Mask first.
     x11 = C.CDLL("libX11.so.6")
@@ -121,7 +121,7 @@ def released_at(w, point):
         rx, ry, px, py = (C.c_int() for _ in range(4))
         ok = x11.XQueryPointer(display, C.c_ulong(int(w)), C.byref(root), C.byref(child),
                                C.byref(rx), C.byref(ry), C.byref(px), C.byref(py), C.byref(state))
-        return ok and (px.value, py.value) == point and not (state.value & 0x100)
+        return ok and (px.value, py.value) == point and bool(state.value & 0x100) == held
     finally:
         x11.XCloseDisplay(display)
 
@@ -172,13 +172,17 @@ def draft_newlines(pid, started, w):
                    and (tab["anchor"], tab["caret"]) == selection
                    for path in store.glob("*.json") for tab in json.loads(path.read_text())["tabs"])
 
+    def copy_selection(text, anchor, caret):
+        lo, hi = sorted((anchor, caret))
+        set_clipboard(b"sentinel")
+        key("ctrl+c")
+        wait(f"copy bytes {lo} to {hi}", lambda: clipboard() == text.encode()[lo:hi])
+
     def copy_drag(text, start, destination, anchor, caret):
         wait("draft before drag", lambda: saved_draft(text))
         drag(w, *start, *destination)
         wait(f"drag selection {anchor} to {caret}", lambda: saved_draft(text, (anchor, caret)))
-        set_clipboard(b"sentinel")
-        key("ctrl+c")
-        wait(f"copy bytes {anchor} to {caret}", lambda: clipboard() == text.encode()[anchor:caret])
+        copy_selection(text, anchor, caret)
 
     # Drag past the last glyph, then reverse and type before the next frame.
     type_text(word)
@@ -188,7 +192,7 @@ def draft_newlines(pid, started, w):
     with input_batch(pid, started, w):
         x("mousemove", "--window", w, *beyond, "mousedown", 1,
           "mousemove", "--window", w, *point, "mouseup", 1)
-        wait("mouse release before typing", lambda: released_at(w, point), timeout=3)
+        wait("mouse release before typing", lambda: pointer_at(w, point, held=False), timeout=3)
         key("x")
     wait("replace backward selection", lambda: saved_draft(word[:at] + "x"))
     check_clipboard((word[:at] + "x").encode())
@@ -214,6 +218,27 @@ def draft_newlines(pid, started, w):
     key_batch(pid, started, w, "Escape", "ctrl+c")
     wait("draft selection after Escape", lambda: clipboard() == b"iiii")
     check_clipboard(b"iiiiWWWW")
+
+    # Eight rows fit. Hold still above the field, then below it over Send.
+    rows = "\n".join(f"row {i:02}" for i in range(12))
+    set_clipboard(rows.encode())
+    key("ctrl+v")
+    wait("long draft at end", lambda: saved_draft(rows))
+    for start, end, anchor, caret in (
+        ((371, 439), (371, 270), rows.index("row 11"), 0),
+        ((371, 313), (1056, 480), rows.index("row 01"), len(rows)),
+    ):
+        try:
+            x("mousemove", "--window", w, *start, "mousedown", 1, "mousemove", "--window", w, *end)
+            wait(f"scroll selection {anchor} to {caret}",
+                 lambda: saved_draft(rows, (anchor, caret)) and pointer_at(w, end, held=True))
+        finally:
+            x("mouseup", 1)
+        wait("release after scrolling", lambda: pointer_at(w, end, held=False), timeout=3)
+        copy_selection(rows, anchor, caret)
+    key("x")
+    wait("replace scrolled selection", lambda: saved_draft("row 00\nx"))
+    key("ctrl+a")
 
     # Up returns to the first row's start. Backspace must spare its first
     # letter even when Right moved the native caret in the same batch.

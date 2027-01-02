@@ -100,6 +100,7 @@ fn App.window_changed(mut a: App, id: u64, w: f32, h: f32, scale: f32) {
     let visible = p.workspace == a.workspace && w > 0.0 && h > 0.0
     if visible { a.sync_window = id }
     let resized = visible && (w != p.width || h != p.height)
+    if a.draft_drag.window == id && (resized || next_scale != p.scale) { a.end_draft_drag() }
     if id == a.window {
         a.scale = next_scale
         if resized { a.width = w; a.height = h }
@@ -383,6 +384,9 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
             || r.msg is .FinishQuit || r.msg is .RetryQuit || r.msg is .QuitAnyway) { a.checkpoint() }
     }
     update(mut a, move r.msg, mut sub)
+    if a.draft_drag.id != 0 && (a.window != a.draft_drag.window || a.sessions.active != a.draft_drag.id) {
+        a.end_draft_drag()
+    }
     sub.drain { move e => cmds.push(e.map(|move m| Routed { id, msg: move m })) }
 }
 

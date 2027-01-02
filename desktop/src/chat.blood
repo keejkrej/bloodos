@@ -378,30 +378,76 @@ priv fn bound_field(w: ui.Scene<Routed>, key: ui.Id, from_draft: bool) -> Option
 
 /// A shortcut can run before the last native selection is synchronized.
 fn newline_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64) -> Option<DraftTarget> {
-    draft_target(a, w, win, id, false)
+    draft_target(a, w, win, id, .Live)
 }
 
-priv fn draft_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64, from_draft: bool, marking: bool = false) -> Option<DraftTarget> {
+fn jump_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64, step: DraftStep) -> Option<DraftTarget> {
+    let marked = step is .Local { .. } && w.eph.preedit is .Some(_)
+    draft_target(a, w, win, id, if marked { .Marked } else { .Live })
+}
+
+@derive(Copy)
+struct DraftMark { window: u64, owner: ui.authority.Owner, frame: u64, rev: u64, start: u64, end: u64, route: u64 = 0 }
+
+priv fn field_span(draft: ui.TextField, f: ui.engine.FieldBinding, owner: ui.authority.Owner, win: u64, frame: u64) -> Option<DraftMark> {
+    if f.read_only || f.text_rev != draft.rev || owner.key != f.id.bits
+        || draft.selection.caret < f.selection.caret || draft.selection.anchor < f.selection.anchor { return .None }
+    let start = draft.selection.caret - f.selection.caret
+    let end = start + f.value_len.to_u64()
+    if draft.selection.anchor - f.selection.anchor != start || end > draft.value.len()
+        || !draft.value.is_char_boundary(start) || !draft.value.is_char_boundary(end) { return .None }
+    .Some(DraftMark { window: win, owner, frame, rev: draft.rev, start, end })
+}
+
+priv fn bound_span(w: ui.Scene<Routed>, win: u64, key: ui.Id, draft: ui.TextField, from_draft: bool) -> Option<DraftMark> {
+    let owner = w.eph.focus_owner ?? return .None
+    let decl = w.eph.declared_selection ?? return .None
+    let f = bound_field(w, key, from_draft) ?? return .None
+    if owner != decl.owner || decl.text_rev != draft.rev || decl.anchor != f.selection.anchor || decl.caret != f.selection.caret { return .None }
+    field_span(draft, f, owner, win, w.frames)
+}
+
+priv fn DraftMark.current(s: DraftMark, w: ui.Scene<Routed>, win: u64, key: ui.Id, draft: ui.TextField) -> bool {
+    let decl = w.eph.declared_selection ?? return false
+    s.window == win && s.owner.key == key.bits && w.eph.focus_owner == .Some(s.owner) && s.rev == draft.rev
+        && decl.owner == s.owner && decl.text_rev == s.rev && draft.selection.caret == s.start + decl.caret
+        && draft.selection.anchor == s.start + decl.anchor && draft.selection.end() <= s.end && s.end <= draft.value.len()
+}
+
+// Save the actual native span after presentation, while the model still
+// matches the displayed field. The next batch can bind another row with
+// the same owner, revision and length, or clear the mark before a click.
+fn Chat.present_mark(mut chat: Chat, w: ui.Scene<Routed>) {
+    if w.routing.pointer_frozen { return }
+    chat.displayed_mark = .None
+    let m = chat.marked ?? return
+    let i = w.slab.v.fields.find_index(|f| f.id.bits == m.owner.key) ?? return
+    let f = w.slab.v.fields[i]
+    if f.text_rev != m.rev || !w.routing.displayed.fields.any(|d| d.target.owner == m.owner) { return }
+    // A cross-row overlay can cover the entire native binding.
+    if w.slab.v.decl.style_of(f.node.to_u64()).color is .Some(c) && c.a == 0.0 { return }
+    let bound = field_span(chat.draft, f, m.owner, m.window, w.frames) ?? return
+    chat.displayed_mark = .Some(DraftMark { route: w.latch.routes().stamp.rev, ..bound })
+}
+
+@derive(Copy)
+priv enum DraftSource { Live, Paste, Marked, BeforeBlur }
+
+priv fn draft_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64, source: DraftSource) -> Option<DraftTarget> {
     if a.window_of(id) != win || a.modal_visible(win) { return .None }
     let p = a.profile(win)
     if a.placement_in(id, p) is .None { return .None }
     let key = pane_input_id(a, id, geometry(p))
     if w.focused() != key || w.eph.press == key { return .None }
-    if w.eph.preedit is .Some(pe) && (!marking || pe.field != key) { return .None }
-    let owner = w.eph.focus_owner ?? return .None
-    let decl = w.eph.declared_selection ?? return .None
-    let f = bound_field(w, key, from_draft) ?? return .None
+    if w.eph.preedit is .Some(pe) && (pe.field != key || source is .Live || source is .Paste) { return .None }
     let i = a.chat(id) ?? return .None
     let draft = a.chats[i].draft
-    if owner != decl.owner || owner.key != key.bits || f.read_only || f.text_rev != draft.rev
-        || decl.text_rev != draft.rev || decl.anchor != f.selection.anchor || decl.caret != f.selection.caret { return .None }
-
-    // Only the active visual line is a native text field. Recover its byte
-    // offset from the same declaration that the local caret belongs to.
-    if draft.selection.caret < decl.caret || draft.selection.anchor < decl.anchor { return .None }
-    let base = draft.selection.caret - decl.caret
-    let len = f.value_len.to_u64()
-    if draft.selection.anchor - decl.anchor != base || base + len > draft.value.len() { return .None }
+    let from_draft = source is .Paste || (source is .BeforeBlur && w.draft.is_probe)
+    let span = if a.chats[i].marked is .Some(m) && m.current(w, win, key, draft) { m }
+        else if source is .Marked { return .None }
+        else { bound_span(w, win, key, draft, from_draft) ?? return .None }
+    let base = span.start
+    let len = span.end - base
     let local = match w.eph.selection {
         .Some(s) => {
             if s.field != key { return .None }
@@ -443,7 +489,7 @@ fn App.cut_press(a: App, w: ui.Scene<Routed>, win: u64, destination: u64) -> Opt
     if destination == w.focused().bits || pending_selection(w) is .None { return .None }
     let n = a.visible_cut_notice() ?? return .None
     if win != n.window { return .None }
-    let t = draft_target(a, w, win, n.id, w.draft.is_probe, true) ?? return .None
+    let t = draft_target(a, w, win, n.id, .BeforeBlur) ?? return .None
     .Some(CutPress { notice: n, destination, selection: t.selection })
 }
 
@@ -457,17 +503,73 @@ fn App.finish_cut_press(mut a: App, w: ui.Scene<Routed>, press: CutPress) -> boo
     true
 }
 
+// Blood temporarily hides a staged declaration during a probe. Remember
+// the actual span until presentation: two rows can share local caret zero
+// while having different lengths. Never infer it from a new scratch layout.
+fn App.stage_draft_spans(mut a: App, w: ui.Scene<Routed>, win: u64) {
+    if w.draft.fields.is_empty() { return }
+    let panes = geometry(a.profile(win))
+    for id in [panes.first.id, panes.second.id] {
+        let i = a.chat(id) ?? continue
+        let key = pane_input_id(a, id, panes)
+        let f = bound_field(w, key, true) ?? continue
+        let right = w.authority.right(key.bits) ?? continue
+        let next = field_span(a.chats[i].draft, f, right.target.owner, win, w.frames)
+        a.chats[i].staged_span = next
+        // Select All can expand the bound row to the entire draft without
+        // a revision change. Subsequent offsets belong to that new span.
+        if w.eph.preedit is .Some(pe) && pe.field == key && next is .Some(s) && a.chats[i].marked is .Some(m)
+            && m.owner == s.owner && m.window == win && m.rev == s.rev && (m.start != s.start || m.end != s.end) {
+            a.chats[i].marked = next
+        }
+    }
+}
+
+// Native IME offsets stay relative to the original field even when a
+// resize changes its visual row or a drag releases the pinned viewport.
+fn App.begin_preedit(mut a: App, w: ui.Scene<Routed>, win: u64, key: ui.Id) {
+    if w.focused() != key || a.modal_visible(win) { return }
+    let panes = geometry(a.profile(win))
+    for id in [panes.first.id, panes.second.id] {
+        let i = a.chat(id) ?? continue
+        if pane_input_id(a, id, panes) != key { continue }
+        // A new mark revokes the gesture even if it reuses its span.
+        if a.draft_drag.id == id { a.end_draft_drag() }
+        // A click can retain an earlier row after the native mark ended.
+        // Only a continuing composition on the current binding may reuse it.
+        let continuing = w.eph.preedit is .Some(pe) && pe.field == key && a.chats[i].marked is .Some(m)
+            && m.current(w, win, key, a.chats[i].draft)
+        if continuing { return }
+        a.chats[i].marked = if w.draft.is_probe && a.chats[i].staged_span is .Some(s)
+            && s.frame == w.frames && s.current(w, win, key, a.chats[i].draft) { .Some(s) }
+        else { bound_span(w, win, key, a.chats[i].draft, false) }
+        return
+    }
+}
+
 /// Let the native field paint marked text and its underline until the
 /// preedit is committed or canceled, including over a cross-row selection.
 fn App.sync_preedit(mut a: App, w: ui.Scene<Routed>, win: u64) -> bool {
-    if w.eph.preedit is .None && !a.chats.any(|c| c.composing) { return false }
+    if w.eph.preedit is .None && !a.chats.any(|c| c.composing || c.marked is .Some(_)) { return false }
+    if w.eph.preedit is .Some(pe) { a.begin_preedit(w, win, pe.field) }
     let panes = geometry(a.profile(win))
     let changed = false
     for i in 0..a.chats.len() {
         let id = a.chats[i].id
-        if id != panes.first.id && id != panes.second.id && (!a.chats[i].composing || a.window_of(id) != win) { continue }
-        let composing = w.eph.preedit is .Some(pe) && pe.field == pane_input_id(a, id, panes)
-        if composing != a.chats[i].composing { a.chats[i].composing = composing; changed = true }
+        let visible = id == panes.first.id || id == panes.second.id
+        let composing = visible && w.eph.preedit is .Some(pe) && pe.field == pane_input_id(a, id, panes)
+        if !composing && a.chats[i].marked is .Some(m) && m.window == win
+            && !(a.chats[i].selecting is .Some(g) && g.rev == m.rev && g.row == m.start) {
+            // Start and cancellation can share a batch, before the
+            // presentation flag has ever changed.
+            a.chats[i].marked = .None
+            changed = true
+        }
+        if !visible && (!a.chats[i].composing || a.window_of(id) != win) { continue }
+        if composing != a.chats[i].composing {
+            a.chats[i].composing = composing
+            changed = true
+        }
     }
     changed
 }
@@ -479,7 +581,7 @@ fn App.sync_draft(mut a: App, mut w: ui.Scene<Routed>, win: u64) -> bool {
     let panes = geometry(a.profile(win))
     for id in [panes.first.id, panes.second.id] {
         if id == 0 { continue }
-        let target = draft_target(a, w, win, id, false) ?? continue
+        let target = draft_target(a, w, win, id, .Live) ?? continue
         let i = a.chat(id) ?? continue
         a.chats[i].draft.select(target.selection.anchor, target.selection.caret)
         a.cancel_open_from(win, id)
@@ -499,7 +601,7 @@ fn restore_chat_paste(a: App, w: ui.Scene<Routed>, win: u64, mut msg: Msg) {
     let .ChatInput { id, change } = msg else { return }
     if !(change.operation is .Paste) || w.clipboard.len() > ui.FIELD_HISTORY_BYTES { return }
     if !w.clipboard.contains("\n") && !w.clipboard.contains("\t") { return }
-    let target = draft_target(a, w, win, id, true) ?? return
+    let target = draft_target(a, w, win, id, .Paste) ?? return
     if change.basis != .Some(target.rev) || change.selection.anchor != target.selection.anchor
         || change.selection.caret != target.selection.caret || ui.field_single_line(w.clipboard) != change.text { return }
     msg = .ChatInput { id, change: ui.FieldChange {
@@ -584,6 +686,39 @@ struct DraftGrip {
     dx: f32
 }
 
+// Only one field owns the pointer. Retain the adjacent visual rows from
+// the drawing pass, never a second copy of the draft or its line table.
+priv struct DraftEdges {
+    first: u64
+    rev: u64
+    width: f32
+    height: f32
+    above: Option<ChatRow>
+    below: Option<ChatRow>
+}
+
+struct DraftDrag {
+    window: u64 = 0
+    id: u64 = 0
+    selection: ui.FieldSelection = ui.FieldSelection {}
+    direction: i32 = 0
+    due: u64 = 0
+    polls: u8 = 0
+    edges: Option<DraftEdges> = .None
+}
+
+fn App.end_draft_drag(mut a: App) {
+    if a.draft_drag.id == 0 { return }
+    if a.chat(a.draft_drag.id) is .Some(i) { a.chats[i].selecting = .None }
+    a.draft_drag = DraftDrag {}
+}
+
+priv fn DraftDrag.matches(d: DraftDrag, chat: Chat, win: u64) -> bool {
+    let sel = chat.draft.selection
+    d.id == chat.id && d.window == win && chat.selecting is .Some(g) && g.rev == chat.draft.rev
+        && sel.anchor == d.selection.anchor && sel.caret == d.selection.caret
+}
+
 @derive(Copy)
 enum DraftPoint {
     Pointer { start: u64, end: u64, x: f32, native: bool }
@@ -597,20 +732,23 @@ fn App.accepts_hit(a: App, p: Profile, hit: DraftHit) -> bool {
     let i = a.chat(hit.id) ?? return false
     if a.window_of(hit.id) != p.id || a.placement_in(hit.id, p) is .None || a.modal_visible(p.id)
         || a.chats[i].draft.rev != hit.rev { return false }
-    hit.kind == .Start || (a.window == p.id && p.active == hit.id && a.chats[i].selecting is .Some(_))
+    hit.kind == .Start || (a.window == p.id && p.active == hit.id && a.draft_drag.matches(a.chats[i], p.id))
 }
 
 fn App.select_draft(mut a: App, hit: DraftHit) {
     let i = a.chat(hit.id) ?? return
-    if hit.kind == .Cancel || hit.kind == .End { a.chats[i].selecting = .None }
+    if hit.kind == .Cancel { a.end_draft_drag(); return }
     let .Offset { row, at, dx } = hit.point else { return }
     if hit.kind == .Start {
+        a.end_draft_drag()
         desktop.sessions.select(mut a.sessions, hit.id)
         a.chats[i].draft_top = hit.first
         a.chats[i].selecting = .Some(DraftGrip { rev: hit.rev, row, dx })
+        a.draft_drag = DraftDrag { id: hit.id, window: a.window, selection: ui.FieldSelection { anchor: at } }
     }
-    let anchor = if hit.kind == .Start { at } else { a.chats[i].draft.selection.anchor }
-    a.chats[i].draft.select(anchor, at)
+    a.chats[i].draft.select(a.draft_drag.selection.anchor, at)
+    a.draft_drag.selection.caret = at
+    if hit.kind == .End { a.end_draft_drag() }
 }
 
 priv struct DraftWidths {
@@ -686,24 +824,136 @@ fn App.resolve_hit(mut a: App, win: u64, handle: u64, mut w: ui.Scene<Routed>, m
     if hit.kind == .Cancel || !a.accepts_hit(a.profile(win), hit) { return }
     let .Pointer { start, end, x, native } = hit.point else { return }
     let i = a.chat(hit.id) ?? return
-    if hit.kind == .Move && w.eph.input_grip is .None {
+    // Blood releases input_grip before delivering Up. Keyboard input
+    // revokes pointer focus even when it emits no model change.
+    if hit.kind != .Start && (!w.eph.pointer_focus || w.eph.preedit is .Some(_)) {
         hit.kind = .Cancel
         return
     }
+    if hit.kind == .Move {
+        let .Some(rect) = a.drag_rect(w, i) else { hit.kind = .Cancel; return }
+        // A re-entry and a second exit can both occur before the next tick.
+        if a.draft_drag.direction != drag_direction(w, rect) { a.draft_drag.disarm() }
+    }
     let dx: f32 = 0.0
+    // A click can cancel a mark whose painted native line no longer
+    // matches the wrapped rows. Keep its origin through the captured Up.
     if hit.kind == .Start {
         let _ = w.eph.cancel_preedit()
-        if native {
-            let key = pane_input_id(a, hit.id, geometry(a.profile(win)))
-            let fields = if w.routing.pointer_frozen { w.routing.pointer_frame.fields } else { w.routing.displayed.fields }
-            for f in fields {
-                if f.target.owner.key == key.bits { dx = f.slide_dx; break }
+        a.chats[i].marked = .None
+    }
+    let route = if w.routing.pointer_frozen { w.routing.pointer_routes.stamp.rev } else { w.latch.routes().stamp.rev }
+    let mark: Option<DraftMark> = if a.chats[i].displayed_mark is .Some(m) && m.route == route { .Some(m) } else { .None }
+    if (hit.kind == .Start && native) || mark is .Some(_) {
+        let key = pane_input_id(a, hit.id, geometry(a.profile(win)))
+        let fields = if w.routing.pointer_frozen { w.routing.pointer_frame.fields } else { w.routing.displayed.fields }
+        for f in fields {
+            if f.target.owner.key != key.bits { continue }
+            if mark is .Some(m) && m.window == win && m.owner == f.target.owner
+                && m.rev == hit.rev && m.end - m.start == f.value_len.to_u64()
+                && w.eph.pointer_y >= f.text_rect.y && w.eph.pointer_y < f.text_rect.y + f.text_rect.h {
+                if hit.kind == .Start { a.chats[i].marked = .Some(m) }
+                start = m.start
+                end = m.end
+                native = true
             }
+            if native { dx = f.slide_dx }
+            break
         }
-    } else if a.chats[i].selecting is .Some(g) && g.row == start { dx = g.dx }
+    }
+    if hit.kind != .Start && a.chats[i].selecting is .Some(g) && g.row == start { dx = g.dx }
     let row = a.chats[i].measure_row(handle, start, end)
     let at = start + a.chats[i].metrics.lines[row].hit(x - dx)
     hit.point = .Offset { row: start, at, dx }
+}
+
+// Only the live field capture can extend a selection. The input rect
+// spans all the rows, unlike the text rect of the active native line.
+priv fn App.drag_rect(a: App, w: ui.Scene<Routed>, i: u64) -> Option<ui.Rect> {
+    let d = a.draft_drag
+    let grip = w.eph.input_grip?
+    if d.window != a.window || a.modal != .None || d.id != a.sessions.active || !d.matches(a.chats[i], a.window)
+        || a.window_of(d.id) != a.window || a.placement(d.id) is .None || grip.button != .Left
+        || !w.eph.pointer_focus || w.eph.preedit is .Some(_) || w.eph.focus_owner != .Some(grip.owner)
+        || !ui.engine.input_grip_live(w.authority, w.members, grip) { return .None }
+    let key = input_id(a, d.id)
+    if w.focused() != key || key.bits != grip.owner.key { return .None }
+    let rect = w.input_rect_for(key.bits)?
+    if rect.x != grip.rect.x || rect.y != grip.rect.y || rect.w != grip.rect.w || rect.h != grip.rect.h { return .None }
+    .Some(rect)
+}
+
+priv fn drag_direction(w: ui.Scene<Routed>, rect: ui.Rect) -> i32 {
+    let y = w.eph.pointer_y - rect.y
+    if y < 0.0 { -1 } else if y >= rect.h { 1 } else { 0 }
+}
+
+priv fn DraftDrag.disarm(mut d: DraftDrag) {
+    d.direction = 0
+    d.due = 0
+    d.polls = 0
+}
+
+// Blood 0.0.20 Linux retains up to 255 events per window (shell_linux.h,
+// INBOX_CAP minus one). Runner takes 64 per poll (app/spec.blood,
+// PER_WINDOW_EVENT_CAP). Recheck both limits on upgrade. Three more
+// ordinary polls after the due poll cover all input already in that FIFO.
+fn DraftDrag.drain_input(mut d: DraftDrag, now: u64) -> bool {
+    if d.due == 0 || now < d.due || d.polls >= 3 { return false }
+    d.polls += 1
+    true
+}
+
+@derive(Copy)
+enum DraftCapture { Held, Pending, Blurred }
+
+// Use the last captured coordinates, even when no new motion arrives.
+// Late turns take one step, never a burst of missed repeats.
+fn App.scroll_draft(mut a: App, w: ui.Scene<Routed>, handle: u64, now: u64, capture: DraftCapture) -> bool needs { ui.WindowHost } {
+    let id = a.draft_drag.id
+    let .Some(i) = a.chat(id) else { a.end_draft_drag(); return false }
+    let .Some(rect) = a.drag_rect(w, i) else { a.end_draft_drag(); return false }
+    if capture is .Blurred { a.end_draft_drag(); return false }
+    let dir = drag_direction(w, rect)
+    let .Some(edges) = a.draft_drag.edges else { return false }
+    let pane = a.placement(id) ?? return false
+    if edges.rev != a.chats[i].draft.rev || edges.first != a.chats[i].draft_top
+        || edges.width != pane.w || edges.height != pane.h { a.end_draft_drag(); return false }
+    let row = if dir < 0 { edges.above } else { edges.below }
+    if dir == 0 || row is .None {
+        if a.draft_drag.direction != 0 { a.draft_drag.disarm() }
+        return false
+    }
+    if dir != a.draft_drag.direction {
+        a.draft_drag.direction = dir
+        a.draft_drag.due = now + 130_000_000
+        a.draft_drag.polls = 0
+        return false
+    }
+    // Let queued motion or release use the viewport the user actually saw.
+    if now < a.draft_drag.due || w.routing.pointer_frozen || capture is .Pending { return false }
+    // Every captured Move stages a fresh declaration. Validate that
+    // binding as well as the displayed rect so motion cannot starve a step.
+    let target = newline_target(a, w, a.window, id) ?? return false
+    if target.selection.anchor != a.draft_drag.selection.anchor || target.selection.caret != a.draft_drag.selection.caret {
+        a.end_draft_drag()
+        return false
+    }
+    let r = row ?? return false
+    let dx = if a.chats[i].selecting is .Some(g) && r.start == g.row { g.dx } else { 0.0f32 }
+    let line = a.chats[i].measure_row(handle, r.start, r.end)
+    let at = r.start + a.chats[i].metrics.lines[line].hit(w.eph.pointer_x - rect.x - DRAFT_PAD - dx)
+    a.chats[i].draft_top = if dir < 0 { edges.first - 1 } else { edges.first + 1 }
+    a.draft_drag.edges = .None
+    a.draft_drag.due = now + 85_000_000
+    a.draft_drag.polls = 0
+    if at != target.selection.caret {
+        a.chats[i].draft.select(target.selection.anchor, at)
+        a.draft_drag.selection.caret = at
+        a.cancel_open_from(a.window, id)
+        a.checkpoint()
+    }
+    true
 }
 
 @derive(Copy)
@@ -715,18 +965,21 @@ priv fn draft_view(chat: Chat, lines: Vec<ChatRow>, limit: u64) -> DraftView {
     // At a soft wrap the exclusive end of a forward selection belongs
     // to the last selected row. A collapsed caret starts the next row.
     let prefer_end = sel.anchor < caret || (caret < chat.draft.value.len() && chat.draft.value.byte(caret) == 10)
-    let row: Option<u64> = if sel.empty() { .None } else { lines.find_index(|r| r.start <= sel.start() && sel.end() <= r.end) }
-    let across = !sel.empty() && row is .None
-    let active = row ?? lines.find_index(|r| r.end > caret || (r.end == caret && prefer_end)) ?? (lines.len() - 1)
+    let active = lines.find_index(|r| r.end > caret || (r.end == caret && prefer_end)) ?? (lines.len() - 1)
     let first = if active >= limit { active + 1 - limit } else { 0u64 }
     if chat.draft_top <= active && chat.draft_top + limit <= lines.len() { first = std.num.max(first, chat.draft_top) }
-    // A soft-wrap endpoint is both the end of one row and the start of
-    // the next. Keep the pressed row visible until the button is released.
+    // Keep the viewport pinned while dragging. Only a due step can scroll it.
     if chat.selecting is .Some(g) && g.rev == chat.draft.rev && chat.draft_top < lines.len() {
         first = chat.draft_top
         if sel.empty() && active > first && lines[active - 1].start == g.row && lines[active - 1].end == caret { active -= 1 }
     }
-    DraftView { first, end: std.num.min(first + limit, lines.len()), active, across }
+    let end = std.num.min(first + limit, lines.len())
+    // At a soft wrap the entire range can be just outside the pinned
+    // viewport. Keep the visible row under the pointer and bind the full
+    // draft whenever either endpoint falls outside this one visual line.
+    active = std.num.clamp(active, first, end - 1)
+    let across = sel.start() < lines[active].start || sel.end() > lines[active].end
+    DraftView { first, end, active, across }
 }
 
 priv fn composer_width(b: Placement) -> f32 { std.num.max(1.0, std.num.min(720.0, b.w - 24.0)) }
@@ -742,6 +995,13 @@ fn App.prepare_drafts(mut a: App, win: u64, handle: u64) needs { ui.WindowHost }
         a.chats[i].metrics = move metrics
         let lines = draft_lines(a.chats[i], composer_width(b))
         let page = draft_view(a.chats[i], lines, composer_limit(b))
+        if a.draft_drag.id == b.id && a.draft_drag.matches(a.chats[i], win) {
+            a.draft_drag.edges = .Some(DraftEdges {
+                first: page.first, rev: a.chats[i].draft.rev, width: b.w, height: b.h,
+                above: if page.first > 0 { .Some(lines[page.first - 1]) } else { .None },
+                below: if page.end < lines.len() { .Some(lines[page.end]) } else { .None }
+            })
+        }
         let sel = a.chats[i].draft.selection
         for row in page.first..page.end {
             let r = lines[row]
@@ -760,7 +1020,6 @@ priv fn selected_span(x0: f32, x1: f32, y: f32, newline: bool) -> ui.Rect {
 }
 
 priv fn draft_ink(chat: Chat, lines: Vec<ChatRow>, page: DraftView, width: f32, fill: ui.Color, t: Palette, mut v: ui.View<Msg>) {
-    if v.is_probe || lines.len() == 1 || (page.across && chat.composing) { return }
     let sel = chat.draft.selection
     let font = ui.Font.sized(14.0, 16u8)
     let st = v.style(ui.Style { clip_children: true, bg: if page.across { .Some(fill) } else { .None } })
@@ -794,16 +1053,24 @@ priv fn draft_ink(chat: Chat, lines: Vec<ChatRow>, page: DraftView, width: f32, 
     }
 }
 
-priv fn draft_input(chat: Chat, lines: Vec<ChatRow>, page: DraftView, e: ui.InputEvent) -> ui.Reply<Msg> {
+priv fn draft_input(chat: Chat, lines: Vec<ChatRow>, page: DraftView, e: ui.InputEvent, composing: bool) -> ui.Reply<Msg> {
     // Blood clears preedit and applies any deferred selection before
     // dispatch. Save that selection before the next event can blur it.
-    if e.kind is .Composing { text, .. } && text.is_empty() {
+    if (e.kind is .Composing { text, .. } && text.is_empty()) || (e.kind is .Blur && chat.marked is .Some(_)) {
         return .Send(.ChatJump { id: chat.id, step: .Settle })
     }
     // Owned key bindings hold the last presented offsets. A drag can have
     // moved the active row earlier in this same batch, before the next frame.
     if e.kind is .Key { key, .. } {
         let plain = !e.mods.ctrl && !e.mods.opt && !e.mods.cmd
+        let edit = ui.edit_key(key, e.mods)
+        if composing {
+            // These native movements are silent. Route them on the actual
+            // marked field so even a blank click cannot discard the caret.
+            let m = chat.marked ?? return .Pass
+            if !(edit is .Move { .. }) && !(plain && key is .Escape) { return .Pass }
+            return .Send(.ChatJump { id: chat.id, step: .Local { start: m.start, end: m.end, edit } })
+        }
         if plain && !e.mods.shift && lines.len() > 1 {
             let step: Option<DraftStep> = match key {
                 .Left => .Some(.Left)
@@ -814,10 +1081,20 @@ priv fn draft_input(chat: Chat, lines: Vec<ChatRow>, page: DraftView, e: ui.Inpu
             }
             if step is .Some(s) { return .Send(.ChatJump { id: chat.id, step: s }) }
         }
-        let edit = ui.edit_key(key, e.mods)
-        if !(edit is .Move { .. }) && !(plain && key is .Escape) { return .Pass }
+        // A canceled IME may leave the old binding alive for one final
+        // edit probe. Keyboard movement uses the current visual layout.
         let start = if page.across { 0u64 } else { lines[page.active].start }
         let end = if page.across { chat.draft.value.len() } else { lines[page.active].end }
+        if chat.marked is .Some(_) && edit is .Delete { unit, right } && !(unit is .Grapheme) && chat.draft.selection.empty() {
+            let at = chat.draft.selection.caret
+            let to = start + ui.edit_step(chat.draft.value, start, end - start, at - start, right, unit)
+            if at == to { return .Send(.ChatJump { id: chat.id, step: .Settle }) }
+            return .Send(.ChatInput { id: chat.id, change: ui.FieldChange {
+                operation: if right { .ForwardDelete } else { .Backspace },
+                selection: ui.FieldSelection { anchor: at, caret: to }, basis: .Some(chat.draft.rev)
+            } })
+        }
+        if !(edit is .Move { .. }) && !(plain && key is .Escape) { return .Pass }
         return .Send(.ChatJump { id: chat.id, step: .Local { start, end, edit } })
     }
     let kind: ui.DragKind = match e.kind {
@@ -835,7 +1112,7 @@ priv fn draft_input(chat: Chat, lines: Vec<ChatRow>, page: DraftView, e: ui.Inpu
         point: .Pointer { start: r.start, end: r.end, x, native: row == page.active && !page.across } }))
 }
 
-priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, width: f32, fill: ui.Color, t: Palette, mut v: ui.View<Msg>, keys: bool = true) {
+priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, width: f32, fill: ui.Color, t: Palette, mut v: ui.View<Msg>, keys: bool = true, win: u64 = 0, composing: bool = false) {
     let id = chat.id
     let sel = chat.draft.selection
     let page = draft_view(chat, lines, limit)
@@ -843,20 +1120,34 @@ priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, width: f32, fil
     let hint = if chat.status == "running" { "Draft a follow-up" } else { "Ask anything…" }
     let above = std.f32.clamp(i.to_f32() - page.first.to_f32(), 0.0, (page.end - page.first - 1).to_f32()) * DRAFT_ROW
     let height = (page.end - page.first).to_f32() * DRAFT_ROW
+    let start = if page.across { 0u64 } else { lines[i].start }
+    let end = if page.across { chat.draft.value.len() } else { lines[i].end }
+    let paint_rows = !v.is_probe && lines.len() > 1 && !(page.across && chat.composing)
+    // Blood clears the mark before its commit callback. Keep the same
+    // field-local offsets through that last edit probe.
+    if chat.marked is .Some(m) && m.window == win && m.owner.key == draft_id(v.scope_id()).bits
+        && m.rev == chat.draft.rev && m.start <= sel.start() && sel.end() <= m.end && m.end <= chat.draft.value.len() {
+        start = m.start
+        end = m.end
+        paint_rows = paint_rows && !page.across && start == lines[i].start && end == lines[i].end
+    }
+    let color = if chat.draft.value == "" { t.faint } else { t.fg }
+    // Keep the full edit binding, but skip shaping its entire hidden text
+    // when the opaque wrapped rows cover the native line.
+    if paint_rows && page.across { color.a = 0.0 }
     let st = v.style(ui.Style {
         font: ui.Font.sized(14.0, 16u8), bg: .Some(fill),
         pad: ui.Insets { left: DRAFT_PAD, right: DRAFT_PAD, top: above, bottom: height - DRAFT_ROW - above },
-        color: .Some(if chat.draft.value == "" { t.faint } else { t.fg })
+        color: .Some(color)
     })
     v.stack("input", ui.Box { w: .Fill, h: .Fixed { pt: height } }) { mut v =>
         let spec = ui.FieldSpec { h: .Fill, style: st }
         // A cross-row edit needs one complete field for keyboard input,
         // clipboard and undo. Keep its visual rows above the native line.
-        if page.across {
+        if start == 0 && end == chat.draft.value.len() && lines.len() > 1 {
             v.text_field("draft", hint, chat.draft, spec, { move ch => Msg.ChatInput { id, change: ch } })
         } else {
-            let start = lines[i].start
-            let text = chat.draft.value[start..lines[i].end]
+            let text = chat.draft.value[start..end]
             let part = if chat.metrics.lines.find_index(|f| f.rev == chat.draft.rev && f.value == text) is .Some(k) {
                 chat.metrics.lines[k].clone()
             } else { ui.TextField { value: text.clone(), rev: chat.draft.rev } }
@@ -876,9 +1167,9 @@ priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, width: f32, fil
         let shortcut = v.input_request is .Some(req) && req.event.kind is .Key { key, .. }
             && v.decl.keys.any(|k| k.owner.is_none() && k.key == key && k.mods == req.event.mods)
         v.on_input { move e =>
-            if (!keys || shortcut) && e.kind is .Key { .. } { .Pass } else { draft_input(chat, lines, page, e) }
+            if (!keys || shortcut) && e.kind is .Key { .. } { .Pass } else { draft_input(chat, lines, page, e, composing) }
         }
-        draft_ink(chat, lines, page, width, fill, t, mut v)
+        if paint_rows { draft_ink(chat, lines, page, width, fill, t, mut v) }
     }
 }
 
@@ -923,7 +1214,8 @@ priv fn composer(a: App, chat: Chat, width: f32, lines: Vec<ChatRow>, limit: u64
     })
     v.col("dock", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: panel }) { mut v =>
         pad(mut v, "top", 16.0)
-        draft_field(chat, lines, limit, width - 16.0, fill, t, mut v, !a.probe_preedit && !a.modal_visible(a.window_of(id)))
+        let win = a.window_of(id)
+        draft_field(chat, lines, limit, width - 16.0, fill, t, mut v, !a.modal_visible(win), win, a.probe_preedit)
         pad(mut v, "after", 8.0)
         v.row("actions", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 2.0, align: .Center }) { mut v =>
             icon_button(mut v, "add", "plus", "New session", t, .Do(.Show(.New)))
@@ -1070,11 +1362,14 @@ test "chat mouse drag keeps a forward selection on the last selected row at a so
     apply_draft(mut c.draft, ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "abcdefghi\njkl" })
     let lines = draft_lines(c, 34.0 + 25.5)
     assert lines.len() == 4 && lines[1].end == 6 && lines[2].start == 6
-    for pair in [(0u64, 6u64, 1u64), (13, 6, 2), (6, 6, 2), (0, 9, 2), (0, 10, 3)] {
-        let (anchor, caret, active) = pair
+    for pair in [
+        (0u64, 6u64, 1u64, true), (13, 6, 2, true), (6, 6, 2, false), (0, 9, 2, true), (0, 10, 3, true),
+        (3, 6, 1, false), (6, 3, 1, false), (9, 6, 2, false), (10, 9, 2, true), (13, 10, 3, false)
+    ] {
+        let (anchor, caret, active, across) = pair
         c.draft.select(anchor, caret)
         let page = draft_view(c, lines, 2)
-        assert page.active == active && page.first == active - 1
+        assert page.active == active && page.first == active - 1 && page.across == across
     }
 }
 

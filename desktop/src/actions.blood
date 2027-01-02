@@ -134,6 +134,7 @@ fn App.start(mut a: App, kind: desktop.sessions.Kind) {
 }
 
 fn App.show(mut a: App, modal: Panel) {
+    a.end_draft_drag()
     a.cancel_open(search_panel(modal))
     if modal == .Dirty { a.close_serial += 1 }
     a.modal = modal
