@@ -1,5 +1,7 @@
 namespace desktop
 
+const CUT_LIMIT_WARNING: str = "Selection too large to cut. Select up to 1 MiB."
+
 /// One input may request one clipboard operation. Consume only its own
 /// effect, leaving host work and earlier terminal deliveries in order.
 fn App.take_clip(mut a: App, before: u64) -> Option<Fx> {

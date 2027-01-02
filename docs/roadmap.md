@@ -79,6 +79,10 @@ On the Linux test machine, `雪` copied correctly but appeared as a missing glyp
 
 Build `9448fe54` passed 34 isolated chat checks. In seven paste cases the draft stayed unsent. The clipboard and checkpoint preserved tabs, Unicode and line breaks, with CRLF converted to LF. Undo restored the previous text in all seven cases.
 
+On private X11, cutting a 1,048,577-byte chat selection in build `2324e9b3` left an empty draft after restart. Neither Undo nor Paste restored it. Build `30f44d7a` [preserved the draft and clipboard](../tests/desktop.py), and the selection survived restart. Cut still worked at exactly 1 MiB. Undo cannot restore a draft larger than 1 MiB.
+
+Pressing Home and immediately dismissing the Cut warning kept the caret at the start of the line. Switching chats from the sidebar preserved the selection on return. All 108 keyboard checks gave the same result with and without a pause. In a tiled workspace, Alt+Left and Alt+Right still navigated the active Browser after Tab moved focus into chat.
+
 On private X11, build `cbf1cdec` passed 12 cases with settled and delayed input. After Ctrl+A, Right and Shift+Enter, the [desktop test](../tests/desktop.py) copied all 39 bytes, including the final newline. After Ctrl+A and a click, the newline landed where ordinary typing did. Checks also covered narrowed and second-line selections, Unicode, soft wraps and repeated newlines. Editing each of three chats across two tiles and a detached window preserved both other drafts.
 
 On private X11, [Ctrl+Shift+B](../tests/organization.py) hid and restored the sidebar while Terminal kept focus, the unfinished command and its caret position. Plain Ctrl+B still reaches the shell. The [row tests](../desktop/src/organization_tests.blood) verified 28-point targets and inactive three-point gaps in grouped and flat lists. The desktop checks also covered keyboard selection and dragging a session into its own window and back.

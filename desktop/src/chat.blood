@@ -331,11 +331,44 @@ fn DraftTarget.newline(t: DraftTarget) -> Msg {
     } }
 }
 
-priv fn bound_field(w: ui.Scene<Routed>, key: ui.Id, paste: bool) -> Option<ui.engine.FieldBinding> {
-    // At native paste dispatch Blood has restored the current draft after
-    // the field probe, but cleared staged. The displayed field may predate
-    // a selection or edit in the same batch. Shortcuts don't run that probe.
-    if w.staged || paste {
+// A host write can accept more than either Paste or Undo can restore.
+// Check the live UTF-8 selection before taking clipboard ownership.
+fn draft_cut_fits(s: ui.FieldSelection) -> bool { s.end() - s.start() <= ui.FIELD_HISTORY_BYTES }
+
+fn App.cut_draft(a: App, t: DraftTarget, copy: |move str| -> bool) -> Msg {
+    let i = a.chat(t.id) ?? return .ChatCut(t.id)
+    let s = t.selection
+    if s.empty() || a.chats[i].draft.rev != t.rev || s.end() > a.chats[i].draft.value.len() { return .ChatCut(t.id) }
+    if !draft_cut_fits(s) { return .CutFailed { id: t.id, too_large: true } }
+    if !copy(a.chats[i].draft.value[s.start()..s.end()].clone()) {
+        return .CutFailed { id: t.id, too_large: false }
+    }
+    .ChatInput { id: t.id, change: ui.FieldChange { operation: .Cut, selection: s, basis: .Some(t.rev) } }
+}
+
+@derive(Copy, Eq)
+struct CutNotice { window: u64, id: u64, rev: u64, serial: u64, too_large: bool }
+
+fn CutNotice.dismiss_key(n: CutNotice) -> str { "dismiss-cut-${n.serial}" }
+
+fn App.reject_cut(mut a: App, id: u64, too_large: bool) {
+    let i = a.chat(id) ?? return
+    desktop.sessions.select(mut a.sessions, id)
+    a.cut_notice = .Some(CutNotice { window: a.window, id, rev: a.chats[i].draft.rev, serial: a.sessions.clock, too_large })
+}
+
+fn App.visible_cut_notice(a: App) -> Option<CutNotice> {
+    let n = a.cut_notice ?? return .None
+    if a.window != n.window || a.sessions.active != n.id || a.modal != .None || !a.warning.is_empty() { return .None }
+    let i = a.chat(n.id) ?? return .None
+    if a.chats[i].draft.rev != n.rev || a.window_of(n.id) != n.window || a.placement(n.id) is .None { return .None }
+    .Some(n)
+}
+
+priv fn bound_field(w: ui.Scene<Routed>, key: ui.Id, from_draft: bool) -> Option<ui.engine.FieldBinding> {
+    // Blood clears staged during probes and at native paste dispatch.
+    // The displayed field may predate an edit in this batch.
+    if w.staged || from_draft {
         for f in w.draft.fields { if f.id == key { return .Some(f) } }
     } else {
         for f in w.slab.v.fields { if f.id == key { return .Some(f) } }
@@ -343,21 +376,21 @@ priv fn bound_field(w: ui.Scene<Routed>, key: ui.Id, paste: bool) -> Option<ui.e
     .None
 }
 
-/// Keyboard navigation and pointer selection can move ahead of the model
-/// until the next message or the end of the current input batch.
+/// A shortcut can run before the last native selection is synchronized.
 fn newline_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64) -> Option<DraftTarget> {
     draft_target(a, w, win, id, false)
 }
 
-priv fn draft_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64, paste: bool) -> Option<DraftTarget> {
+priv fn draft_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64, from_draft: bool, marking: bool = false) -> Option<DraftTarget> {
     if a.window_of(id) != win || a.modal_visible(win) { return .None }
     let p = a.profile(win)
     if a.placement_in(id, p) is .None { return .None }
     let key = pane_input_id(a, id, geometry(p))
-    if w.focused() != key || w.eph.preedit is .Some(_) || w.eph.press == key { return .None }
+    if w.focused() != key || w.eph.press == key { return .None }
+    if w.eph.preedit is .Some(pe) && (!marking || pe.field != key) { return .None }
     let owner = w.eph.focus_owner ?? return .None
     let decl = w.eph.declared_selection ?? return .None
-    let f = bound_field(w, key, paste) ?? return .None
+    let f = bound_field(w, key, from_draft) ?? return .None
     let i = a.chat(id) ?? return .None
     let draft = a.chats[i].draft
     if owner != decl.owner || owner.key != key.bits || f.read_only || f.text_rev != draft.rev
@@ -387,6 +420,43 @@ priv fn draft_target(a: App, w: ui.Scene<Routed>, win: u64, id: u64, paste: bool
     .Some(DraftTarget { id, selection: ui.FieldSelection { anchor, caret }, rev: draft.rev })
 }
 
+@derive(Copy)
+struct CutPress { notice: CutNotice, destination: u64, selection: ui.FieldSelection }
+
+// Skip layout and session lookups when the native field still matches
+// its declaration, or its selection hasn't settled.
+priv fn pending_selection(w: ui.Scene<Routed>) -> Option<ui.engine.DeclaredSelection> {
+    let decl = w.eph.declared_selection ?? return .None
+    let caret = w.eph.caret ?? return .None
+    let anchor = if w.eph.selection is .Some(s) { s.anchor } else { caret.at }
+    if decl.anchor == anchor.to_u64() && decl.caret == caret.at.to_u64() { return .None }
+    if w.eph.deferred_selection is .Some(_) || w.eph.grip is .Some(g) && g.target.owner.key == caret.field.bits { return .None }
+    decl.anchor = anchor.to_u64()
+    decl.caret = caret.at.to_u64()
+    .Some(decl)
+}
+
+// A click clears the native caret before Blur. An empty IME commit
+// can already have cleared preedit without delivering an edit. Retain
+// any changed offsets for this probe only, without rebinding the field.
+fn App.cut_press(a: App, w: ui.Scene<Routed>, win: u64, destination: u64) -> Option<CutPress> {
+    if destination == w.focused().bits || pending_selection(w) is .None { return .None }
+    let n = a.visible_cut_notice() ?? return .None
+    if win != n.window { return .None }
+    let t = draft_target(a, w, win, n.id, w.draft.is_probe, true) ?? return .None
+    .Some(CutPress { notice: n, destination, selection: t.selection })
+}
+
+fn App.finish_cut_press(mut a: App, w: ui.Scene<Routed>, press: CutPress) -> bool {
+    let n = press.notice
+    if w.eph.preedit is .Some(_) || w.focused().bits != press.destination || a.visible_cut_notice() != .Some(n) { return false }
+    let i = a.chat(n.id) ?? return false
+    if !a.chats[i].local_step(press.selection, .Settle) { return false }
+    a.cancel_open_from(n.window, n.id)
+    a.checkpoint()
+    true
+}
+
 /// Let the native field paint marked text and its underline until the
 /// preedit is committed or canceled, including over a cross-row selection.
 fn App.sync_preedit(mut a: App, w: ui.Scene<Routed>, win: u64) -> bool {
@@ -402,15 +472,10 @@ fn App.sync_preedit(mut a: App, w: ui.Scene<Routed>, win: u64) -> bool {
     changed
 }
 
-/// Arrow keys and pointer hits can repaint the native field without a
-/// ChatInput. Mirror only a settled selection in its owning visible pane.
+/// Native selection (for example during IME input) can still repaint the
+/// field without a message. Mirror it only in its owning visible pane.
 fn App.sync_draft(mut a: App, mut w: ui.Scene<Routed>, win: u64) -> bool {
-    let decl = w.eph.declared_selection ?? return false
-    let caret = w.eph.caret ?? return false
-    let anchor = if w.eph.selection is .Some(s) { s.anchor } else { caret.at }
-    // Skip layout and session lookups on idle turns and ordinary edits.
-    if decl.anchor == anchor.to_u64() && decl.caret == caret.at.to_u64() { return false }
-    if w.eph.deferred_selection is .Some(_) || w.eph.grip is .Some(g) && g.target.owner.key == caret.field.bits { return false }
+    let decl = pending_selection(w) ?? return false
     let panes = geometry(a.profile(win))
     for id in [panes.first.id, panes.second.id] {
         if id == 0 { continue }
@@ -421,8 +486,6 @@ fn App.sync_draft(mut a: App, mut w: ui.Scene<Routed>, win: u64) -> bool {
         // Acknowledge the local offsets we accepted. End at a soft wrap
         // can redeclare zero on the next row after starting at zero here.
         // Blood otherwise keeps the previous row's end as a live offset.
-        decl.anchor = anchor.to_u64()
-        decl.caret = caret.at.to_u64()
         w.eph.declared_selection = .Some(decl)
         a.checkpoint()
         return true
@@ -446,12 +509,40 @@ fn restore_chat_paste(a: App, w: ui.Scene<Routed>, win: u64, mut msg: Msg) {
 }
 
 @derive(Copy)
-enum DraftStep { Up, Down, Left, Right }
+enum DraftStep {
+    Up, Down, Left, Right
+    Local { start: u64, end: u64, edit: ui.EditKey }
+    Settle
+}
 
-/// The turn driver supplies the live selection after native Home/End
-/// and Shift movements. Only now is the current visual row known.
+/// Blood's native caret keys normally paint without dispatching an edit.
+/// Preserve the result before another event can blur the field and clear
+/// its local selection. Step on the exact byte span bound to the field.
+fn Chat.local_step(mut chat: Chat, sel: ui.FieldSelection, step: DraftStep) -> bool {
+    let at = sel.caret
+    let anchor = sel.anchor
+    if step is .Local { start, end, edit } {
+        if start > sel.start() || sel.end() > end || end > chat.draft.value.len() { return false }
+        if edit is .Move { unit, right, extend } {
+            at = if !extend && unit is .Grapheme && !sel.empty() {
+                if right { sel.end() } else { sel.start() }
+            } else { start + ui.edit_step(chat.draft.value, start, end - start, sel.caret - start, right, unit) }
+            if !extend { anchor = at }
+        } else { anchor = at } // Escape collapses to the caret.
+    }
+    // Movement during preedit can leave the live field ahead of the
+    // draft. Returning to the model's offsets still needs a rebind.
+    if sel.anchor == anchor && sel.caret == at
+        && chat.draft.selection.anchor == anchor && chat.draft.selection.caret == at { return false }
+    chat.selecting = .None
+    chat.draft.select(anchor, at)
+    true
+}
+
+/// The turn driver supplies the live selection after any earlier input.
 fn Chat.jump(mut chat: Chat, step: DraftStep, sel: ui.FieldSelection, pane: Placement) -> bool {
     let at = match step {
+        .Local { .. } | .Settle => return chat.local_step(sel, step)
         .Up | .Down => {
             chat.draft.select(sel.anchor, sel.caret)
             let lines = draft_lines(chat, composer_width(pane))
@@ -704,18 +795,30 @@ priv fn draft_ink(chat: Chat, lines: Vec<ChatRow>, page: DraftView, width: f32, 
 }
 
 priv fn draft_input(chat: Chat, lines: Vec<ChatRow>, page: DraftView, e: ui.InputEvent) -> ui.Reply<Msg> {
+    // Blood clears preedit and applies any deferred selection before
+    // dispatch. Save that selection before the next event can blur it.
+    if e.kind is .Composing { text, .. } && text.is_empty() {
+        return .Send(.ChatJump { id: chat.id, step: .Settle })
+    }
     // Owned key bindings hold the last presented offsets. A drag can have
     // moved the active row earlier in this same batch, before the next frame.
-    if e.kind is .Key { key, .. } && !e.mods.shift && !e.mods.ctrl && !e.mods.opt && !e.mods.cmd
-        && lines.len() > 1 {
-        let step: DraftStep = match key {
-            .Left => .Left
-            .Right => .Right
-            .Up => .Up
-            .Down => .Down
-            _ => return .Pass
+    if e.kind is .Key { key, .. } {
+        let plain = !e.mods.ctrl && !e.mods.opt && !e.mods.cmd
+        if plain && !e.mods.shift && lines.len() > 1 {
+            let step: Option<DraftStep> = match key {
+                .Left => .Some(.Left)
+                .Right => .Some(.Right)
+                .Up => .Some(.Up)
+                .Down => .Some(.Down)
+                _ => .None
+            }
+            if step is .Some(s) { return .Send(.ChatJump { id: chat.id, step: s }) }
         }
-        return .Send(.ChatJump { id: chat.id, step })
+        let edit = ui.edit_key(key, e.mods)
+        if !(edit is .Move { .. }) && !(plain && key is .Escape) { return .Pass }
+        let start = if page.across { 0u64 } else { lines[page.active].start }
+        let end = if page.across { chat.draft.value.len() } else { lines[page.active].end }
+        return .Send(.ChatJump { id: chat.id, step: .Local { start, end, edit } })
     }
     let kind: ui.DragKind = match e.kind {
         .Down { button: .Left, .. } => .Start
@@ -764,8 +867,16 @@ priv fn draft_field(chat: Chat, lines: Vec<ChatRow>, limit: u64, width: f32, fil
         }
         v.on_key(.Enter, ui.Mods {}, .Send(id))
         v.on_key(.Enter, ui.Mods { shift: true }, .ChatNewline(id))
+        // Blood checks displayed key bindings before its host clipboard
+        // write. Keep both bindings even when the previous frame was empty.
+        v.on_key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .ChatCut(id))
+        v.on_key(.Char { ch: 'X' }, ui.Mods { cmd: true }, .ChatCut(id))
+        // The input probe runs before window shortcuts. A browser tile
+        // can still own Alt+Left/Right when Tab focuses this field.
+        let shortcut = v.input_request is .Some(req) && req.event.kind is .Key { key, .. }
+            && v.decl.keys.any(|k| k.owner.is_none() && k.key == key && k.mods == req.event.mods)
         v.on_input { move e =>
-            if !keys && e.kind is .Key { .. } { .Pass } else { draft_input(chat, lines, page, e) }
+            if (!keys || shortcut) && e.kind is .Key { .. } { .Pass } else { draft_input(chat, lines, page, e) }
         }
         draft_ink(chat, lines, page, width, fill, t, mut v)
     }
@@ -1064,6 +1175,10 @@ priv fn draft_test_draw(chat: Chat, mut v: ui.View<Msg>) {
 
 priv fn draft_test_handle(mut chat: Chat, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     if m is .ChatInput { change, .. } { apply_draft(mut chat.draft, change) }
+    if m is .ChatJump { step, .. } {
+        let sel = chat.draft.selection
+        let _ = chat.local_step(sel, step)
+    }
     cmds
 }
 

@@ -196,7 +196,10 @@ fn focus_shape(mut v: ui.View<Msg>, owner: ui.Id, t: Palette, radius: f32) {
 fn icon_button(mut v: ui.View<Msg>, key: str, icon: str, name: str, t: Palette, move msg: Msg) {
     v.stack(key, ui.Box.fixed(28.0, 28.0)) { mut v =>
         let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), radius: 6.0, hover_bg: .Some(t.hover), pressed_bg: .Some(t.pressed), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        let dismiss_cut = msg is .DismissCut(_)
         v.button_box("hit", name, .Fill, .Fill, hit, move msg)
+        // Request a probe before the native button can blur a marked field.
+        if dismiss_cut { v.on_input { move _ => .Pass } }
         let ctrl = v.scope_id().child("hit")
         focus_shape(mut v, ctrl, t, 6.0)
         v.col("ink", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>

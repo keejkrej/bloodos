@@ -423,7 +423,11 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .ChatInput { id, change } => {
             let i = a.chat(id) ?? return
+            // A native Cut delivered without a presented shortcut must
+            // still leave an oversized draft selection intact.
+            if change.operation is .Cut && !draft_cut_fits(change.selection) { a.reject_cut(id, true); return }
             apply_draft(mut a.chats[i].draft, change)
+            if a.cut_notice is .Some(n) && n.id == id && n.rev != a.chats[i].draft.rev { a.cut_notice = .None }
             a.chats[i].selecting = .None
             if a.chats[i].metrics.widths.rev != .Some(a.chats[i].draft.rev) { a.chats[i].metrics.lines.clear() }
             desktop.sessions.select(mut a.sessions, id)
@@ -447,9 +451,14 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             cmds.focus(input_id(a, id))
         }
         .ChatSelect(hit) => a.select_draft(hit)
+        .CutFailed { id, too_large } => a.reject_cut(id, too_large)
+        .DismissCut(n) => {
+            a.cut_notice = .None
+            cmds.focus(input_id(a, n.id))
+        }
         // A valid shortcut was already converted to ChatInput by the
         // turn driver. Never apply an unresolved one at the model caret.
-        .ChatNewline(_) => ()
+        .ChatNewline(_) | .ChatCut(_) => ()
         .Region(step) => a.region_step = step
         .FocusRegion(target) => a.focus_region(target, mut cmds)
         .WebLocation(id) => {
@@ -499,7 +508,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 .Reload => { let path = a.files[i].buffer.path.clone(); a.issue(id, Request { op: "file.read", path }) }
                 .Copy { data } => a.effects.push(.Copy(move data))
                 .Cut(cut) => a.effects.push(.Cut { id, cut: move cut })
-                .CutTooLarge => a.warning = "Selection too large to cut. Select up to 1 MiB."
+                .CutTooLarge => a.warning = CUT_LIMIT_WARNING
                 .Paste => a.effects.push(.Paste { id, terminal: false })
             }
         }

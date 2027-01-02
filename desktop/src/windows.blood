@@ -342,13 +342,24 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
     if r.msg is .Size { w, h, scale } { a.window_changed(id, w, h, scale); return }
     let p = a.profile(id)
     if p.id == 0 || p.workspace != a.workspace { return }
-    if r.msg is .ChatJump { id: chat, target, .. } {
+    if r.msg is .DismissCut(n) && (id != n.window || a.visible_cut_notice() != .Some(n)) { return }
+    if r.msg is .ChatJump { id: chat, target, step } {
         let live = target ?? return
         let i = a.chat(chat) ?? return
         // Tab can focus the other tile before it becomes active. Only
         // the originating scene's focused field can supply a live target.
         if a.modal_visible(id) || live.id != chat || live.rev != a.chats[i].draft.rev
             || a.window_of(chat) != id || a.placement_in(chat, p) is .None { return }
+        // A field-local movement keeps Tab focus without selecting a
+        // different tile or activating another window.
+        if step is .Local { .. } || step is .Settle {
+            if a.chats[i].local_step(live.selection, step) {
+                a.cancel_open_from(id, chat)
+                a.checkpoint()
+                cmds.focus(pane_input_id(a, chat, geometry(p)))
+            }
+            return
+        }
     }
     if r.msg is .CloseActive && (p.active == 0 || a.modal_visible(id)
         || a.window_of(p.active) != id || a.placement_in(p.active, p) is .None) { return }

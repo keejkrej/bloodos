@@ -216,6 +216,28 @@ def draft_newlines(pid, started, w):
     wait("insertion at draft start", lambda: saved_draft("xabc\ndef", (1, 1)))
     check_clipboard(b"xabc\ndef")
 
+    # Two valid pastes end one UTF-8 byte above the 1 MiB Paste and Undo limit.
+    half = 512 * 1024
+    large = ""
+    for part in ("a" * half, "b" * (half - 1) + "é"):
+        set_clipboard(part.encode())
+        key("ctrl+v")
+        large += part
+        wait("large draft paste", lambda: saved_draft(large))
+    set_clipboard(b"sentinel")
+    key_batch(pid, started, w, "ctrl+a", "ctrl+x")
+    wait("oversized Cut kept the selection", lambda: saved_draft(large, (0, len(large.encode()))))
+    assert clipboard() == b"sentinel", "Oversized Cut replaced the clipboard"
+
+    # Excluding the last two-byte character brings the selection below the limit.
+    prefix = large[:-1].encode()
+    key_batch(pid, started, w, "shift+Left", "ctrl+x")
+    wait("Cut left only é", lambda: saved_draft("é", (0, 0)))
+    wait("Cut copied the exact prefix", lambda: clipboard() == prefix)
+    key("ctrl+v")
+    wait("Paste restored the draft before é", lambda: saved_draft(large, (len(prefix),) * 2))
+    key("ctrl+a")
+
     # Start with a collapsed caret. Select All and Paste share one frame.
     type_text("replace me")
     wait("unselected draft", lambda: saved_draft("replace me"))
@@ -419,9 +441,10 @@ def scenario(pid, start, port):
     key("ctrl+n")
     time.sleep(0.2)
     draft_newlines(pid, started, first)
+    fixture = Path.home() / "stand-in.log"
+    assert not fixture.exists() or '"turn/started"' not in fixture.read_text(), "Draft edits sent a prompt"
     type_text("Check the CSV import")
     key("Return")
-    fixture = Path.home() / "stand-in.log"
     wait("offline stand-in response", lambda: fixture.exists() and
          "The stand-in ran its command (one two)." in fixture.read_text(), timeout=20)
     time.sleep(0.5)

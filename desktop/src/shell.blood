@@ -52,11 +52,15 @@ fn draw_window(a: App, p: Profile, mut v: ui.View<Msg>) {
                 }
             }
         }
-        if a.warning != "" && a.window == p.id {
+        let cut = a.visible_cut_notice()
+        if a.window == p.id && (!a.warning.is_empty() || cut is .Some(_)) {
             v.col("alerts", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(14.0) }) }) { mut v =>
                 v.row("alert", ui.Box { w: .Fixed { pt: std.num.min(p.width - 30.0, 480.0) }, h: .Fixed { pt: 42.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(t.selected), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), border: .Some(t.edge), border_w: p.hairline() }) }) { mut v =>
-                    label(mut v, "warning", a.warning, t.fg, 13.0, true)
-                    icon_button(mut v, "dismiss", "x", "Dismiss", t, .Clear)
+                    let text = if cut is .Some(n) { if n.too_large { CUT_LIMIT_WARNING } else { "Clipboard unavailable." } } else { a.warning }
+                    label(mut v, "warning", text, t.fg, 13.0, true)
+                    // A held press belongs only to the notice it began on.
+                    if cut is .Some(n) { icon_button(mut v, n.dismiss_key(), "x", "Dismiss", t, .DismissCut(n)) }
+                    else { icon_button(mut v, "dismiss", "x", "Dismiss", t, .Clear) }
                 }
             }
         }

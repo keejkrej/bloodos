@@ -180,6 +180,9 @@ enum Msg {
     ChatSelect(DraftHit)
     ChatJump { id: u64, step: DraftStep, target: Option<DraftTarget> = .None }
     ChatNewline(u64)
+    ChatCut(u64)
+    CutFailed { id: u64, too_large: bool }
+    DismissCut(CutNotice)
     WebInput { id: u64, change: ui.FieldChange }
     Region(i32)
     FocusRegion(Region)
@@ -234,6 +237,7 @@ struct App {
     sidebar: bool = true
     side_w: f32 = 240.0
     warning: str = ""
+    cut_notice: Option<CutNotice> = .None
     query: ui.TextField = ui.TextField {}
     modal: Panel = .None
     close_serial: u64 = 0

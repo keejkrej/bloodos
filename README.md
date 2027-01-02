@@ -58,6 +58,8 @@ Open **BloodOS** from the application menu or run `~/.local/bin/bloodos`. The in
 
 With a sidebar row focused, use the arrows to move, `Enter` to select, `F2` to rename, `Ctrl+Shift+Up` or `Ctrl+Shift+Down` to reorder and `Shift+F10` for its menu. **Group by app** limits reordering to that app. [Session aliases and workspace names](docs/design.md#sidebar-grouping) stay local.
 
+In chat, `Ctrl+X` leaves the draft and clipboard unchanged if the selection exceeds 1 MiB of UTF-8 text. Cut smaller sections instead. If the draft already exceeds 1 MiB, `Ctrl+Z` cannot restore it after a cut. Check the caret position before pasting. `Ctrl+V` inserts the current clipboard contents there.
+
 In BloodEdit, `Ctrl+X` removes the selection only after the clipboard accepts it. If the clipboard rejects the write or the selection exceeds 1 MiB of UTF-8 text, BloodEdit warns you and leaves the text in place. In a truncated preview, `Ctrl+X` only copies. If another app cannot paste a cut, press `Ctrl+Z` in BloodEdit to undo it.
 
 Terminal handles many shortcuts itself. Use the command palette for desktop actions. Closing a terminal tab detaches its view. **Reopen a session** restores it while the shell is running. **End terminal process** stops the shell. To exit all workspaces, choose **Quit BloodOS** in the palette or workspace menu.

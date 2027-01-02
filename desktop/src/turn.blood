@@ -23,6 +23,14 @@ priv fn resolve_input(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, mut 
     } else if event.msg is .ChatNewline(id) {
         let edit = newline_target(a, win.session.scene, event.id, id) ?? return
         event.msg = edit.newline()
+    } else if event.msg is .ChatCut(id) {
+        let target = newline_target(a, win.session.scene, event.id, id) ?? return
+        event.msg = a.cut_draft(target, |move text| {
+            if !desktop.device.copy(handle, text) { return false }
+            win.session.scene.clipboard = move text
+            win.session.scene.clipboard_dirty = false
+            true
+        })
     } else if event.msg is .ChatInput { .. } {
         restore_chat_paste(a, win.session.scene, event.id, mut event.msg)
     } else {
@@ -30,6 +38,16 @@ priv fn resolve_input(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, mut 
         // frame. The runner redeclares this slot immediately after route.
         let _ = a.sync_draft(mut win.session.scene, event.id)
     }
+}
+
+fn App.draw_slot(mut a: App, id: u64, mut w: ui.Scene<Routed>) -> Option<CutPress> {
+    // Composition can start or end between two keys in one batch.
+    a.probe_preedit = w.draft.is_probe && w.eph.preedit is .Some(_)
+    defer { a.probe_preedit = false }
+    let to = if w.draft.is_probe && a.cut_notice is .Some(_) && w.draft.input_request is .Some(req)
+        && req.event.kind is .Down { button: .Left, .. } { req.key } else { 0u64 }
+    draw_main(id, a, mut w.draft)
+    if to == 0 { .None } else { a.cut_press(w, id, to) }
 }
 
 /// Complete a phase, returning every borrowed slot before advancing the
@@ -47,16 +65,17 @@ priv fn drain_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App, move start: ui
             .Draw { slot } => {
                 let id = r.slot_id(slot)
                 let handle = r.window_handle(id)
+                let press: Option<CutPress> = .None
                 if r.take_slot(slot) is .Some(win) {
                     if !win.session.scene.draft.is_probe { a.prepare_drafts(id, handle) }
                     defer r.restore_slot(slot, move win)
-                    // Composition can start or end between two keys in
-                    // one batch. The per-chat paint flag updates later.
-                    a.probe_preedit = win.session.scene.draft.is_probe && win.session.scene.eph.preedit is .Some(_)
-                    defer { a.probe_preedit = false }
-                    draw_main(id, a, mut win.session.scene.draft)
+                    press = a.draw_slot(id, mut win.session.scene)
                 }
                 work = r.after_draw()
+                if press is .Some(p) && slot < r.open_count() && r.slot_id(slot) == id && r.take_slot(slot) is .Some(win) {
+                    defer r.restore_slot(slot, move win)
+                    if a.finish_cut_press(win.session.scene, p) { win.session.invalidate() }
+                }
             }
             .On { slot, msg } => {
                 resolve_input(mut r, slot, mut a, mut msg)
