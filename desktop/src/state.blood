@@ -85,6 +85,13 @@ struct Term {
 enum Panel { None, New, Commands, File, TextSearch, Row, Dirty, Unstored, Paste, History, Project, SavePng, Control, AgentAccess, Switcher, RenameSession, RenameSpace }
 
 @derive(Copy, Eq)
+enum PickerFocus {
+    None
+    Restore { window: u64, active: u64, field: ui.Id }
+    Web { window: u64, page: u64, panel: Panel }
+}
+
+@derive(Copy, Eq)
 enum Job {
     Start(desktop.sessions.Kind)
     MoveWindow(u64)
@@ -253,6 +260,7 @@ struct App {
     host_fd: i32 = -1
     web_fd: i32 = -1
     web_focused: u64 = 0
+    picker_focus: PickerFocus = .None
     probe_preedit: bool = false
     region_step: i32 = 0
     news: bool = false

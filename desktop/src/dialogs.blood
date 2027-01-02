@@ -1,5 +1,9 @@
 namespace desktop
 
+fn Panel.has_query(p: Panel) -> bool {
+    p != .None && p != .AgentAccess && p != .Control && p != .Dirty && p != .Unstored && p != .Paste
+}
+
 priv fn dismiss(a: App) -> Msg {
     if a.modal == .Dirty { a.decide_close(.Cancel) } else { .Dismiss }
 }
@@ -16,10 +20,10 @@ fn dialog(a: App, p: Profile, t: Palette, mut v: ui.View<Msg>) {
         v.col("at", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, right: 0.0, top, bottom: 0.0 } }) }) { mut v =>
             v.col("panel", ui.Box { w: .Fixed { pt: w }, style: box }) { mut v =>
                 v.describe_dialog()
-                if a.modal == .AgentAccess { access_dialog(a, w, top, t, mut v) }
+                if a.modal.has_query() { picker(a, top, p.hairline(), t, mut v) }
+                else if a.modal == .AgentAccess { access_dialog(a, w, top, t, mut v) }
                 else if a.modal == .Control && handoff(a.control.pending) { handoff_dialog(a, w, top, t, mut v) }
-                else if a.modal == .Dirty || a.modal == .Unstored || a.modal == .Paste || a.modal == .Control { confirm(a, w, top, t, mut v) }
-                else { picker(a, top, p.hairline(), t, mut v) }
+                else { confirm(a, w, top, t, mut v) }
             }
         }
     }

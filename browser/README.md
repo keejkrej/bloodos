@@ -10,13 +10,13 @@ A successful call queues the request. A false result leaves any existing view un
 
 The bridge needs a visible X11 window owned by the shell to start the helper. The helper resolves that window's XID once at startup as the fallback for `browser.place(id, x, y, w, h)`. If the window closes before GTK starts, the helper can still load pages and place them in other windows by name.
 
-Call `browser.place_in(id, title, x, y, w, h)` after layout changes, in device pixels. The bridge looks up and caches the XID using the shell PID and a unique exact title. Use stable, shell-generated titles. A failed lookup returns false. If the helper receives a visible placement with a missing target, it emits a tab-level `error` with `Missing target window`. Zero width or height hides the child under an unmapped helper window, including during shell dialogs. Reparenting preserves the WebView, page state and tab identity.
+Call `browser.place_in(id, title, x, y, w, h)` after layout changes, in device pixels. The bridge looks up and caches the XID using the shell PID and a unique exact title. Use stable, shell-generated titles. A failed lookup returns false. If the helper receives a visible placement with a missing target, it emits a tab-level `error` with `Missing target window`. Use zero width or height to hide the page during shell dialogs. The helper unmaps the WebView and reparents its popup under an unmapped helper window. Reparenting preserves the WebView, page state and tab identity.
 
 When moving a live page between windows, queue `browser.park(id, source)` before its next placement. This includes tearing off a tab and returning tabs when a native window closes. The source can close before the helper processes the move. Keep open windows under normal workspace visibility rules. If the source closes, retain one hidden X11 parent until all its pages finish parking or the helper exits.
 
 Queue subsequent placements immediately. For each tab and source window, count successful park requests awaiting replies in FIFO order. Each `parked` event carries the source window number as a decimal string and acknowledges one request. A delayed reply after a round trip cannot clear a later request. Retry unsent parks separately. Ordinary `placed` events report the destination XID, or `0` for hidden, and do not acknowledge parking.
 
-Use `browser.focus(id)` for explicit user focus and `browser.blur(id)` to return keyboard focus to the host. A mouse press emits `focus`. Call `browser.close(id)` to destroy the tab and `browser.shutdown()` at exit.
+Use `browser.focus(id)` for explicit user focus and `browser.blur(id)` to return keyboard focus to the host. A mouse press emits `focus` unless the page is parked or handing focus to a picker. Call `browser.close(id)` to destroy the tab and `browser.shutdown()` at exit.
 
 Watch `browser.fd()` while nonnegative. Drain `browser.next_event()` on readiness. Refresh the watched descriptor after each drain and after opening a tab. Events have `id`, `kind`, string `data` and an optional private `document` number. Display `title` as untrusted text. `error` carries a diagnostic. An `error` with ID zero means all tabs disconnected.
 
@@ -28,7 +28,11 @@ Decode `navigation` data as `browser.Navigation`, a JSON object with boolean `ba
 
 Use the shell-only calls `browser.back(id)`, `browser.forward(id)` and `browser.reload(id)`. They return no value. Unavailable history steps are ignored. A dispatched history or reload command revokes existing access before navigating. Alt+Left, Alt+Right, Ctrl+R and F5 use those same commands inside the WebView.
 
-When a WebView owns keyboard focus, the helper consumes these shortcuts before WebKit receives them, returns focus to the shell and emits `shortcut`. Route the event to the window containing the indicated tab.
+When a WebView has focus, the helper intercepts the shortcuts below before WebKit receives them. Route each `shortcut` event to the window containing the indicated tab.
+
+For `editor`, `palette`, `switcher` and `text-search`, the helper stops sending keys to the page, emits `shortcut` and wakes the shell with one X11 `Expose` event. The child retains X focus. After routing or rejecting the shortcut, call `browser.blur(id)` for that tab to release focus. The helper discards keys queued for the child during this handoff without recording or replaying them.
+
+For the other shortcuts below, the helper returns focus to the shell before emitting `shortcut`.
 
 | Keys | Event data |
 | --- | --- |

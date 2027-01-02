@@ -243,7 +243,7 @@ fn input_id(a: App, id: u64) -> ui.Id {
     let root = ui.key("window").child("root")
     if a.modal != .None {
         let panel = root.child("dialog").child("at").child("panel")
-        if a.modal == .Dirty || a.modal == .Unstored || a.modal == .Paste || a.modal == .Control || a.modal == .AgentAccess {
+        if !a.modal.has_query() {
             return panel.child("details").child("buttons").child("cancel").child("hit")
         }
         return panel.child("search").child("query")

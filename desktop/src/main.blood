@@ -94,13 +94,41 @@ fn App.finish_parking(mut a: App, ev: browser.Event) -> bool {
     true
 }
 
+// Native focus may already have moved during this turn even though the
+// helper has not yet been told to relinquish its X11 focus.
+priv fn owns_web_focus(a: App, mut r: ui.app.Runner<u64, Routed>, id: u64) -> bool {
+    if a.modal != .None || a.sessions.active != id || a.want_focus || a.window_of(id) != a.window
+        || a.parking.find_index(|p| p.page == id) is .Some(_) { return false }
+    let ix = r.find_slot(a.window) ?? return false
+    let slot = r.take_slot(ix) ?? return false
+    defer r.restore_slot(ix, move slot)
+    slot.session.scene.focused().is_none()
+}
+
+// A picker shortcut holds keyboard input in the child until blur, including
+// when the page ceased to own focus before this request arrived.
+fn web_shortcut(mut a: App, mut r: ui.app.Runner<u64, Routed>, id: u64, name: str) -> bool needs { ui.WindowHost } {
+    let picker = name == "palette" || name == "editor" || name == "switcher" || name == "text-search"
+    let win = a.window_of(id)
+    if picker {
+        a.effects.retain(|fx| !(fx is .WebEnter(page) && page == id))
+        if a.web_focused != id { return true }
+        a.web_focused = 0
+        if !owns_web_focus(a, mut r, id) { return true }
+    }
+    let msg = a.browser_shortcut(id, name) ?? return picker
+    send(mut r, mut a, win, move msg)
+    if picker && a.take_query_focus(win, .None) {
+        a.picker_focus = .Web { window: win, page: id, panel: a.modal }
+    }
+    picker
+}
+
 priv fn web_events(mut a: App, mut r: ui.app.Runner<u64, Routed>) needs { browser.Native, ui.WindowHost } {
     while browser.next_event() is .Some(ev) {
         let id = ev.id
         if ev.kind == "shortcut" {
-            let m = a.browser_shortcut(id, ev.data) ?? continue
-            let win = a.window_of(id)
-            send(mut r, mut a, win, move m)
+            if web_shortcut(mut a, mut r, id, ev.data) { browser.blur(id) }
         } else if ev.kind == "focus" {
             let win = a.window_of(id)
             if !a.valid_page(id) || a.placement(id) is .None || a.modal_visible(win) { continue }
@@ -293,12 +321,7 @@ priv fn run(args: Vec<str>) -> u8 needs {
         }
         if a.web_focused != 0 {
             let id = a.web_focused
-            let leave = a.modal != .None || a.sessions.active != id || a.want_focus || a.window_of(id) != a.window
-            if !leave && r.find_slot(a.window) is .Some(i) && r.take_slot(i) is .Some(slot) {
-                leave = !slot.session.scene.focused().is_none()
-                r.restore_slot(i, move slot)
-            }
-            if leave { browser.blur(id); a.web_focused = 0 }
+            if !owns_web_focus(a, mut r, id) { browser.blur(id); a.web_focused = 0 }
         }
         if fit(mut a, r) { dirty = true }
         // Keep bursty PTY output and request/response traffic responsive.
@@ -330,7 +353,8 @@ priv fn run(args: Vec<str>) -> u8 needs {
                 send(mut r, mut a, win, .FocusRow(id))
             }
         }
-        // Focus is accepted only after the new input has been presented.
+        // A previous pane's delayed focus must not undo Tab or a click
+        // after a newly opened picker has already taken focus.
         if focus_due && !a.want_focus {
             focus_due = false
             let win = a.window
@@ -343,7 +367,7 @@ priv fn run(args: Vec<str>) -> u8 needs {
                 let _ = desktop.device.Native.activate(std.bytes.of_str(window_title(win)).view_of(), if explicit { 0 } else { 1 })
             }
             if a.modal == .None && reveal_tab(mut r, win, id) { dirty = true }
-            send(mut r, mut a, win, .FocusInput(id))
+            if !a.modal.has_query() { send(mut r, mut a, win, .FocusInput(id)) }
         }
         if a.want_focus {
             a.want_focus = false

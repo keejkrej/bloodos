@@ -1,0 +1,302 @@
+namespace desktop
+
+// Exercise the host's route refresh before a queued key. There is no
+// presentation step between the opening shortcut and the query or Enter.
+priv fn picker_stage(a: App, mut v: ui.View<Routed>) { draw_main(1, a, mut v) }
+
+priv fn picker_route(mut a: App, move event: Routed, move cmds: ui.Cmds<Routed>) -> ui.Cmds<Routed> {
+    route(mut a, move event, mut cmds)
+    cmds
+}
+
+priv fn picker_scene(mut sh: ui.Window, mut a: App) -> ui.Scene<Routed> needs { ui.WindowHost } {
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    w.prefer(.Instant)
+    let _ = w.step_host_with(a, mut sh, picker_stage)
+    w.input_with(mut a, .Focus { id: input_id(a, a.sessions.active) }, picker_stage, picker_route)
+    let _ = w.step_host_with(a, mut sh, picker_stage)
+    a.want_focus = false
+    w
+}
+
+priv fn picker_event(mut sh: ui.Window, mut w: ui.Scene<Routed>, mut a: App, kind: u32, x: i32, y: i32 = 0, mods: u32 = 0u32) -> bool needs { ui.WindowHost } {
+    let ev = ui.engine.HostEvent { kind, mods, a: x, b: y, t_ns: 1_000_000u64 }
+    let focused = w.focused()
+    ui.engine.route_event_step_with(mut sh, ev, mut w, mut a, picker_stage, { mut state, move event, move cmds =>
+        route_input(mut state, 1, focused, move event, mut cmds)
+        cmds
+    })
+}
+
+priv fn picker_shortcut(mut sh: ui.Window, mut w: ui.Scene<Routed>, mut a: App, ch: u32, shift: bool = false) -> bool needs { ui.WindowHost } {
+    let mods = ui.engine.mac_mod_bits(ui.Mods { cmd: true, shift })
+    picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ch.to_i32(), 0, mods)
+}
+
+priv fn picker_text(mut sh: ui.Window, mut w: ui.Scene<Routed>, mut a: App, ascii: str) -> bool needs { ui.WindowHost } {
+    for i in 0..ascii.len() {
+        if !picker_event(mut sh, mut w, mut a, ui.engine.EV_TEXT, 0, ascii.byte(i).to_i32()) { return false }
+    }
+    true
+}
+
+test "picker command palette accepts a whole queued query before Enter" {
+    provide { ui.WindowHost } {
+        let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+        a.start(.Chat)
+        a.chats[0].draft.set("keep")
+        let sh = ui.Window.headless(.Dark)
+        let w = picker_scene(mut sh, mut a)
+        assert w.focused() == input_id(a, 1)
+        assert picker_shortcut(mut sh, mut w, mut a, 'p', true)
+        assert a.modal == .Commands
+        assert picker_text(mut sh, mut w, mut a, "new workspace")
+        assert a.query.value == "new workspace"
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER)
+        assert a.workspace == 2 && a.modal == .None && a.chats.len() == 1
+        assert a.chats[0].draft.value == "keep"
+    }
+}
+
+test "picker Quick Open retains the queued prefix from a browser address" {
+    provide { ui.WindowHost } {
+        let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+        a.new_page("")
+        a.pages[0].location.set("keep")
+        let sh = ui.Window.headless(.Dark)
+        let w = picker_scene(mut sh, mut a)
+        assert w.focused() == input_id(a, 1)
+        assert picker_shortcut(mut sh, mut w, mut a, 'o')
+        assert a.modal == .File
+        assert picker_text(mut sh, mut w, mut a, "greeting.txt")
+        assert a.query.value == "greeting.txt"
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER)
+        assert a.modal == .File && a.search.running != 0 && a.search.again
+        assert a.pages[0].location.value == "keep"
+    }
+}
+
+test "picker opens on pointer release and hands the next query to Rename" {
+    provide { ui.WindowHost } {
+        let a = App { project: "/work", host: "Local", prefix: "view" }
+        a.start(.Chat)
+        let sh = ui.Window.headless(.Dark)
+        let w = picker_scene(mut sh, mut a)
+        let .Some(box) = w.rect_of(sidebar_key().child("commands").child("hit")) else { assert false; return }
+        let x = ((box.x + box.w / 2.0) * 16.0).to_i32()
+        let y = ((box.y + box.h / 2.0) * 16.0).to_i32()
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_DOWN, x, y)
+        assert a.modal == .None
+        let _ = w.step_host_with(a, mut sh, picker_stage)
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_UP, x, y)
+        assert a.modal == .Commands && !a.want_focus
+        assert picker_text(mut sh, mut w, mut a, "rename workspace")
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_ENTER)
+        assert a.modal == .RenameSpace && !a.want_focus
+        assert picker_text(mut sh, mut w, mut a, "first")
+        assert a.query.value == "first"
+        assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE)
+        assert a.modal == .None && a.want_focus && a.workspace_names.is_empty()
+    }
+}
+
+test "picker WebKit handoff focuses the presented query only once" {
+    provide { ui.WindowHost } {
+        for name in ["palette", "editor", "switcher", "text-search"] {
+            let a = App { project: "/work", host: "Local", prefix: "view" }
+            let r = ui.app.Runner.open_headless<u64, Routed>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            a.new_page("")
+            a.pages[0].live = true
+            a.web_focused = 1
+            a.want_focus = false
+            assert next_turn(mut r, mut a)
+            assert web_shortcut(mut a, mut r, 1, name)
+            assert a.web_focused == 0 && !a.want_focus && a.picker_focus is .Web { .. }
+            assert a.modal == match name { "palette" => Panel.Commands, "editor" => .File, "switcher" => .Switcher, _ => .TextSearch }
+            r.invalidate_all()
+            assert next_turn(mut r, mut a)
+            assert a.picker_focus is .None && !a.want_focus
+            let .Some(win) = r.take_slot(0) else { assert false; return }
+            assert win.session.scene.focused() == input_id(a, 1)
+            assert picker_text(mut win.sh, mut win.session.scene, mut a, "fast")
+            assert a.query.value == "fast"
+            assert picker_event(mut win.sh, mut win.session.scene, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB)
+            r.restore_slot(0, move win)
+            assert next_turn(mut r, mut a)
+            let .Some(tabbed) = r.take_slot(0) else { assert false; return }
+            assert tabbed.session.scene.focused() != input_id(a, 1)
+            r.restore_slot(0, move tabbed)
+        }
+    }
+}
+
+test "picker WebKit handoff acknowledges stale shortcuts without switching tile or stealing focus" {
+    provide { ui.WindowHost } {
+        let a = App { project: "/work", host: "Local", prefix: "view" }
+        let r = ui.app.Runner.open_headless<u64, Routed>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        a.new_page("")
+        a.pages[0].live = true
+        a.start(.Chat)
+        desktop.sessions.tile(mut a.sessions, 1, false)
+        a.visit(2)
+        assert next_turn(mut r, mut a)
+        a.web_focused = 1
+        a.effects.push(.WebEnter(1))
+        assert web_shortcut(mut a, mut r, 1, "palette")
+        assert a.web_focused == 0 && a.modal == .None && a.sessions.active == 2 && a.effects.is_empty()
+        a.visit(1)
+        a.show(.Paste)
+        a.web_focused = 1
+        assert web_shortcut(mut a, mut r, 1, "editor")
+        assert a.modal == .Paste && a.picker_focus is .None
+        a.modal = .None
+        assert web_shortcut(mut a, mut r, 1, "switcher")
+        assert a.modal == .None && a.picker_focus is .None
+        a.web_focused = 1
+        a.want_focus = false
+        assert web_shortcut(mut a, mut r, 1, "text-search")
+        assert a.modal == .TextSearch
+        a.show(.Commands)
+        r.invalidate_all()
+        assert next_turn(mut r, mut a)
+        let .Some(win) = r.take_slot(0) else { assert false; return }
+        assert win.session.scene.focused() != input_id(a, 1)
+        assert a.modal == .Commands && a.want_focus && a.picker_focus is .None
+        r.restore_slot(0, move win)
+    }
+}
+
+test "picker Escape returns queued text to the original tiled editor selection" {
+    provide { ui.WindowHost } {
+        for presented in [true, false] {
+            let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+            a.start(.Chat)
+            let id = desktop.sessions.add(mut a.sessions, .Editor, "a.txt", false)
+            let buffer = desktop.editor.recover("a.txt", "rev", true, "editdraftXY", ui.FieldSelection { anchor: 11, caret: 9 })
+            assert desktop.editor.refresh_recovery(mut buffer, "original", "rev", false)
+            a.files.push(File { id, buffer: move buffer })
+            desktop.sessions.tile(mut a.sessions, 1, false)
+            a.visit(id)
+            let sh = ui.Window.headless(.Dark)
+            let w = picker_scene(mut sh, mut a)
+            assert w.focused() == input_id(a, id)
+            assert picker_shortcut(mut sh, mut w, mut a, 'o')
+            assert picker_text(mut sh, mut w, mut a, "greeting.txt")
+            if presented { let _ = w.step_host_with(a, mut sh, picker_stage) }
+            assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE)
+            assert a.modal == .None
+            assert picker_text(mut sh, mut w, mut a, "v")
+            assert desktop.editor.text(a.files[0].buffer) == "editdraftv"
+            assert desktop.editor.recovery_caret(a.files[0].buffer).caret == 10
+            assert a.chats[0].draft.value == ""
+        }
+    }
+}
+
+test "picker Escape after Tab restores the focused chat without replacing a selected peer" {
+    provide { ui.WindowHost } {
+        for browser in [false, true] {
+            let a = App { project: "/work", host: "Local", prefix: "view", sidebar: false, connected: true }
+            a.start(.Chat)
+            a.chats[0].draft.set("iiiiWWWW")
+            a.chats[0].draft.select(4, 0)
+            if browser {
+                a.new_page("")
+                a.pages[0].location.set("keep")
+                a.pages[0].location.select_all()
+            } else {
+                a.start(.Chat)
+                a.chats[1].draft.set("keep")
+                a.chats[1].draft.select_all()
+            }
+            desktop.sessions.tile(mut a.sessions, 1, false)
+            a.visit(2)
+            let sh = ui.Window.headless(.Dark)
+            let w = picker_scene(mut sh, mut a)
+            for _ in 0..64 {
+                if w.focused() == input_id(a, 1) { break }
+                assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_TAB)
+                let _ = w.step_host_with(a, mut sh, picker_stage)
+            }
+            assert w.focused() == input_id(a, 1) && a.sessions.active == 2
+            assert picker_shortcut(mut sh, mut w, mut a, 'o')
+            assert a.modal == .File && a.sessions.active == 2
+            assert picker_text(mut sh, mut w, mut a, "greeting.txt")
+            assert picker_event(mut sh, mut w, mut a, ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE)
+            if browser { let _ = w.step_host_with(a, mut sh, picker_stage) }
+            w.clipboard = "sentinel"
+            assert picker_shortcut(mut sh, mut w, mut a, 'c')
+            assert w.clipboard == "iiii"
+            assert picker_text(mut sh, mut w, mut a, "v")
+            if browser { assert a.pages[0].location.value == "keep" }
+            else { assert a.chats[1].draft.value == "keep" }
+            assert a.chats[0].draft.value == "vWWWW"
+        }
+    }
+}
+
+test "picker WebKit handoff drops a shortcut after the address or a new window reclaims focus" {
+    provide { ui.WindowHost } {
+        for changed in [false, true] {
+            let a = App { project: "/work", host: "Local", prefix: "view" }
+            let r = ui.app.Runner.open_headless<u64, Routed>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            a.new_page("")
+            a.pages[0].live = true
+            a.want_focus = false
+            a.web_focused = 1
+            assert next_turn(mut r, mut a)
+            if changed {
+                a.move_window(1, 0)
+                assert a.window == 2 && a.want_focus && !a.parking.is_empty()
+                assert next_turn(mut r, mut a)
+            } else {
+                assert r.send(mut a, 1, Routed { id: 1, msg: .FocusInput(1) }, route)
+                let .Some(win) = r.take_slot(0) else { assert false; return }
+                assert win.session.scene.focused() == input_id(a, 1)
+                r.restore_slot(0, move win)
+            }
+            assert web_shortcut(mut a, mut r, 1, "palette")
+            assert a.modal == .None && a.picker_focus is .None && a.want_focus == changed
+        }
+    }
+}
+
+test "picker cancellation does not redirect input to a terminal or a changed session" {
+    for mode in ["terminal", "switch", "close"] {
+        let a = App { project: "/work", host: "Local", prefix: "view", connected: true }
+        a.start(.Chat)
+        a.start(if mode == "terminal" { desktop.sessions.Kind.Terminal } else { .Chat })
+        desktop.sessions.tile(mut a.sessions, 1, false)
+        a.visit(2)
+        let field = input_id(a, 2)
+        let cmds = ui.Cmds.new<Routed>()
+        route_input(mut a, 1, field, Routed { id: 1, msg: .Do(.Show(.Commands)) }, mut cmds)
+        assert cmds.pop() is .Some(.Focus { key }) && key == input_id(a, 2)
+        if mode == "switch" { a.visit(1) }
+        if mode == "close" { a.close(2, false) }
+        route_input(mut a, 1, input_id(a, 2), Routed { id: 1, msg: .Dismiss }, mut cmds)
+        assert cmds.is_empty() && a.picker_focus is .None && a.modal == .None
+        assert a.want_focus == (mode == "terminal")
+    }
+}
+
+test "picker focus excludes confirmations, access dialogs and a different originating window" {
+    let a = App { project: "/work", host: "Local", prefix: "view" }
+    a.start(.Chat)
+    let field = input_id(a, 1)
+    let cmds = ui.Cmds.new<Routed>()
+    for panel in [Panel.Dirty, .Paste, .Unstored, .AgentAccess, .Control] {
+        a.modal = .None
+        route_input(mut a, 1, field, Routed { id: 1, msg: .Do(.Show(panel)) }, mut cmds)
+        assert a.modal == panel && a.want_focus && cmds.is_empty() && a.picker_focus is .None
+    }
+    a.modal = .None
+    route_input(mut a, 2, field, Routed { id: 1, msg: .Do(.Show(.File)) }, mut cmds)
+    assert a.want_focus && cmds.is_empty() && a.picker_focus is .None
+}

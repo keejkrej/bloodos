@@ -203,7 +203,17 @@ def draft_newlines(pid, started, w):
     # At 1x the bundled 14 pt Inter draws all four narrow letters before x=390.
     type_text("iiiiWWWW")
     copy_drag("iiiiWWWW", (376, 292), (390, 292), 0, 4)
-    key("ctrl+a")
+
+    # Quick Open owns input even before its first frame. Escape must return
+    # the partial selection to the composer without changing the draft.
+    with input_batch(pid, started, w):
+        key("ctrl+o")
+        type_text(SOURCE.name)
+    wait("queued Quick Open filename", lambda: copy_all() == SOURCE.name.encode())
+    set_clipboard(b"sentinel")
+    key_batch(pid, started, w, "Escape", "ctrl+c")
+    wait("draft selection after Escape", lambda: clipboard() == b"iiii")
+    check_clipboard(b"iiiiWWWW")
 
     # Up returns to the first row's start. Backspace must spare its first
     # letter even when Right moved the native caret in the same batch.
@@ -496,7 +506,11 @@ def scenario(pid, start, port):
     assert set(windows()) == {first, second}
     evidence(second, "07-torn")
     ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).save(PROOF / "07-windows.png")
-    command("new workspace")
+    # The command and its submission can arrive with the opening shortcut.
+    with input_batch(pid, started, second):
+        key("ctrl+shift+p")
+        type_text("new workspace")
+        key("Return")
     other = wait("a second workspace", lambda: next((w for w in windows() if w not in [first, second]), None))
     focus(other)
     wait("inactive workspace hidden", lambda: windows() == [other])

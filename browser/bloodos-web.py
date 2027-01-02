@@ -50,6 +50,31 @@ x11.XGetInputFocus.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), 
 x11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
 x11.XReparentWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
                               ctypes.c_int, ctypes.c_int]
+x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+
+
+class XExposeEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p), ("window", ctypes.c_ulong),
+        ("x", ctypes.c_int), ("y", ctypes.c_int), ("width", ctypes.c_int),
+        ("height", ctypes.c_int), ("count", ctypes.c_int),
+    ]
+
+
+def request_repaint(parent):
+    # Blood 0.0.20 waits on X11 while idle. Wake it once after queuing
+    # the shortcut without changing focus or clearing the parent's pixels.
+    display = parent.get_display()
+    raw = (ctypes.c_long * 24)()  # Xlib's XEvent union
+    expose = XExposeEvent.from_buffer(raw)
+    expose.type, expose.window = 12, parent.get_xid()  # Expose
+    expose.width = expose.height = 1
+    display.error_trap_push()
+    x11.XSendEvent(gdk.gdk_x11_get_default_xdisplay(), expose.window, False,
+                   1 << 15, ctypes.byref(raw))  # ExposureMask
+    display.flush()
+    display.error_trap_pop_ignored()
 
 
 def foreign_window(xid):
@@ -195,6 +220,10 @@ class Tab:
         self.generation = self.level = self.origin = self.pending = None
         self.paused_origin = self.navigation = self.committed = None
         self.closed = False
+        self.key_target = "shell"
+        self.page_keys = set()
+        self.input_source = None
+        self.releasing = False
         self.loading = True
         self.parent = owner.parking
         self.approved = origin(url) if agent else None
@@ -233,7 +262,10 @@ class Tab:
         # activates a keyboard seat. Keep a real viewport for DOM layout.
         self.win = Gtk.Window(type=Gtk.WindowType.POPUP)
         # Consume shell shortcuts before GtkWindow forwards them to WebKit.
+        self.win.add_events(Gdk.EventMask.PROPERTY_CHANGE_MASK)
+        self.win.connect("property-notify-event", self.ordered)
         self.win.connect("key-press-event", self.key)
+        self.win.connect("key-release-event", self.release)
         self.win.set_focus_on_map(False)
         self.win.set_default_size(900, 600)
         self.win.add(self.web)
@@ -297,9 +329,14 @@ class Tab:
         if self.parent != target:
             self.blur()
             if not show:
-                self.win.hide()
+                # Unmap the page to suspend rendering. Keep its popup under
+                # the unmapped parking parent so GTK can finish redispatching
+                # old WebKit key events while the page is hidden.
+                self.web.unmap()
             reparent(window, target, x, y)
             self.parent = target
+            if show and self.win.get_visible() and not self.web.get_mapped():
+                self.web.map()
         if show:
             self.win.resize(w, h)
             self.win.move(x, y)
@@ -332,44 +369,96 @@ class Tab:
         screen.error_trap_pop_ignored()
 
     def blur(self):
-        if not self.win.get_visible() or self.parent.is_destroyed():
+        picker = self.key_target == "picker"
+        self.key_target = "shell"
+        self.page_keys.clear()
+        if self.parent == self.owner.parking or not self.win.get_visible() or self.parent.is_destroyed():
             return
         self.keyboard(False)
         current, revert = ctypes.c_ulong(), ctypes.c_int()
         x11.XGetInputFocus(gdk.gdk_x11_get_default_xdisplay(), ctypes.byref(current), ctypes.byref(revert))
+        if picker and not self.closed:
+            # The socket can overtake queued X11 clicks and keys. Order the
+            # handoff on our child even if focus has already moved elsewhere
+            # or GTK suppresses FocusOut while the pointer is over the page.
+            self.releasing = True
+            self.win.get_window().set_utf8_property("_BLOODOS_INPUT", "")
         if current.value == self.win.get_window().get_xid():
             self.transfer_focus(self.parent)
 
     def focus(self):
-        if self.win.get_visible():
+        if self.key_target != "picker" and self.parent != self.owner.parking and self.win.get_visible():
+            self.key_target = "page"
             self.web.grab_focus()
             self.keyboard(True)
             self.transfer_focus(self.win.get_window())
 
+    def ordered(self, _, event):
+        if self.releasing and event.atom.name() == "_BLOODOS_INPUT":
+            self.releasing = False
+        return False
+
+    def blocked(self):
+        return self.parent == self.owner.parking or self.key_target == "picker" or self.releasing
+
     def pointer(self, *_):
+        if self.blocked():
+            return True
         self.send("focus")
         self.intervene()
         self.focus()
         return False
 
     def intervene(self, *_):
+        if self.blocked():
+            return True
         self.approved = None
         if self.generation:
             self.retire("paused")
         return False
 
+    def release(self, _, event):
+        # A key held through a picker can be released after re-entry. Only
+        # match physical presses actually sent to WebKit during this focus.
+        if self.blocked() or self.key_target != "page" or event.hardware_keycode not in self.page_keys:
+            return True
+        self.page_keys.remove(event.hardware_keycode)
+        return False
+
     def key(self, _, event):
+        # X11 delivers presses on one GLib source. WebKit redispatches
+        # unhandled presses on its own source, even after blur. Let that
+        # dispatch finish or WebKit skips the first real press on re-entry.
+        source = GLib.main_current_source()
+        if source is not None:
+            if self.input_source is None:
+                self.input_source = source.get_id()
+            elif source.get_id() != self.input_source:
+                return False
+        # Changing the X11 mask cannot recall events already queued in GTK.
+        if self.blocked() or self.key_target != "page":
+            return True
         key = Gdk.KEY_Tab if event.keyval == Gdk.KEY_ISO_Left_Tab else Gdk.keyval_to_lower(event.keyval)
         chord = (event.state & Gtk.accelerator_get_default_mod_mask(), key)
         if chord in SHORTCUTS:
-            if SHORTCUTS[chord] == "location":
+            name = SHORTCUTS[chord]
+            if name in ("palette", "editor", "switcher", "text-search"):
+                # Hold X focus until the shell acknowledges with blur. No
+                # intervening keystrokes may reach this page or be replayed.
+                self.key_target = "picker"
+                self.page_keys.clear()
+                self.send("shortcut", name)
+                request_repaint(self.parent)
+                return True
+            if name == "location":
                 self.intervene()
             self.blur()
-            self.send("shortcut", SHORTCUTS[chord])
+            self.send("shortcut", name)
             return True
         if chord in HISTORY_KEYS:
             self.navigate(HISTORY_KEYS[chord])
             return True
+        self.page_keys.add(event.hardware_keycode)
         # GDK's is_modifier bit is unreliable for synthetic X11 events.
         if event.is_modifier or key in (Gdk.KEY_Control_L, Gdk.KEY_Control_R, Gdk.KEY_Alt_L,
                                         Gdk.KEY_Alt_R, Gdk.KEY_Shift_L, Gdk.KEY_Shift_R):
@@ -434,6 +523,7 @@ class Tab:
         if self.closed:
             return
         if event == WebKit.LoadEvent.STARTED:
+            self.page_keys.clear()
             self.loading = True
             self.failed_load = False
             self.document = secrets.randbelow((1 << 53) - 1) + 1

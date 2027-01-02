@@ -7,13 +7,14 @@
 /// the same input batch can move the caret or edit the field.
 namespace desktop
 
-priv fn resolve_input(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, mut a: App, mut event: Routed) needs { ui.WindowHost } {
-    if event.msg is .ChatInput { change, .. } && !(change.operation is .Paste) { return }
-    let ix = slot ?? return
-    if r.slot_id(ix) != event.id { return }
+priv fn resolve_input(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, mut a: App, mut event: Routed) -> ui.Id needs { ui.WindowHost } {
+    if event.msg is .ChatInput { change, .. } && !(change.operation is .Paste) { return ui.Id.none() }
+    let ix = slot ?? return ui.Id.none()
+    if r.slot_id(ix) != event.id { return ui.Id.none() }
     let handle = r.window_handle(event.id)
-    let win = r.take_slot(ix) ?? return
+    let win = r.take_slot(ix) ?? return ui.Id.none()
     defer r.restore_slot(ix, move win)
+    let focused = win.session.scene.focused()
     if event.msg is .ChatSelect(hit) {
         a.resolve_hit(event.id, handle, mut win.session.scene, mut hit)
         event.msg = .ChatSelect(hit)
@@ -21,10 +22,10 @@ priv fn resolve_input(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, mut 
         let target = newline_target(a, win.session.scene, event.id, id)
         event.msg = .ChatJump { id, step, target }
     } else if event.msg is .ChatNewline(id) {
-        let edit = newline_target(a, win.session.scene, event.id, id) ?? return
+        let edit = newline_target(a, win.session.scene, event.id, id) ?? return focused
         event.msg = edit.newline()
     } else if event.msg is .ChatCut(id) {
-        let target = newline_target(a, win.session.scene, event.id, id) ?? return
+        let target = newline_target(a, win.session.scene, event.id, id) ?? return focused
         event.msg = a.cut_draft(target, |move text| {
             if !desktop.device.copy(handle, text) { return false }
             win.session.scene.clipboard = move text
@@ -38,6 +39,7 @@ priv fn resolve_input(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, mut 
         // frame. The runner redeclares this slot immediately after route.
         let _ = a.sync_draft(mut win.session.scene, event.id)
     }
+    focused
 }
 
 fn App.draw_slot(mut a: App, id: u64, mut w: ui.Scene<Routed>) -> Option<CutPress> {
@@ -48,6 +50,61 @@ fn App.draw_slot(mut a: App, id: u64, mut w: ui.Scene<Routed>) -> Option<CutPres
         && req.event.kind is .Down { button: .Left, .. } { req.key } else { 0u64 }
     draw_main(id, a, mut w.draft)
     if to == 0 { .None } else { a.cut_press(w, id, to) }
+}
+
+fn App.take_query_focus(mut a: App, win: u64, before: Panel) -> bool {
+    if win != a.window || !a.want_focus || a.modal == before || !a.modal.has_query() { return false }
+    a.want_focus = false
+    true
+}
+
+// Tab can move keyboard focus to a peer without activating it. Only a
+// visible pane input, never a terminal, can receive queued text on cancel.
+priv fn App.picker_origin(a: App, field: ui.Id) -> PickerFocus {
+    if field.is_none() { return .None }
+    let pane = layout(a)
+    for id in [pane.first.id, pane.second.id] {
+        if id != 0 && a.window_of(id) == a.window && a.term(id) is .None && pane_input_id(a, id, pane) == field {
+            return .Restore { window: a.window, active: a.sessions.active, field }
+        }
+    }
+    .None
+}
+
+// A routed event redeclares its window before Blood drains Focus. The
+// new query then owns even the next text event in this input batch.
+fn route_input(mut a: App, source: u64, focused: ui.Id, move event: Routed, mut cmds: ui.Cmds<Routed>) {
+    let win = event.id
+    let before = if win == a.window { a.modal } else { Panel.None }
+    let cancel = before.has_query() && event.msg is .Dismiss
+    route(mut a, move event, mut cmds)
+    if source != win { return }
+    if a.take_query_focus(win, before) {
+        if !before.has_query() { a.picker_focus = a.picker_origin(focused) }
+        cmds.focus(input_id(a, a.sessions.active))
+    } else if before.has_query() && !a.modal.has_query() {
+        let origin = std.mem.replace(mut a.picker_focus, .None)
+        if cancel && a.want_focus && a.window == win && a.modal == .None && origin is .Restore { field, .. } {
+            a.want_focus = false
+            if a.picker_origin(field) == origin { cmds.focus(field) }
+        }
+    }
+}
+
+// WebKit shortcuts arrive outside the input pump. Runner.send cannot
+// focus an unpresented control, so claim it after presentation and before
+// polling the keys handed back by the child.
+priv fn focus_web_picker(mut r: ui.app.Runner<u64, Routed>, mut a: App) needs { ui.WindowHost } {
+    let .Web { window, page, panel } = std.mem.replace(mut a.picker_focus, .None) else { return }
+    if a.window != window || a.modal != panel || a.want_focus || a.sessions.active != page
+        || a.window_of(page) != window || !a.valid_page(page) || a.placement(page) is .None { return }
+    let ix = r.find_slot(window) ?? return
+    let win = r.take_slot(ix) ?? return
+    let presented = win.session.scene.control(input_id(a, page)) is .Some(_)
+    r.restore_slot(ix, move win)
+    if presented {
+        let _ = r.send(mut a, window, Routed { id: window, msg: .FocusInput(page) }, route)
+    }
 }
 
 /// Complete a phase, returning every borrowed slot before advancing the
@@ -78,11 +135,12 @@ priv fn drain_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App, move start: ui
                 }
             }
             .On { slot, msg } => {
-                resolve_input(mut r, slot, mut a, mut msg)
+                let focused = resolve_input(mut r, slot, mut a, mut msg)
                 let cmds = r.begin_on_any(slot)
                 let window = msg.id
                 let before = a.effects.len()
-                route(mut a, move msg, mut cmds)
+                let source = if slot is .Some(ix) { r.slot_id(ix) } else { 0u64 }
+                route_input(mut a, source, focused, move msg, mut cmds)
                 // Clipboard operations belong to this input. Later keys can
                 // change the selection, save the draft or replace the clipboard.
                 if a.take_clip(before) is .Some(clip) && slot is .Some(ix) && r.slot_id(ix) == window && a.window == window {
@@ -131,6 +189,7 @@ fn next_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App) -> bool needs { ui.W
         if quit is .Done { break }
         drain_turn(mut r, mut a, move quit)
     }
+    if a.picker_focus is .Web { .. } { focus_web_picker(mut r, mut a) }
     r.reconcile_wakes()
     r.begin_post_route()
     let events = r.poll_and_begin_route()

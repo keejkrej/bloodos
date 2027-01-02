@@ -85,6 +85,10 @@ Pressing Home and immediately dismissing the Cut warning kept the caret at the s
 
 On private X11, build `cbf1cdec` passed 12 cases with settled and delayed input. After Ctrl+A, Right and Shift+Enter, the [desktop test](../tests/desktop.py) copied all 39 bytes, including the final newline. After Ctrl+A and a click, the newline landed where ordinary typing did. Checks also covered narrowed and second-line selections, Unicode, soft wraps and repeated newlines. Editing each of three chats across two tiles and a detached window preserved both other drafts.
 
+On private X11, typing `new workspace` and pressing Enter immediately after Ctrl+Shift+P could open a blank chat in build `30f44d7a`. In build `73f7d28c`, the [desktop test](../tests/desktop.py) opened a new workspace. From chat and BloodEdit, the command palette, Quick Open, session switcher and project text search accepted the full query before the first redraw. In [native tests](../desktop/src/picker_tests.blood), Escape restored focus to the chat reached with Tab. Typing replaced only its selection and left the other tile untouched.
+
+In the [WebKit test](../browser/test_webview.py), the helper discarded `mi` and Enter queued for the page after each of the four picker shortcuts, then delivered the first `z` exactly once when the page regained focus.
+
 On private X11, [Ctrl+Shift+B](../tests/organization.py) hid and restored the sidebar while Terminal kept focus, the unfinished command and its caret position. Plain Ctrl+B still reaches the shell. The [row tests](../desktop/src/organization_tests.blood) verified 28-point targets and inactive three-point gaps in grouped and flat lists. The desktop checks also covered keyboard selection and dragging a session into its own window and back.
 
 Each [window](../desktop/src/windows.blood) uses its own display scale for shell borders. A scale change alone leaves focus and checkpoint data untouched. Recovery keeps the live scale of an already open window. [Scene tests](../desktop/src/organization_tests.blood) simulate simultaneous 1× and 2× windows, switching focus and returning to a hidden workspace.
