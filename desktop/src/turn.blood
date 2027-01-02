@@ -15,7 +15,10 @@ priv fn resolve_input(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, mut 
     let win = r.take_slot(ix) ?? return ui.Id.none()
     defer r.restore_slot(ix, move win)
     let focused = win.session.scene.focused()
-    if event.msg is .ChatSelect(hit) {
+    a.sync_open_focus(event.id, focused)
+    if event.msg is .DiffPage { id, down } {
+        a.page_diff(mut win.session.scene, event.id, id, down)
+    } else if event.msg is .ChatSelect(hit) {
         a.resolve_hit(event.id, handle, mut win.session.scene, mut hit)
         event.msg = .ChatSelect(hit)
     } else if event.msg is .ChatJump { id, step, .. } {
@@ -49,6 +52,10 @@ fn App.draw_slot(mut a: App, id: u64, mut w: ui.Scene<Routed>) -> Option<CutPres
     // A real redeclaration after cancellation must already use the new
     // visual row. Edit probes still need the old span for the callback.
     if !w.draft.is_probe && w.eph.preedit is .None { let _ = a.sync_preedit(w, id) }
+    // The composer can gain and lose focus in a single input batch.
+    if w.draft.is_probe && w.draft.input_request is .Some(req) && req.event.kind is .Focus {
+        a.sync_open_focus(id, w.focused())
+    }
     let marking = w.draft.is_probe && w.draft.input_request is .Some(req) && req.key == w.focused().bits
         && req.event.kind is .Composing { text, .. } && !text.is_empty()
     let to = if w.draft.is_probe && a.cut_notice is .Some(_) && w.draft.input_request is .Some(req)
@@ -86,9 +93,12 @@ fn route_input(mut a: App, source: u64, focused: ui.Id, move event: Routed, mut 
     let cancel = before.has_query() && event.msg is .Dismiss
     let launch = (before == .None && event.msg is .Do(.Start(.Browser)))
         || ((before == .New || before == .Commands) && (event.msg is .Submit || event.msg is .Choose(_)))
+    let review = event.msg is .EditLine { .. } || event.msg is .EditPath(_)
+    let seq = a.seq
     let next = a.sessions.next_id
     route(mut a, move event, mut cmds)
     if source != win { return }
+    if review && a.seq != seq { a.bind_open_focus(win, focused) }
     if a.take_query_focus(win, before) {
         if !before.has_query() { a.picker_focus = a.picker_origin(focused) }
         cmds.focus(input_id(a, a.sessions.active))
@@ -173,6 +183,15 @@ priv fn drain_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App, move start: ui
     }
 }
 
+// Native Tab can change focus without emitting a message or moving a
+// caret. Resolve that change before a pending host reply can open a file.
+fn App.sync_native_input(mut a: App, win: u64, mut w: ui.Scene<Routed>) -> bool {
+    a.sync_open_focus(win, w.focused())
+    let composing = a.sync_preedit(w, win)
+    let changed = a.sync_draft(mut w, win)
+    composing || changed
+}
+
 fn next_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App) -> bool needs { ui.WindowHost } {
     if r.should_exit() { return false }
     let done = false
@@ -243,12 +262,11 @@ fn next_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App) -> bool needs { ui.W
     for ix in 0..r.open_count() {
         let win = r.take_slot(ix) ?? continue
         defer r.restore_slot(ix, move win)
-        let composing = a.sync_preedit(win.session.scene, win.id)
-        let changed = a.sync_draft(mut win.session.scene, win.id)
+        let changed = a.sync_native_input(win.id, mut win.session.scene)
         let held = win.id == a.draft_drag.window
         let scrolled = held && a.scroll_draft(win.session.scene, win.sh.host_handle(), now, capture)
         // A silent key or lost capture can also release a pinned row.
-        if changed || composing || scrolled || (held && a.draft_drag.id == 0) { win.session.invalidate() }
+        if changed || scrolled || (held && a.draft_drag.id == 0) { win.session.invalidate() }
     }
     if capture is .Pending && a.draft_drag.due != 0 { r.wake_now() }
     done = true

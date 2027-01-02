@@ -70,6 +70,361 @@ priv fn deliver_path(mut a: App, id: u64, path: str) {
     a.receive(std.json.encode(Reply { id, op: "file.read", path: path.clone(), text: .Some("saved"), revision: "r1", ok: true }))
 }
 
+test "diff review blocks queued approval decisions until an explicit choice in chat" {
+    for allow in [true, false] {
+        let a = picker_fixture()
+        a.read_only = false
+        a.start(.Chat)
+        a.chats[0].approvals.push(Approval { requestId: "pending", title: "Run tests?" })
+        a.chats[0].diff_open = true
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut a, .Approval { id: 1, request: "pending", allow }, mut cmds)
+        assert a.out.is_empty() && a.pending.is_empty() && a.pending_approval(1)
+        update(mut a, .Diff(1), mut cmds)
+        assert !a.chats[0].diff_open && a.pending_approval(1) && a.out.is_empty()
+        update(mut a, .Approval { id: 1, request: "pending", allow }, mut cmds)
+        assert a.out.len() == 1 && !a.pending_approval(1)
+        let sent: Request = std.json.decode(a.out[0])?
+        assert sent.op == "chat.approve" && sent.requestId == "pending" && sent.allow == allow
+        a.receive(std.json.encode(Reply { id: sent.id, op: sent.op, session: sent.session, ok: true }))
+        assert a.pending.is_empty() && a.chats[0].answered == ["pending"]
+    }
+}
+
+priv fn diff_stage(a: App, mut v: ui.View<Routed>) { draw_main(1, a, mut v) }
+
+priv fn diff_route(mut a: App, move event: Routed, move cmds: ui.Cmds<Routed>) -> ui.Cmds<Routed> {
+    route(mut a, move event, mut cmds)
+    cmds
+}
+
+test "diff reads yield to F6 and sidebar keyboard navigation before and after the focus turn" {
+    for step in ["queued", "sidebar", "arrow", "back", "visit"] {
+        let a = picker_fixture()
+        a.start(.Chat)
+        a.start(.Chat)
+        a.chats[1].diff_open = true
+        a.want_focus = false
+        let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, diff_stage)
+        let cmds = ui.Cmds.new<Msg>()
+        w.input_with(mut a, .Focus { id: input_id(a, 2) }, diff_stage, diff_route)
+        update(mut a, .EditLine { id: 2, path: "one", line: 1, text: "saved" }, mut cmds)
+        let read = a.seq
+        if step == "arrow" {
+            w.input_with(mut a, .Focus { id: row_key(2) }, diff_stage, diff_route)
+        } else {
+            w.input_with(mut a, .Key { key: .F { n: 6u8 } }, diff_stage, diff_route)
+            assert a.region_step == 1
+            if step != "queued" {
+                let direction = std.mem.replace(mut a.region_step, 0)
+                let .Some(target) = a.next_region(direction, false) else { assert false; return }
+                update(mut a, .FocusRegion(target), mut cmds)
+                let .Some(.Focus { key }) = cmds.pop() else { assert false; return }
+                assert key == row_key(2)
+                w.input_with(mut a, .Focus { id: key }, diff_stage, diff_route)
+            }
+        }
+        if step != "queued" {
+            w.input_with(mut a, .Key { key: .Up }, diff_stage, diff_route)
+            assert w.focused() == row_key(1) && a.sessions.active == 2 && a.row_focus == 1
+        }
+        if step == "back" {
+            w.input_with(mut a, .Key { key: .F { n: 6u8 } }, diff_stage, diff_route)
+            let .Some(target) = a.next_region(a.region_step, true) else { assert false; return }
+            update(mut a, .FocusRegion(target), mut cmds)
+            assert cmds.pop() is .Some(.Focus { key }) && key == input_id(a, 2)
+        } else if step == "visit" {
+            w.input_with(mut a, .Key { key: .Enter }, diff_stage, diff_route)
+        }
+        deliver_path(mut a, read, "one")
+        assert a.files.is_empty() && a.sessions.active == if step == "visit" { 1u64 } else { 2u64 }
+        assert a.want_focus == (step == "visit")
+    }
+}
+
+test "diff lines select the live postimage and leave a stale dirty selection alone" {
+    let a = picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    a.start(.Chat)
+    a.chats[0].diff_open = true
+    update(mut a, .EditLine { id: 1, path: "one", line: 1, text: "saved" }, mut cmds)
+    let read = a.seq
+    deliver_path(mut a, read, "one")
+    assert a.files.len() == 1 && a.sessions.active == 2 && a.sessions.secondary == 0
+    let first = desktop.editor.recovery_caret(a.files[0].buffer)
+    assert first.anchor == 5 && first.caret == 0
+    desktop.editor.paste(mut a.files[0].buffer, "new\nsaved")
+    assert desktop.editor.goto_result(mut a.files[0].buffer, 1, 0, "new")
+    a.visit(1)
+    update(mut a, .EditLine { id: 1, path: "one", line: 1, text: "saved" }, mut cmds)
+    let stale = desktop.editor.recovery_caret(a.files[0].buffer)
+    assert stale.anchor == 0 && stale.caret == 3 && a.warning.contains("diff")
+    assert a.sessions.active == 2 && a.seq == read
+    a.visit(1)
+    update(mut a, .EditLine { id: 1, path: "one", line: 2, text: "saved" }, mut cmds)
+    let current = desktop.editor.recovery_caret(a.files[0].buffer)
+    assert current.anchor == 9 && current.caret == 4 && a.warning == ""
+    assert a.files[0].buffer.dirty && desktop.editor.text(a.files[0].buffer) == "new\nsaved"
+    assert a.seq == read && a.files.len() == 1 && a.sessions.active == 2
+}
+
+test "diff lines fill the actual last page of a new window and a resized lower tile" {
+    let a = picker_fixture()
+    a.width = 642.0
+    a.height = 586.0
+    let cmds = ui.Cmds.new<Msg>()
+    a.start(.Chat)
+    a.chats[0].diff_open = true
+    let data = ""
+    for _ in 0..24 { data.push("x\n") }
+    data.push("last")
+    for tiled in [false, true] {
+        if tiled { a.visit(1); desktop.sessions.tile(mut a.sessions, 2, true) }
+        update(mut a, .EditLine { id: 1, path: "one", line: 25, text: "last" }, mut cmds)
+        if !tiled {
+            a.receive(std.json.encode(Reply { id: a.seq, op: "file.read", path: "one", ok: true, revision: "a", text: .Some(data.clone()) }))
+        }
+        let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, |s: App, mut v: ui.View<Routed>| { draw_main(1, s, mut v) })
+        let .Some(rect) = w.rect_of(input_id(a, 2)) else { assert false; return }
+        assert rect.w == 400.0 && rect.h == if tiled { 196.0f32 } else { 492.0f32 }
+        // A click in the first visible row tells us which line was drawn there.
+        let event = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 0.0, y: 1.0, rect, mods: ui.Mods {}, time_ns: 1 }
+        update(mut a, .Editor { id: 2, msg: .Input { event, root: ui.Id.none(), cell: 8.0 } }, mut cmds)
+        assert desktop.editor.recovery_caret(a.files[0].buffer).caret == if tiled { 34u64 } else { 10u64 }
+    }
+}
+
+test "diff lines stay above a lower tile alert through focus and scrolling" {
+    let a = picker_fixture()
+    a.width = 642.0
+    a.height = 586.0
+    let cmds = ui.Cmds.new<Msg>()
+    a.start(.Chat)
+    a.chats[0].diff_open = true
+    let data = ""
+    for _ in 0..24 { data.push("x\n") }
+    data.push("x")
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "one", true)
+    a.files.push(File { id, buffer: desktop.editor.open("one", data, "a") })
+    desktop.sessions.tile(mut a.sessions, id, true)
+    a.warning = "Other alert"
+    for step in ["focus", "down", "up", "clear"] {
+        let line = if step == "focus" { 24u64 } else { 25u64 }
+        if step == "clear" { update(mut a, .EditLine { id: 1, path: "one", line, text: "old" }, mut cmds) }
+        update(mut a, .EditLine { id: 1, path: "one", line, text: "x" }, mut cmds)
+        let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, |s: App, mut v: ui.View<Routed>| { draw_main(1, s, mut v) })
+        let .Some(rect) = w.rect_of(input_id(a, id)) else { assert false; return }
+        let e = ui.InputEvent { kind: .Focus, x: 0.0, y: 1.0, rect, mods: ui.Mods {}, time_ns: 1 }
+        update(mut a, .Editor { id, msg: .Input { event: e.clone(), root: ui.Id.none(), cell: 8.0 } }, mut cmds)
+        if step == "down" || step == "up" {
+            e.kind = .Wheel { dx: 0.0, dy: if step == "down" { 24.0 } else { -24.0 }, precise: false }
+            update(mut a, .Editor { id, msg: .Input { event: e.clone(), root: ui.Id.none(), cell: 8.0 } }, mut cmds)
+        }
+        let target = desktop.editor.recovery_caret(a.files[0].buffer).caret / 2
+        assert target == line - 1
+        e.kind = .Down { button: .Left, clicks: 1 }
+        update(mut a, .Editor { id, msg: .Input { event: e, root: ui.Id.none(), cell: 8.0 } }, mut cmds)
+        let first = desktop.editor.recovery_caret(a.files[0].buffer).caret / 2
+        if step == "clear" { assert a.warning == "" && first == 17; continue }
+        assert a.warning == "Other alert"
+        let .Some(alert) = w.rect_of(ui.key("window").child("root").child("alerts").child("alert")) else { assert false; return }
+        if step == "up" { assert first == 19 }
+        else { assert rect.y + (target + 1 - first).to_f32() * 24.0 <= alert.y && first == 20 }
+    }
+}
+
+test "diff lines use a live tab that arrived while the file read was pending" {
+    let a = picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    a.start(.Chat)
+    a.chats[0].diff_open = true
+    update(mut a, .EditLine { id: 1, path: "one", line: 1, text: "local" }, mut cmds)
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "one", true)
+    let buffer = desktop.editor.open("one", "original", "r0")
+    desktop.editor.paste(mut buffer, "local\n")
+    a.files.push(File { id, buffer })
+    a.warning = "Other alert"
+    deliver_path(mut a, a.seq, "one")
+    assert a.files.len() == 1 && a.sessions.active == id && a.warning == "Other alert"
+    let sel = desktop.editor.recovery_caret(a.files[0].buffer)
+    assert sel.anchor == 5 && sel.caret == 0 && a.files[0].buffer.dirty
+    assert a.files[0].buffer.revision == "r0" && desktop.editor.text(a.files[0].buffer) == "local\noriginal"
+}
+
+test "diff lines from the other tile follow the latest click without retaking focus" {
+    for next in ["jump", "edit", "caret", "close", "move", "back"] {
+        let a = picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        a.start(.Chat)
+        a.chats[0].diff_open = true
+        a.chats[0].draft.set("x")
+        a.chats[0].draft.select(1, 1)
+        a.start(.Chat)
+        desktop.sessions.tile(mut a.sessions, 1, true)
+        a.visit(2)
+        update(mut a, .EditLine { id: 1, path: "one", line: 1, text: "obsolete" }, mut cmds)
+        let old = a.seq
+        assert old != 0 && !a.out[0].contains("obsolete")
+        if next == "edit" {
+            update(mut a, .ChatInput { id: 2, change: ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "x" } }, mut cmds)
+        } else if next == "caret" {
+            // Tab can reach the source composer without activating its tile.
+            let r = ui.Cmds.new<Routed>()
+            let target = DraftTarget { id: 1, rev: a.chats[0].draft.rev, selection: a.chats[0].draft.selection }
+            let step = DraftStep.Local { start: 0, end: 1, edit: .Move { unit: .Line, right: false, extend: false } }
+            route(mut a, Routed { id: 1, msg: .ChatJump { id: 1, step, target: .Some(target) } }, mut r)
+            assert a.sessions.active == 2 && a.chats[0].draft.selection.caret == 0
+        } else if next == "close" { a.close(1, false) }
+        else if next == "move" { a.move_window(1, 0) }
+        else if next == "back" { update(mut a, .Diff(1), mut cmds) }
+        else { update(mut a, .EditLine { id: 1, path: "one", line: 1, text: "saved" }, mut cmds) }
+        a.want_focus = false
+        deliver_path(mut a, old, "one")
+        assert a.files.is_empty() && !a.want_focus && a.warning == ""
+        if next == "jump" {
+            deliver_path(mut a, a.seq, "one")
+            assert a.sessions.active == 3 && a.sessions.primary == 2 && a.sessions.secondary == 1 && a.sessions.stacked
+            assert desktop.editor.recovery_caret(a.files[0].buffer).anchor == 5 && a.warning == ""
+        }
+    }
+}
+
+test "diff lines cannot activate a window after their chat moves" {
+    let a = picker_fixture()
+    a.start(.Chat)
+    a.chats[0].diff_open = true
+    a.start(.Chat)
+    a.move_window(1, 0)
+    let cmds = ui.Cmds.new<Routed>()
+    route(mut a, Routed { id: 1, msg: .EditLine { id: 1, path: "one", line: 1, text: "saved" } }, mut cmds)
+    assert a.window == 2 && a.sessions.active == 1 && a.pending.is_empty()
+}
+
+test "diff paging and stale decisions do not activate peer windows or dismiss a picker" {
+    let a = picker_fixture()
+    a.read_only = false
+    a.start(.Chat)
+    a.chats[0].diff_open = true
+    a.chats[0].approvals.push(Approval { requestId: "pending" })
+    a.chats[0].draft.set("abc")
+    a.chats[0].draft.select(1, 3)
+    a.start(.Chat)
+    a.move_window(2, 0)
+    a.show(.TextSearch)
+    let cmds = ui.Cmds.new<Routed>()
+    route_input(mut a, 1, ui.Id.none(), Routed { id: 1, msg: .DiffPage { id: 1, down: true } }, mut cmds)
+    route_input(mut a, 1, ui.Id.none(), Routed { id: 1, msg: .Approval { id: 1, request: "pending", allow: true } }, mut cmds)
+    assert a.window == 2 && a.sessions.active == 2 && a.modal == .TextSearch && cmds.is_empty()
+    assert a.out.is_empty() && a.pending_approval(1)
+    assert a.chats[0].draft.selected() == "bc" && a.chats[0].diff_open && !a.chats[1].diff_open
+}
+
+test "diff lines survive a picker in another workspace without leaking warnings or focus" {
+    for matches in [true, false] {
+        let a = picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        a.start(.Chat)
+        a.chats[0].diff_open = true
+        update(mut a, .EditLine { id: 1, path: "one", line: 1, text: if matches { "saved" } else { "changed" } }, mut cmds)
+        let read = a.seq
+        a.switch_workspace(0)
+        a.start(.Chat)
+        a.show(.File)
+        a.want_focus = false
+        a.warning = "Current workspace"
+        deliver_path(mut a, read, "one")
+        assert a.profile(1).active == 3 && a.window_of(3) == 1 && a.sessions.active == 2
+        assert !a.want_focus && a.window == 2 && a.modal == .File && a.warning == "Current workspace"
+        assert (desktop.editor.recovery_caret(a.files[0].buffer).anchor == 5) == matches
+    }
+}
+
+test "diff reads follow their own native control until another takes focus" {
+    for next in ["same", "other", "back", "hidden"] {
+        let a = picker_fixture()
+        a.start(.Chat)
+        a.chats[0].diff_open = true
+        let cmds = ui.Cmds.new<Routed>()
+        let header = ui.key("file")
+        let line = ui.key("line")
+        route_input(mut a, 1, header, Routed { id: 1, msg: .EditPath("one") }, mut cmds)
+        let first = a.seq
+        a.sync_open_focus(1, header)
+        a.sync_open_focus(2, line)
+        assert a.pending[0].origin is .Some(_)
+        if next == "back" {
+            a.sync_open_focus(1, line)
+            a.sync_open_focus(1, header)
+            deliver_path(mut a, first, "one")
+            assert a.files.is_empty() && a.pending.is_empty()
+            continue
+        }
+        route_input(mut a, 1, line, Routed { id: 1, msg: .EditLine { id: 1, path: "two", line: 1, text: "saved" } }, mut cmds)
+        let second = a.seq
+        if next == "hidden" { a.switch_workspace(0); a.start(.Chat) }
+        a.sync_open_focus(1, if next == "same" { line } else { header })
+        a.want_focus = false
+        deliver_path(mut a, first, "one")
+        assert a.files.is_empty() && !a.want_focus
+        deliver_path(mut a, second, "two")
+        if next == "other" { assert a.files.is_empty() && !a.want_focus }
+        else {
+            assert a.files.len() == 1 && a.files[0].buffer.path == "two"
+            assert a.window_of(a.files[0].id) == 1 && a.want_focus == (next == "same")
+        }
+    }
+}
+
+test "diff reads update the correct hidden window without changing the workspace restore target" {
+    for line in [true, false] {
+        let a = picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        a.start(.Chat)
+        a.chats[0].diff_open = true
+        a.start(.Chat)
+        a.move_window(2, 0)
+        a.enter(1)
+        if line { update(mut a, .EditLine { id: 1, path: "one", line: 1, text: "saved" }, mut cmds) }
+        else { update(mut a, .EditPath("one"), mut cmds) }
+        let read = a.seq
+        a.enter(2)
+        a.switch_workspace(0)
+        a.start(.Chat)
+        deliver_path(mut a, read, "one")
+        assert a.window == 3 && a.sessions.active == 3 && a.profile(1).active == 4
+        assert a.window_of(4) == 1 && a.profile(2).active == 2
+        a.switch_workspace(1)
+        assert a.window == 2 && a.sessions.active == 2
+    }
+}
+
+test "diff controls follow only their own chat's latest review request" {
+    let a = picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    a.start(.Chat)
+    update(mut a, .Diff(1), mut cmds)
+    let slow = a.seq
+    update(mut a, .Diff(1), mut cmds)
+    let current = a.seq
+    a.start(.Chat)
+    update(mut a, .Diff(2), mut cmds)
+    let other = a.seq
+    a.receive(std.json.encode(Reply { id: current, op: "chat.diff", ok: true, diff: "current" }))
+    a.receive(std.json.encode(Reply { id: other, op: "chat.diff", ok: true, diff: "other" }))
+    a.receive(std.json.encode(Reply { id: slow, op: "chat.diff", ok: true, diff: "obsolete" }))
+    assert a.chats[0].diff == "current" && a.chats[0].diff_revision == current
+    assert a.chats[1].diff == "other" && a.chats[1].diff_revision == other
+    a.visit(1)
+    update(mut a, .Diff(1), mut cmds)
+    assert !a.chats[0].diff_open && a.pending.is_empty()
+    update(mut a, .Diff(1), mut cmds)
+    a.receive(std.json.encode(Reply { id: a.seq, op: "chat.diff", ok: true, diff: "updated" }))
+    assert a.chats[0].diff_open && a.chats[0].diff == "updated" && a.chats[0].diff_revision > current
+}
+
 test "diff reads never retake focus after switching sessions or returning to the chat" {
     let a = picker_fixture()
     let cmds = ui.Cmds.new<Msg>()

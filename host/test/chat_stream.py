@@ -15,6 +15,8 @@ CHUNKS = [f"Section {i}. " + ("Test the native chat stream. " * 72) + f"End {i}.
 SUFFIX = "Declined. No command ran."
 PROMPT = "Stream a reply"
 DRAFT = "Keep this local draft"
+ADDED = "  Café au lait  "
+ORIGINAL = f"Hello\n{ADDED}\nCheers\n"
 
 
 def stage(name):
@@ -46,6 +48,28 @@ def saved_draft(text, *, selected=False):
     recovery.checkpoint(f"draft with {len(text)} characters, selected={selected}", matches)
 
 
+def review_pending(w):
+    # With no links to visit, reverse traversal should return to the request.
+    history = (380, 120, 1020, 480)
+    messages = ui.screen(w).crop(history)
+    ui.x("mousemove", "--window", w, 1025, 735, "click", 1)  # View changes
+    stage("diff")
+    (HOME / "diff").unlink()
+    ui.wait("empty review", lambda: ui.screen(w).crop(history) != messages)
+    ui.x("mousemove", "--window", w, 400, 698, "click", 1)
+    recovery.copy_all(DRAFT)
+    ui.key("shift+Tab")
+    ui.evidence(w, "01-pending-review")
+    ui.key("Return")
+
+    def returned():
+        if (HOME / "failure").exists():
+            raise AssertionError((HOME / "failure").read_text())
+        return ui.screen(w).crop(history) == messages
+    ui.wait("review request returned to conversation", returned)
+    assert not (HOME / "decisions").exists() and not (HOME / "navigation").exists()
+
+
 def diff_navigation(w):
     def click(x, y):
         ui.x("mousemove", "--window", w, x, y, "click", 1)
@@ -75,26 +99,49 @@ def diff_navigation(w):
         return any(t["id"] == state["windows"][0]["active"] and t["path"] == ui.SOURCE.name
                    for t in state["tabs"])
 
-    def reopen():
+    def reopen(y, selected, existing=None):
         click(90, 236)  # Chat
         ui.wait("back to diff", lambda: ui.screen(w).crop(header) == diff)
         ui.wait("left editor", lambda: not editing())
-        click(470, 84)
+        click(470, y)
         ui.wait("active editor", editing)
+        state = json.loads(path.read_text())
+        window, = state["windows"]
+        editor, = [t for t in state["tabs"] if t["app"] == "editor"]
+        assert not window["secondary"] and window["active"] == editor["id"]
+        if existing is not None:
+            assert editor["id"] == existing
+        ui.set_clipboard(b"sentinel")
+        ui.key("ctrl+c")
+        ui.wait(f"selection {selected!r} from diff", lambda: ui.clipboard() == selected.encode())
+        return editor["id"]
 
-    reopen()
-    recovery.copy_all("Hello\n")
+    added_y = 168  # The added line after context and a deletion.
+    editor = reopen(added_y, ADDED)
+    notice = (380, 730, 780, 758)
+    clear = ui.evidence(w, "05-line").crop(notice)
+    recovery.copy_all(ORIGINAL)
     ui.key("Right")
     ui.type_text("x")
     ui.key("shift+Left")
-    reopen()
-    ui.set_clipboard(b"sentinel")
-    ui.key("ctrl+c")
-    ui.wait("retained editor selection", lambda: ui.clipboard() == b"x")
-    recovery.copy_all("Hello\nx")
-    assert ui.SOURCE.read_text() == "Hello\n"
+    reopen(84, "x", editor)  # The file header preserves the selection.
+    reopen(added_y, ADDED, editor)
+
+    # A prefix match against an edited line must leave the live selection alone.
+    ui.key("Right")
+    ui.type_text("z")
+    ui.key("shift+Left")
+    reopen(added_y, "z", editor)
+    ui.wait("stale line notice", lambda: ui.screen(w).crop(notice) != clear)
+    ui.evidence(w, "06-stale")
+    recovery.copy_all(ORIGINAL.replace(ADDED, ADDED + "z") + "x")
     ui.key("ctrl+z")
-    print("PASS diff link kept terminal focus and reused the unsaved editor")
+    reopen(added_y, ADDED, editor)
+    ui.wait("stale notice cleared", lambda: ui.screen(w).crop(notice) == clear)
+    ui.key("ctrl+z")
+    recovery.copy_all(ORIGINAL)
+    assert ui.SOURCE.read_bytes() == ORIGINAL.encode()
+    print("PASS diff links kept terminal focus, selected exact lines and preserved stale edits")
 
 
 def scenario(log):
@@ -143,6 +190,9 @@ def scenario(log):
         ui.wait("pending approval after late frame", approval_visible)
         check_copy(w, "".join(CHUNKS), 508)
         assert ui.evidence(w, "01-recovered").crop(mode) == running
+        review_pending(w)
+        assert approval_visible()
+        (HOME / "denying").touch()
         ui.x("mousemove", "--window", w, 940, 640, "click", 1)  # Deny
         stage("finished")
         check_copy(w, "".join(CHUNKS) + SUFFIX)
@@ -156,6 +206,8 @@ def scenario(log):
 
 
 def check_traffic():
+    # Only the delayed request and the first successful open read from the host.
+    assert (HOME / "navigation").read_text().splitlines() == ["file.read", "file.read"]
     # Keep both chat.send attempts (seed and reply) in the replay check.
     seed, *requests = (HOME / "requests").read_bytes().splitlines(keepends=True)
     delivered = (HOME / "delivered").read_bytes().splitlines(keepends=True)
@@ -213,6 +265,7 @@ def check_traffic():
 
 with ui.workspace() as (log, _):
     os.environ["BLOODOS_CLIENT"] = str(Path(__file__).with_suffix(".mjs"))
-    (HOME / "stream.json").write_text(json.dumps(dict(history=HISTORY, chunks=CHUNKS, suffix=SUFFIX)))
+    ui.SOURCE.write_text(ORIGINAL)
+    (HOME / "stream.json").write_text(json.dumps(dict(history=HISTORY, chunks=CHUNKS, suffix=SUFFIX, added=ADDED)))
     scenario(log)
     check_traffic()

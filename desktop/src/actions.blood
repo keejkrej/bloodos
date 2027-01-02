@@ -252,11 +252,15 @@ fn input_id(a: App, id: u64) -> ui.Id {
     pane_input_id(a, id, layout(a))
 }
 
-fn pane_input_id(a: App, id: u64, p: Layout) -> ui.Id {
+fn pane_root(id: u64, p: Layout) -> ui.Id {
     let root = ui.key("window").child("root")
     let body = root.child("desktop").child("body")
     let tiles = if p.second.id == 0 { body } else { body.child("tiles") }
-    let pane = tiles.child("pane-$id")
+    tiles.child("pane-$id")
+}
+
+fn pane_input_id(a: App, id: u64, p: Layout) -> ui.Id {
+    let pane = pane_root(id, p)
     if a.term(id) is .Some(_) { return pane.child("pty").child("terminal") }
     if a.file(id) is .Some(_) { return desktop.editor.focus_id(pane.child("file")) }
     if a.page(id) is .Some(_) { return pane.child("nav").child("address-box").child("address") }
@@ -416,9 +420,17 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             else { let key = a.chats[i].key.clone(); a.issue(id, Request { op: "chat.diff", session: key }) }
         }
+        .DiffPage { .. } => {}
         .EditPath(path) => a.read_path(path)
+        .EditLine { id, path, line, text } => {
+            if line == 0 || text.trim().is_empty() || !a.shows_diff(a.profile(a.window), id) { return }
+            a.read_path(path, .Some(.Changed { id, line, text: move text }))
+        }
         .Approval { id, request, allow } => {
             let i = a.chat(id) ?? return
+            // A queued decision from a previous frame cannot answer a
+            // request while its controls are hidden behind review.
+            if a.chats[i].diff_open { return }
             let key = a.chats[i].key.clone()
             a.issue(id, Request { op: "chat.approve", session: key, requestId: request, allow })
         }
@@ -460,7 +472,11 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         // A valid shortcut was already converted to ChatInput by the
         // turn driver. Never apply an unresolved one at the model caret.
         .ChatNewline(_) | .ChatCut(_) => ()
-        .Region(step) => a.region_step = step
+        .Region(step) => {
+            // Host replies are drained before the deferred F6 focus step.
+            a.cancel_open()
+            a.region_step = step
+        }
         .FocusRegion(target) => a.focus_region(target, mut cmds)
         .WebLocation(id) => {
             let i = a.page(id) ?? return

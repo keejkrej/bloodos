@@ -1,5 +1,29 @@
 namespace desktop.editor
 
+/// A diff describes a whole numbered line. Never relocate a stale addition
+/// to similar text elsewhere, or select the partial end of a read-only preview.
+pub fn goto_changed(mut b: Buffer, line: u64, expected: str, height: f32) -> bool {
+    if b.compare || line == 0 || line > b.lines.len() || (b.truncated && line == b.lines.len())
+        || expected.trim().is_empty() { return false }
+    let row = line - 1
+    let start = b.lines[row]
+    let end = row_end(b.value, b.lines, row)
+    if b.value[start..end] != expected { return false }
+    pause(mut b)
+    b.finding = false
+    b.query_focused = false
+    b.match_line = 0
+    // Keep the start of even a long line visible. Preserve a visible target's
+    // context, otherwise center it within the destination's actual tile.
+    b.anchor = end
+    b.caret = start
+    b.rows = viewport_rows(b, height)
+    if row < b.first || row >= b.first + b.rows { b.first = row.saturating_sub(b.rows / 2) }
+    b.first = smaller(b.first, b.lines.len().saturating_sub(b.rows))
+    reveal(mut b)
+    true
+}
+
 /// Opening a project result navigates the live draft without replacing it.
 /// Host offsets are byte offsets within one line, after UTF-16 conversion.
 pub fn goto_result(mut b: Buffer, line: u64, offset: u64, matched: str) -> bool {
@@ -38,4 +62,64 @@ test "project search jumps use byte offsets, preserve draft and reject stale ran
     assert goto_result(mut b, 2, 5, "word")
     assert b.value[b.anchor..b.caret] == "word" && b.value == "draft\nfirst\n💡 word\n" && b.dirty
     assert !goto_result(mut b, 2, 5, "absent")
+}
+
+test "diff lines validate full UTF-8 rows before taking over Find or moving the selection" {
+    let b = open("path", "A\r\n\t✌️ café  \r\n \nlast", "a")
+    let scope = GrantScope { connection: "device", environment: "dev", workspace: "worktree",
+        chat: "chat", run: "run", session: "file", view: "view" }
+    assert grant(mut b, scope.clone())
+    let token = b.access.token
+    assert act(mut b, scope, token, "find.open", "")
+    b.caret = 1
+    b.first = 1
+    b.left = 4
+    for wrong in ["", "✌️", "\t✌️ café", "\t✌️ café  \r", "\t✌️ café  \r\n "] {
+        assert !goto_changed(mut b, 2, wrong, 240.0)
+    }
+    assert !goto_changed(mut b, 0, "A", 240.0) && !goto_changed(mut b, 5, "last", 240.0)
+    assert !goto_changed(mut b, 3, " ", 240.0)
+    assert b.anchor == 0 && b.caret == 1 && b.first == 1 && b.left == 4 && b.finding
+    assert observe(b, scope) is .Some(_)
+    assert goto_changed(mut b, 2, "\t✌️ café  ", 240.0) && b.rows == 6
+    assert b.value[b.caret..b.anchor] == "\t✌️ café  " && b.left == 0 && !b.finding
+    assert observe(b, scope) is .None && has_grant(b, scope)
+    assert goto_changed(mut b, 4, "last", 240.0)
+    b.truncated = true
+    assert goto_changed(mut b, 1, "A", 240.0) && !goto_changed(mut b, 4, "last", 240.0)
+    b.truncated = false
+    conflict(mut b, "different", "b")
+    b.compare = true
+    assert !goto_changed(mut b, 2, "\t✌️ café  ", 240.0) && b.anchor == 1 && b.caret == 0
+}
+
+test "diff lines keep long targets in view on first focus and leave history intact" {
+    let row = "a rather long line that extends beyond the edge of a narrow editor"
+    let b = open("path", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n$row", "a")
+    assert goto_changed(mut b, 13, row, 240.0)
+    let cmds = ui.Cmds.new<Msg>()
+    // The 400 x 240 tile has a 44-point file bar.
+    let e = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, mods: ui.Mods {}, time_ns: 1,
+        rect: ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 196.0 } }
+    let _ = input(mut b, e, ui.Id.none(), 8.0, mut cmds)
+    assert b.first == 5 && b.rows == 8 && b.left == 0 && b.value[b.caret..b.anchor] == row
+    paste(mut b, "suffix")
+    change(mut b, .Undo)
+    assert !goto_changed(mut b, 13, "a rather long line", 240.0)
+    assert goto_changed(mut b, 13, row, 780.0) && b.first == 0
+    change(mut b, .Redo)
+    assert b.dirty && b.value.ends_with("\nsuffix")
+}
+
+test "diff lines on the last page keep earlier context and never scroll past EOF" {
+    let b = open("path", "first\nsecond\nlast", "a")
+    assert goto_changed(mut b, 3, "last", 240.0)
+    assert b.first == 0
+}
+
+test "diff lines preserve a literal final CR without an LF" {
+    let b = open("path", "first\r\nend\r", "a")
+    assert goto_changed(mut b, 1, "first", 240.0)
+    assert !goto_changed(mut b, 2, "end", 240.0)
+    assert goto_changed(mut b, 2, "end\r", 240.0) && b.value[b.caret..b.anchor] == "end\r"
 }

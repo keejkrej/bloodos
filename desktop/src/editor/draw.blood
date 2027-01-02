@@ -1,8 +1,18 @@
 namespace desktop.editor
 
 const LINE: f32 = 24.0
+priv const FILE_BAR: f32 = 44.0
+priv const NOTICE_BAR: f32 = 38.0
 const MONO: u8 = 17u8
 const INTER: u8 = 16u8
+
+// Keep first-frame navigation and paint in sync before code receives Focus.
+fn viewport_rows(b: Buffer, height: f32) -> u64 {
+    let room = height - FILE_BAR
+    if b.confirm || b.disk is .Some(_) { room -= NOTICE_BAR }
+    if b.access.scope is .Some(_) { room -= NOTICE_BAR }
+    larger(1, cells(room / LINE))
+}
 
 fn gutter(count: u64, cell: f32) -> f32 {
     let digits = "$count".len()
@@ -102,7 +112,7 @@ priv fn file_bar(b: Buffer, mut v: ui.View<Msg>, p: Colors, width: f32, root: ui
     let save = access == "" && can_save(b)
     let used = 108.0 + (if save { 62.0 } else { 0.0 }) + (if status != "" { 12.0 + v.measure_text(status, ui.Font.sized(12.0, INTER)) } else { 0.0 })
     let room = width - used - v.measure_text(b.path[split..b.path.len()], font)
-    v.row("file", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 12.0, align: .Center,
+    v.row("file", ui.Box { w: .Fill, h: .Fixed { pt: FILE_BAR }, gap: 12.0, align: .Center,
         style: v.style(ui.Style { pad, clip_children: true }) }) { mut v =>
         v.row("path", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             if split > 0 && room > 20.0 {
@@ -125,7 +135,7 @@ priv fn file_bar(b: Buffer, mut v: ui.View<Msg>, p: Colors, width: f32, root: ui
 }
 
 priv fn bar(mut v: ui.View<Msg>, p: Colors) -> ui.Box {
-    ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 6.0, align: .Center,
+    ui.Box { w: .Fill, h: .Fixed { pt: NOTICE_BAR }, gap: 6.0, align: .Center,
         style: v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.xy(10.0, 0.0), clip_children: true }) }
 }
 
@@ -261,7 +271,7 @@ fn visible(value: str, start: u64, end: u64, left: u64, right: u64) -> (str, u64
 priv fn paint(b: Buffer, mut v: ui.View<Msg>, p: Colors, value: str, lines: Vec<u64>, width: f32, height: f32, cell: f32) {
     // The parent handles input. Scratch dispatch never presents these glyphs.
     if v.is_probe { return }
-    let rows = cells((height - 44.0) / LINE) + 1
+    let rows = viewport_rows(b, height) + 1
     let right = b.left + cells(width / cell) + 1
     let current = line_at(b, b.caret)
     let selection = b.access.highlight ?? ui.doc.Selection { anchor: b.anchor, caret: b.caret }

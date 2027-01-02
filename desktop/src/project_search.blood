@@ -59,13 +59,27 @@ fn App.search_submit(mut a: App) {
     a.search = ProjectSearch {}
     a.want_focus = true
     let path = hit.path.clone()
-    a.read_path(path, .Some(move hit))
+    a.read_path(path, .Some(.Search(move hit)))
 }
 
-fn App.jump(mut a: App, index: u64, hit: SearchHit) {
-    if hit.line == 0 { return }
-    if !desktop.editor.goto_result(mut a.files[index].buffer, hit.line, hit.offset, hit.matched) {
-        a.warning = "The search result is no longer in this buffer. Search again."
+fn App.jump(mut a: App, index: u64, target: OpenTarget, notify: bool = true) {
+    match target {
+        .Search(hit) => {
+            if hit.line != 0 && !desktop.editor.goto_result(mut a.files[index].buffer, hit.line, hit.offset, hit.matched) {
+                a.warning = "The search result is no longer in this buffer. Search again."
+            }
+        }
+        .Changed { line, text, .. } => {
+            let pane = a.placement(a.files[index].id) ?? return
+            let stale = "This line no longer matches the diff."
+            // A successful jump clears only our alert. Keep the target above
+            // any other alert that will still cover this editor.
+            let covered = if notify && a.warning != stale { a.editor_covered(a.profile(a.window), pane) } else { 0.0f32 }
+            let found = desktop.editor.goto_changed(mut a.files[index].buffer, line, text, pane.h - covered)
+            if !notify { return }
+            if !found { a.warning = stale }
+            else if a.warning == stale { a.warning = "" }
+        }
     }
 }
 

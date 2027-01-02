@@ -6,7 +6,7 @@ import { createInterface } from "node:readline"
 
 const file = name => join(process.env.HOME, name)
 const mark = name => writeFileSync(file(name), "")
-const { history, chunks } = JSON.parse(readFileSync(file("stream.json")))
+const { history, chunks, added } = JSON.parse(readFileSync(file("stream.json")))
 const seed = !existsSync(file("seeded"))
 const send = process.stdout.write.bind(process.stdout)
 const deliver = line => {
@@ -17,14 +17,21 @@ const deliver = line => {
 createInterface({ input: process.stdin }).on("line", line => {
     const { op } = JSON.parse(line)
     if (op.startsWith("chat.") && op !== "chat.diff") appendFileSync(file("requests"), line + "\n")
+    if (op.startsWith("file.") || op.startsWith("agent.")) appendFileSync(file("navigation"), op + "\n")
+    if (op === "chat.approve" && !existsSync(file("denying"))) {
+        writeFileSync(file("failure"), "Diff navigation attempted an approval decision")
+        process.exit(1)
+    }
 })
 
 let receipt, late, heldRead, seenHistory = false
 process.stdout.write = line => {
     const frame = JSON.parse(line)
     if (frame.op === "chat.diff" && frame.ok) {
-        frame.diff = "diff --git a/greeting.txt b/greeting.txt\n--- a/greeting.txt\n+++ b/greeting.txt\n" +
-            "@@ -1 +1 @@\n-Hi\n+Hello\n"
+        frame.diff = existsSync(file("finished"))
+            ? "diff --git a/greeting.txt b/greeting.txt\n--- a/greeting.txt\n+++ b/greeting.txt\n" +
+              `@@ -1,3 +1,3 @@\n Hello\n-Hi\n+${added}\n Cheers\n`
+            : ""
         mark("diff")
         return send(JSON.stringify(frame) + "\n")
     }

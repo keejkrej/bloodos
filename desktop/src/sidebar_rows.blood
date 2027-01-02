@@ -54,6 +54,8 @@ fn App.focus_sidebar(mut a: App, mut cmds: ui.Cmds<Msg>) {
 }
 
 fn App.focus_row(mut a: App, id: u64, mut cmds: ui.Cmds<Msg>) {
+    // Arrow keys can move focus without changing the active session clock.
+    a.cancel_open()
     a.want_focus = false
     a.row_focus = id
     cmds.focus(row_key(id))

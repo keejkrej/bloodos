@@ -32,6 +32,7 @@ struct Chat {
     status: str = "idle"
     model: str = ""
     diff: str = ""
+    diff_revision: u64 = 0
     scroll: u64 = 0
     diff_open: bool = false
 }
@@ -184,7 +185,9 @@ enum Msg {
     Send(u64)
     Stop(u64)
     Diff(u64)
+    DiffPage { id: u64, down: bool }
     EditPath(str)
+    EditLine { id: u64, path: str, line: u64, text: str }
     Approval { id: u64, request: str, allow: bool }
     ChatInput { id: u64, change: ui.FieldChange }
     ChatSelect(DraftHit)

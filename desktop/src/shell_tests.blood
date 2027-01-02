@@ -426,6 +426,8 @@ priv fn chat_input_with(mut w: ui.Scene<Routed>, mut a: App, input: ui.Input, re
                 if msg.msg is .ChatJump { id, step, .. } {
                     let target = jump_target(a, w, 1, id, step)
                     msg.msg = .ChatJump { id, step, target }
+                } else if msg.msg is .DiffPage { id, down } {
+                    a.page_diff(mut w, msg.id, id, down)
                 } else if msg.msg is .ChatCut(id) && newline_target(a, w, 1, id) is .Some(target) {
                     msg.msg = fake_cut(mut a, target, true)
                 } else if msg.msg is .ChatSelect(hit) {
@@ -433,7 +435,9 @@ priv fn chat_input_with(mut w: ui.Scene<Routed>, mut a: App, input: ui.Input, re
                     msg.msg = .ChatSelect(hit)
                 }
                 let cmds = ui.dispatch_prepare(mut w)
-                if msg.msg is .ChatSelect(_) { cmds = test_route(mut a, move msg, move cmds) }
+                if msg.msg is .EditLine { .. } || msg.msg is .EditPath(_) {
+                    route_input(mut a, 1, w.focused(), move msg, mut cmds)
+                } else if msg.msg is .ChatSelect(_) { cmds = test_route(mut a, move msg, move cmds) }
                 else { route(mut a, move msg, mut cmds) }
                 ui.dispatch_commit(mut w, move cmds)
                 pump = .Draw
@@ -444,6 +448,220 @@ priv fn chat_input_with(mut w: ui.Scene<Routed>, mut a: App, input: ui.Input, re
 
 priv fn chat_navigation(mut w: ui.Scene<Routed>, mut a: App, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
     chat_input(mut w, mut a, .Key { key, mods })
+}
+
+test "chat review discards a delayed read after native Tab or peer focus changes" {
+    for next in ["composer", "queued", "back", "header", "toolbar", "peer", "from-file", "stay", "mouse", "blur"] {
+        let a = fixture()
+        let w = chat_scene(mut a, "")
+        if next == "peer" {
+            a.start(.Chat)
+            desktop.sessions.tile(mut a.sessions, 1, false)
+        }
+        a.want_focus = false
+        a.chats[0].diff_open = true
+        a.chats[0].diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        let column = pane_root(1, layout(a)).child("column")
+        let diff = column.child("diff-0")
+        let line = diff.index(5)
+        let file = diff.child("file-2").child("hit")
+        let draft = input_id(a, 1)
+        if next == "mouse" || next == "blur" {
+            let .Some(box) = w.rect_of(line) else { assert false; return }
+            let x = box.x + 82.0
+            let y = box.y + 8.0
+            chat_input(mut w, mut a, .Down { x, y })
+            chat_input(mut w, mut a, .Up { x, y })
+        } else {
+            chat_input(mut w, mut a, .Focus { id: draft })
+            chat_navigation(mut w, mut a, .Tab, ui.Mods { shift: true })
+            if next == "from-file" { chat_navigation(mut w, mut a, .Tab, ui.Mods { shift: true }) }
+            chat_navigation(mut w, mut a, .Enter)
+        }
+        assert w.focused() == (if next == "from-file" { file } else { line })
+        assert a.pending.len() == 1 && a.pending[0].op == "file.read"
+        let read = a.seq
+        if next != "queued" { let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage) }
+        let stay = next == "stay" || next == "mouse" || next == "blur"
+        if next == "blur" { chat_input(mut w, mut a, .Cancel) }
+        else if next == "peer" { chat_input(mut w, mut a, .Focus { id: input_id(a, 2) }) }
+        else if !stay {
+            chat_navigation(mut w, mut a, .Tab, ui.Mods { shift: next == "header" })
+            if next == "toolbar" { chat_navigation(mut w, mut a, .Tab) }
+            if next == "back" {
+                assert w.focused() == draft
+                chat_navigation(mut w, mut a, .Tab, ui.Mods { shift: true })
+                assert w.focused() == line
+            }
+        }
+        if next == "header" { assert w.focused() == file }
+        if next == "from-file" { assert w.focused() == line }
+        if next == "peer" { assert w.focused() == input_id(a, 2) }
+        if next == "toolbar" { assert w.focused() == column.child("composer").child("dock").child("actions").child("add").child("hit") }
+        assert !a.sync_native_input(1, mut w)
+        a.receive(std.json.encode(Reply { id: read, op: "file.read", path: "x", ok: true, text: .Some("new"), revision: "a" }))
+        if stay { assert a.files.len() == 1 && a.want_focus; continue }
+        assert a.files.is_empty() && !a.want_focus && a.sessions.active == 1
+        if next == "composer" || next == "queued" {
+            assert w.focused() == draft
+            chat_navigation(mut w, mut a, .Char { ch: 'z' })
+            assert a.chats[0].draft.value == "z"
+        }
+    }
+}
+
+test "chat review with no visible links never wraps to Send or Stop in full screen" {
+    for status in ["idle", "running"] {
+        let a = fixture()
+        a.sessions.fullscreen = true
+        let w = chat_scene(mut a, "unsent")
+        a.chats[0].status = status.clone()
+        a.chats[0].diff_open = true
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        assert w.focused() == input_id(a, 1)
+        chat_navigation(mut w, mut a, .Tab, ui.Mods { shift: true })
+        chat_navigation(mut w, mut a, .Enter)
+        assert a.sessions.fullscreen && !a.chats[0].diff_open
+        assert a.out.is_empty() && a.chats[0].draft.value == "unsent"
+    }
+}
+
+test "chat review does not release a held file button onto a newly arrived approval" {
+    let a = fixture()
+    a.width = 400.0
+    a.height = 240.0
+    let w = chat_scene(mut a, "unsent")
+    w.prefer(.Instant)
+    a.chats[0].diff_open = true
+    a.chats[0].diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let column = pane_root(1, layout(a)).child("column")
+    let .Some(box) = w.rect_of(column.child("diff-0").child("file-2").child("hit")) else { assert false; return }
+    let x = box.x + box.w - 50.0
+    let y = box.y + 8.0
+    chat_input(mut w, mut a, .Down { x, y })
+    a.chats[0].approvals.push(Approval { requestId: "pending", title: "Run tests?" })
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let .Some(back) = w.rect_of(column.child("review-status").child("back").child("hit")) else { assert false; return }
+    assert back.contains(x, y)
+    chat_input(mut w, mut a, .Up { x, y })
+    assert a.out.is_empty() && a.chats[0].diff_open && a.pending_approval(1)
+    chat_input(mut w, mut a, .Down { x, y })
+    chat_input(mut w, mut a, .Up { x, y })
+    assert a.out.is_empty() && !a.chats[0].diff_open && a.pending_approval(1)
+}
+
+test "chat review never answers an approval while navigating from the composer to a change" {
+    for when in ["pending", "arriving", "empty"] {
+        let a = fixture()
+        let w = chat_scene(mut a, "unsent")
+        a.chats[0].started = true
+        a.chats[0].diff_open = true
+        if when != "empty" { a.chats[0].diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n" }
+        let offer = std.json.encode(Reply { event: "chat.state", session: "view-1", status: "running",
+            messages: .Some([Line { role: "user", text: "Check changes" }]),
+            approvals: .Some([Approval { requestId: "pending", title: "Run tests?" }]) })
+        if when != "arriving" { a.receive(offer) }
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        assert w.focused() == input_id(a, 1)
+        chat_navigation(mut w, mut a, .Tab, ui.Mods { shift: true })
+        if when == "arriving" {
+            a.receive(offer)
+            w.invalidate()
+            let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        }
+        assert a.pending_approval(1) && a.chats[0].diff_open
+        let column = pane_root(1, layout(a)).child("column")
+        let decisions = column.child("approval").child("buttons")
+        assert w.control(decisions.child("allow").child("hit")) is .None
+        assert w.control(decisions.child("deny").child("hit")) is .None
+        chat_navigation(mut w, mut a, .Enter)
+        assert a.pending_approval(1) && a.chats[0].draft.value == "unsent"
+        if when == "empty" {
+            assert a.out.is_empty() && !a.chats[0].diff_open
+            let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+            assert w.control(decisions.child("allow").child("hit")) is .Some(_)
+            assert w.control(decisions.child("deny").child("hit")) is .Some(_)
+        } else {
+            assert a.out.len() == 1
+            let request: Request = std.json.decode(a.out[0])?
+            assert request.op == "file.read"
+        }
+    }
+}
+
+test "chat review ignores page keys while hidden or behind a picker or active composition" {
+    let a = fixture()
+    a.height = 320.0
+    let w = chat_scene(mut a, "draft")
+    let list = pane_root(1, layout(a)).child("column").child("diff-0")
+    for _ in 0..40u64 { a.chats[0].diff.push(" context\n") }
+    chat_navigation(mut w, mut a, .PageDown)
+    assert w.scroll_of(list) == 0.0 && !a.chats[0].diff_open
+    a.chats[0].diff_open = true
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    a.modal = .Commands
+    chat_navigation(mut w, mut a, .PageDown)
+    assert w.scroll_of(list) == 0.0 && a.modal == .Commands
+    a.modal = .None
+    chat_input(mut w, mut a, .Preedit { text: "é" })
+    chat_navigation(mut w, mut a, .PageDown)
+    assert w.eph.preedit is .Some(_) && w.scroll_of(list) == 0.0
+    assert a.chats[0].draft.value == "draft"
+}
+
+test "chat review pages from the draft and back button then opens an offscreen addition" {
+    let a = fixture()
+    a.width = 420.0
+    a.height = 320.0
+    a.sidebar = false
+    let w = chat_scene(mut a, "draft\nkeep")
+    let draft = input_id(a, 1)
+    let column = pane_root(1, layout(a)).child("column")
+    let back = column.child("composer").child("dock").child("actions").child("changes").child("hit")
+    let list = column.child("diff-7")
+    let patch = "diff --git a/x b/x\n--- /dev/null\n+++ b/x\n@@ -0,0 +1,40 @@\n"
+    for n in 1..41u64 { patch.push("+line $n\n") }
+    a.chats[0].diff = patch
+    a.chats[0].diff_revision = 7
+    a.chats[0].diff_open = true
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let .Some(box) = w.rect_of(list) else { assert false; return }
+    let .Some(last) = w.rect_of(list.index(43)) else { assert false; return }
+    assert last.y > box.y + box.h && w.focused() == draft
+    let selection = a.chats[0].draft.selection
+    a.read_path("x", .Some(.Changed { id: 1, line: 1, text: "line 1" }))
+    chat_navigation(mut w, mut a, .PageDown, ui.Mods { shift: true })
+    assert w.scroll_of(list) == 0.0 && a.pending[0].origin is .Some(_)
+    chat_navigation(mut w, mut a, .PageDown)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    assert w.scroll_of(list) > 0.0 && a.pending[0].origin is .None && w.focused() == draft
+    chat_input(mut w, mut a, .Focus { id: back })
+    chat_navigation(mut w, mut a, .PageUp)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    assert w.scroll_of(list) == 0.0 && w.focused() == back
+    chat_input(mut w, mut a, .Focus { id: draft })
+    for _ in 0..16u64 {
+        let before = w.scroll_of(list)
+        chat_navigation(mut w, mut a, .PageDown)
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        if w.scroll_of(list) == before { break }
+    }
+    assert a.chats[0].draft.value == "draft\nkeep" && a.chats[0].draft.selection.anchor == selection.anchor
+        && a.chats[0].draft.selection.caret == selection.caret
+    chat_navigation(mut w, mut a, .Tab, ui.Mods { shift: true })
+    assert w.focused() == list.index(43)
+    chat_navigation(mut w, mut a, .Enter)
+    assert a.pending.len() == 2 && a.pending[1].path == "x"
+    assert a.pending[1].jump is .Some(.Changed { id: 1, line: 40, text }) && text == "line 40"
 }
 
 priv fn collapsed_draft_jump(all: bool, edge: ui.KeyIn) -> str {

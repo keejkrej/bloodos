@@ -52,24 +52,27 @@ fn App.profile(a: App, id: u64) -> Profile {
     Profile { id: 0 }
 }
 
-priv fn App.remember(mut a: App) {
+priv fn App.remember(mut a: App, focused: bool = true) {
     let p = a.profile(a.window)
-    for other in mut a.windows {
-        if other.workspace == p.workspace { other.restore = false }
+    if focused {
+        for other in mut a.windows {
+            if other.workspace == p.workspace { other.restore = false }
+        }
+        p.restore = true
     }
-    p.restore = true
     if a.windows.find_index(|old| old.id == p.id) is .Some(i) {
+        if !focused { p.restore = a.windows[i].restore }
         a.windows[i] = p
     } else {
         a.windows.push(p)
     }
 }
 
-fn App.enter(mut a: App, id: u64) {
+fn App.enter(mut a: App, id: u64, leaving_focused: bool = true) {
     if a.window == id { return }
     let p = a.profile(id)
     if p.id == 0 { return }
-    a.remember()
+    a.remember(leaving_focused)
     a.apply_profile(p)
 }
 
@@ -145,6 +148,15 @@ fn App.placement_in(a: App, id: u64, p: Profile) -> Option<Placement> {
     if l.first.id == id { return .Some(l.first) }
     if l.second.id == id { return .Some(l.second) }
     .None
+}
+
+// A diff may belong to the inactive tile, or to a window in a workspace
+// hidden while its file read is in flight.
+fn App.shows_diff(a: App, p: Profile, id: u64) -> bool {
+    let i = a.chat(id) ?? return false
+    if p.id == 0 || a.window_of(id) != p.id || !a.chats[i].diff_open { return false }
+    let panes = geometry(p)
+    panes.first.id == id || panes.second.id == id
 }
 
 priv fn App.new_window(mut a: App, workspace: u64) -> u64 {
@@ -341,9 +353,13 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
     if r.msg is .News { a.news = true; return }
     if r.msg is .WebNews { a.web_news = true; return }
     if r.msg is .Size { w, h, scale } { a.window_changed(id, w, h, scale); return }
+    // Review paging belongs to the source scene, even for an inactive tile.
+    if r.msg is .DiffPage { .. } { return }
     let p = a.profile(id)
     if p.id == 0 || p.workspace != a.workspace { return }
     if r.msg is .DismissCut(n) && (id != n.window || a.visible_cut_notice() != .Some(n)) { return }
+    if r.msg is .Approval { id: chat, .. } && a.chat(chat) is .Some(i) && a.chats[i].diff_open { return }
+    if r.msg is .EditLine { id: chat, .. } && !a.shows_diff(p, chat) { return }
     if r.msg is .ChatJump { id: chat, target, step } {
         let live = target ?? return
         let i = a.chat(chat) ?? return

@@ -70,6 +70,12 @@ Terminal handles many shortcuts itself. Use the command palette for desktop acti
 
 ## Work with an agent
 
+In chat, choose **View changes**. Select a file heading to open its BloodEdit tab or return to your existing selection. Select a numbered `+` line to highlight the whole line, including spaces but excluding the line ending. If the text at that line number has changed, BloodEdit warns you and keeps your draft, selection and Find state intact. Neither action edits the file, creates a split or grants agent access.
+
+With the chat composer focused, use `Page Up` or `Page Down` to scroll the diff. Move between controls with `Tab` or `Shift+Tab`. Check that the link you want is highlighted before pressing `Enter`.
+
+If **Approval required** appears above the diff, choose **Review request** to return to the conversation. **Allow once** and **Deny** appear only there and require write access.
+
 Install and sign in to Codex on the [workspace host](host/README.md#local-and-remote-use). A chat can request a new Browser tab or [ask you to share an existing page](docs/browser.md#share-a-page-you-already-opened). Check the requesting run and origin before granting read or control. Sharing an existing page ends when its document changes, even on reload. Choose **Agent access** in the palette to pause, resume or revoke Browser and editor Find permissions from any app.
 
 Use a trusted checkout. Terminal runs with the host account's privileges. WebKit loads pages on your device. Grant control only on trusted previews and take over for sign-in or sensitive actions.
@@ -122,6 +128,7 @@ See the [build and offline cache guide](docs/toolchain.md#build-and-launch) and 
 | `scripts/blood test --all-errors` | Native app and integration logic |
 | `node host/test/run.mjs` | [Host operations and permissions](host/README.md#build-and-check) |
 | `scripts/test-desktop` | Tiling, window moves, clipboard, WebKit and screenshots |
+| `scripts/test-desktop --chat-stream` | Chat recovery, streamed replies, approvals and diff navigation |
 | `scripts/test-desktop --organization` | Tab names, ordering, focus, switching and restart |
 | `scripts/test-desktop --search` | File lookup, literal text search and jumping within drafts |
 | `scripts/test-desktop --ssh` | Optional [loopback OpenSSH test](host/README.md#build-and-check) on one machine |

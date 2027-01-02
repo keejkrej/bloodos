@@ -119,7 +119,9 @@ The [offline chat test](../host/test/chat_stream.py) reopened a thread with a 32
 
 A successful [`chat.send` acknowledgement](../desktop/src/transport.blood) clears only the submitted draft revision. In three private X11 runs, build `c6379ef1` cleared an unchanged prompt and kept an identical prompt retyped while the relay held the acknowledgement. The clipboard and checkpoint both confirmed the new draft after streaming began. [Native tests](../desktop/src/recovery_tests.blood) also preserved a selection through recovery and kept Redo available after Undo restored the submitted text.
 
-On private X11, the [chat test](../host/test/chat_stream.py) delayed a file read from a diff until the user opened Terminal. Terminal kept keyboard focus and ran the next command. Selecting the path again opened BloodEdit, and returning through the same link preserved the unsaved text and selection. Links to individual changed lines still need implementation.
+On private X11, the [chat test](../host/test/chat_stream.py) delayed a file read from a diff until the user opened Terminal. Terminal kept keyboard focus and ran the next command. Clicking a numbered addition opened BloodEdit and selected `Café au lait` with its leading and trailing spaces. Returning through the file heading preserved the unsaved text and selection. After the test appended a character to the line, clicking the addition again showed a warning and left that character selected. The relay recorded two file reads, no writes and no agent requests.
+
+[Line links](../desktop/src/chat_diff.blood) cover nonblank additions in complete, supported Git hunks. Deletions and unnumbered lines stay plain text. In a large diff, use the file headings to open changes beyond the last numbered link.
 
 | Available in the preview | What to verify on a candidate |
 | --- | --- |

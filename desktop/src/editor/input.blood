@@ -190,7 +190,9 @@ fn input(mut b: Buffer, e: ui.InputEvent, root: ui.Id, cell: f32, mut cmds: ui.C
     }
     if e.kind is .Wheel { dx, dy, .. } {
         let count = if b.compare && b.disk is .Some(d) { d.lines.len() } else { b.lines.len() }
-        b.first = scroll_by(b.first, dy, LINE, count.saturating_sub(b.rows))
+        // A jump above a shell alert can leave extra room below the last
+        // line. Scrolling down must not snap that line back under the alert.
+        b.first = scroll_by(b.first, dy, LINE, larger(b.first, count.saturating_sub(b.rows)))
         b.left = scroll_by(b.left, dx, cell, if b.compare { 4096u64 } else { b.value.len() })
         return .None
     }

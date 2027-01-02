@@ -1,5 +1,10 @@
 namespace desktop
 
+fn App.editor_covered(a: App, p: Profile, b: Placement) -> f32 {
+    if a.alert_bounds(p) is .Some(alert) && alert.x < b.x + b.w && b.x < alert.right()
+        && alert.y < b.y + b.h && b.y < alert.bottom() { b.y + b.h - alert.y + 4.0 } else { 0.0 }
+}
+
 fn pane(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
     let id = b.id
     let inset: f32 = if p.fullscreen { 0.0 } else { HEADER }
@@ -12,8 +17,7 @@ fn pane(a: App, p: Profile, b: Placement, t: Palette, mut v: ui.View<Msg>) {
         if !p.fullscreen { header(a, p, b, t, mut v) }
         if id == 0 { welcome(a, p, b, t, mut v) }
         else if a.file(id) is .Some(i) {
-            let covered = if a.alert_bounds(p) is .Some(alert) && alert.x < b.x + b.w && b.x < alert.right()
-                && alert.y < b.y + b.h && b.y < alert.bottom() { b.y + b.h - alert.y + 4.0 } else { 0.0f32 }
+            let covered = a.editor_covered(p, b)
             v.scope("file", |move m: desktop.editor.Msg| -> Msg { .Editor { id, msg: move m } }) { mut v =>
                 desktop.editor.draw_in(a.files[i].buffer, mut v, a.dark, b.w, b.h, a.file_access(a.files[i]), covered)
             }

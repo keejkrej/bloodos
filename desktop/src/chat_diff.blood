@@ -1,0 +1,84 @@
+/// Validate both sides of a Git hunk before offering a line destination.
+/// The checkpoint service can cut the final addition mid-line and append
+/// "\n\n[truncated]", even when that row would satisfy the declared counts.
+namespace desktop
+
+const NO_NEWLINE: str = "\\ No newline at end of file"
+
+// Do not split Git's name pair on spaces. Check against the two marker
+// lines directly, including rename and new-file patches.
+fn diff_destination(pair: str, old: str, path: str) -> bool {
+    if old == "--- /dev/null" { return pair == "diff --git a/$path b/$path" }
+    if !old.starts_with("--- a/") { return false }
+    let end = if old.ends_with("\t") { old.len() - 1 } else { old.len() }
+    end > 6 && end <= 4102 && pair == "diff --git ${old[4..end]} b/$path"
+}
+
+priv fn diff_range(line: str, mut at: u64) -> Option<(u64, u64)> {
+    let start = std.bytes.parse_u64(line, 10, mut at) ?? return .None
+    let count = 1u64
+    if at < line.len() && line.byte(at) == ',' {
+        at += 1
+        count = std.bytes.parse_u64(line, 10, mut at) ?? return .None
+    }
+    if (start == 0 && count != 0) || start > 0xffff_ffffu64 || count > 0xffff_ffffu64 - start { return .None }
+    .Some((start, count))
+}
+
+// A deletion at the top legitimately starts at zero on the destination
+// side. Distinguish it from a damaged hunk to keep later targets usable.
+fn hunk_start(lines: Vec<str>, i: u64) -> Option<u64> {
+    let header = lines[i]
+    if !header.starts_with("@@ -") { return .None }
+    let at = 4u64
+    let (_, old) = diff_range(header, mut at) ?? return .None
+    if !header[at..header.len()].starts_with(" +") { return .None }
+    at += 2
+    let (start, added) = diff_range(header, mut at) ?? return .None
+    let tail = header[at..header.len()]
+    if tail != " @@" && !tail.starts_with(" @@ ") { return .None }
+    for j in i + 1..lines.len() {
+        let row = lines[j]
+        if row.starts_with("diff --git ") || row.starts_with("@@ ") || (j + 1 == lines.len() && row == "") { break }
+        if row == NO_NEWLINE {
+            if j == i + 1 || lines[j - 1] == row { return .None }
+            let prev = lines[j - 1].byte(0)
+            if (prev != '+' && old != 0) || (prev != '-' && added != 0) { return .None }
+            continue
+        }
+        if row.is_empty() || row.contains("\0") { return .None }
+        let sign = row.byte(0)
+        if sign != ' ' && sign != '-' && sign != '+' { return .None }
+        if sign != '+' {
+            if old == 0 { return .None }
+            old -= 1
+        }
+        if sign != '-' {
+            if added == 0 { return .None }
+            added -= 1
+        }
+    }
+    if old == 0 && added == 0 { .Some(start) } else { .None }
+}
+
+test "chat review checks both names without splitting paths that contain spaces" {
+    assert diff_destination("diff --git a/old file b/new file", "--- a/old file\t", "new file")
+    assert !diff_destination("diff --git a/old b/other b/file", "--- a/old", "file")
+    assert !diff_destination("diff --git a/old b/file", "--- a/different", "file")
+}
+
+
+test "chat review links require a complete unified hunk on both sides" {
+    assert hunk_start(["@@ -12,2 +17,2 @@ fn x", " before", "-old", "+new", "@@ -30 +35 @@"], 0) == .Some(17)
+    assert hunk_start(["@@ -1 +1 @@", "-old", "\\ No newline at end of file", "+new", "\\ No newline at end of file"], 0) == .Some(1)
+    assert hunk_start(["@@ -0,0 +1,2 @@", "+", "+literal", "diff --git a/y b/y"], 0) == .Some(1)
+    assert hunk_start(["@@ -0,0 +1,2 @@", "+one", "\\ No newline at end of file", "+two"], 0) == .None
+    for header in ["@@ -1 +1,2 @@", "@@ -2,2 +3 @@", "@@ -0 +2 @@", "@@ -1 +0 @@", "@@ -1 +1,0 @@",
+        "@@ -1 +1", "@@ - +1 @@", "@@ -1 +2, @@", "@@ -1 +3 @@bad", "@@@ -1 -2 +1 @@@",
+        "@@ -1 +18446744073709551615 @@", "@@ -4294967296 +1 @@", "@@ -1 +999999999999999999999999 @@"] {
+        assert hunk_start([header.clone(), "-old", "+new"], 0) == .None
+    }
+    for tail in ["+extra", " context", "garbage", "-extra", "", "[truncated]"] {
+        assert hunk_start(["@@ -1 +1 @@", "-old", "+new", tail.clone(), ""], 0) == .None
+    }
+}

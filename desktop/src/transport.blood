@@ -60,10 +60,17 @@ struct Reply {
 @derive(Eq)
 struct OpenOrigin { active: u64, seen: u64 }
 
+// Local navigation metadata never travels in the file.read request.
+enum OpenTarget {
+    Search(SearchHit)
+    Changed { id: u64, line: u64, text: str }
+}
+
 struct Pending {
     id: u64, view: u64, window: u64, op: str
-    path: str = "", sent: str = "", jump: Option<SearchHit> = .None
+    path: str = "", sent: str = "", jump: Option<OpenTarget> = .None
     origin: Option<OpenOrigin> = .None
+    open_focus: Option<ui.Id> = .None
     draft_rev: Option<u64> = .None
     offered: Option<Approval> = .None
 }
@@ -161,7 +168,7 @@ priv fn read_only_op(op: str) -> bool {
     }
 }
 
-fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit> = .None) {
+fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<OpenTarget> = .None) {
     if !a.connected { a.warning = "The host is offline. Reconnect before sending changes."; return }
     if !read_only_op(r.op) && (a.read_only || a.loading_resources) {
         a.warning = if a.read_only { "This workspace connection is read only." } else { "Wait for the workspace to refresh." }
@@ -199,6 +206,7 @@ fn App.issue(mut a: App, view: u64, move r: Request, move jump: Option<SearchHit
     a.seq += 1
     r.id = a.seq
     if r.op == "chat.attach" && a.chat(view) is .Some(i) { a.chats[i].last_attach = r.id }
+    if r.op == "chat.diff" && a.chat(view) is .Some(i) { a.chats[i].diff_revision = r.id }
     if (r.op == "terminal.attach" || r.op == "terminal.open") && a.term(view) is .Some(i) {
         a.terms[i].stream = r.id
         a.terms[i].refreshing = true
@@ -274,19 +282,39 @@ priv fn App.open_origin(a: App, window: u64) -> OpenOrigin {
 // shared across windows, but independent diff clicks belong to their window.
 fn App.cancel_open(mut a: App, new_search: bool = false) {
     for p in mut a.pending {
-        if p.window == a.window || (new_search && p.jump is .Some(_)) { p.origin = .None }
+        if p.window == a.window || (new_search && p.jump is .Some(.Search(_))) { p.origin = .None }
     }
 }
 
-// A native caret move can arrive from a different visible tile or
-// window. Retire only a read started from the field's own session.
+// Diff links keep their native focus while waiting. Picker reads deliberately
+// move focus back to the pane, so only bind the read issued by the link.
+fn App.bind_open_focus(mut a: App, window: u64, focused: ui.Id) {
+    if a.pending.is_empty() { return }
+    let i = a.pending.len() - 1
+    if a.pending[i].id == a.seq && a.pending[i].window == window && a.pending[i].origin is .Some(_) {
+        a.pending[i].open_focus = .Some(focused)
+    }
+}
+
+fn App.sync_open_focus(mut a: App, window: u64, focused: ui.Id) {
+    if a.pending.is_empty() || focused.is_none() { return }
+    if window != a.window && a.profile(window).workspace != a.workspace { return }
+    for p in mut a.pending {
+        if p.window == window && p.open_focus is .Some(owner) && owner != focused { p.origin = .None }
+    }
+}
+
+// Tab can move the caret in the source composer without activating its
+// tile. Retire that line read while leaving unrelated peer reads alone.
 fn App.cancel_open_from(mut a: App, window: u64, session: u64) {
     for p in mut a.pending {
-        if p.window == window && p.origin is .Some(origin) && origin.active == session { p.origin = .None }
+        if p.window != window { continue }
+        let origin = p.origin ?? continue
+        if origin.active == session || (p.jump is .Some(.Changed { id, .. }) && id == session) { p.origin = .None }
     }
 }
 
-fn App.read_path(mut a: App, path: str, move jump: Option<SearchHit> = .None) {
+fn App.read_path(mut a: App, path: str, move jump: Option<OpenTarget> = .None) {
     if path == "" || a.modal != .None { return }
     a.cancel_open()
     for i in 0..a.files.len() {
@@ -314,7 +342,7 @@ fn App.write(mut a: App, id: u64, after: AfterSave) {
     a.issue(id, move r)
 }
 
-priv fn App.open_file(mut a: App, id: u64, r: Reply, jump: Option<SearchHit>) {
+priv fn App.open_file(mut a: App, id: u64, r: Reply, jump: Option<OpenTarget>, notify: bool = true) {
     let .Some(text) = r.text else { return }
     if id != 0 && a.file(id) is .None { return }
     for i in 0..a.files.len() {
@@ -322,7 +350,7 @@ priv fn App.open_file(mut a: App, id: u64, r: Reply, jump: Option<SearchHit>) {
         if id == 0 {
             let existing = a.files[i].id
             a.visit(existing)
-            if jump is .Some(hit) { a.jump(i, hit) }
+            if jump is .Some(hit) { a.jump(i, hit, notify) }
             return
         }
         a.files[i].refreshing = false
@@ -339,7 +367,7 @@ priv fn App.open_file(mut a: App, id: u64, r: Reply, jump: Option<SearchHit>) {
     let buffer = desktop.editor.open(r.path, text, r.revision)
     buffer.truncated = r.truncated
     a.files.push(File { id: fresh, buffer })
-    if jump is .Some(hit) { let index = a.files.len() - 1; a.jump(index, hit) }
+    if jump is .Some(hit) { let index = a.files.len() - 1; a.jump(index, hit, notify) }
     a.want_focus = true
 }
 
@@ -549,6 +577,12 @@ priv fn App.reply(mut a: App, r: Reply) {
         a.disconnect("The host replied for a different operation. Reconnect to refresh.")
         return
     }
+    // Two review clicks can queue before either reply arrives. Only the
+    // latest request may publish controls or an error for this chat.
+    if p.op == "chat.diff" {
+        let i = a.chat(id) ?? return
+        if a.chats[i].diff_revision != p.id { return }
+    }
     if (p.op == "chat.send" || p.op == "chat.approve") && a.chat(id) is .Some(i)
         && (r.session != a.chats[i].key || (r.ok && (r.error != "" || r.code != ""))) {
         a.disconnect("Invalid chat response from the host. Reconnect to refresh.")
@@ -584,7 +618,8 @@ priv fn App.reply(mut a: App, r: Reply) {
     if search_op(p.op) { a.search_reply(p, r); return }
     if p.op == "file.read" && id == 0 {
         if p.origin != .Some(a.open_origin(p.window)) || a.modal_visible(p.window) { return }
-        if p.window != a.window && (!r.ok || p.jump is .Some(_)) { return }
+        if p.window != a.window && (!r.ok || p.jump is .Some(.Search(_))) { return }
+        if p.jump is .Some(.Changed { id: chat, .. }) && !a.shows_diff(a.profile(p.window), chat) { return }
     }
     if !r.ok {
         // A gap can already have queued a fresh snapshot behind this
@@ -647,8 +682,10 @@ priv fn App.reply(mut a: App, r: Reply) {
             let active = a.window
             let focus = a.want_focus
             a.enter(p.window)
-            a.open_file(id, r, p.jump)
-            a.enter(active)
+            a.open_file(id, r, p.jump, false)
+            // Save its new editor, without changing which window will be
+            // restored when the user returns to that workspace.
+            a.enter(active, false)
             a.want_focus = focus
         }
         "file.write" => {
