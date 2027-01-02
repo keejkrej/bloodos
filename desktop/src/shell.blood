@@ -3,6 +3,15 @@
 namespace desktop
 
 const NAV_H: f32 = 44.0
+priv const ALERT_MARGIN: f32 = 14.0
+
+// Share the actual obstruction with panes that draw their own notices.
+fn App.alert_bounds(a: App, p: Profile) -> Option<ui.Rect> {
+    if a.window != p.id || (a.warning.is_empty() && a.visible_cut_notice() is .None) { return .None }
+    let w = std.num.min(p.width - 30.0, 480.0)
+    let h = 42.0f32
+    .Some(ui.Rect.new((p.width - w) / 2.0, p.height - ALERT_MARGIN - h, w, h))
+}
 
 priv fn keys(a: App, mut v: ui.View<Msg>, p: Profile) {
     v.key(.F { n: 11u8 }, ui.Mods {}, .Do(.Full))
@@ -52,10 +61,10 @@ fn draw_window(a: App, p: Profile, mut v: ui.View<Msg>) {
                 }
             }
         }
-        let cut = a.visible_cut_notice()
-        if a.window == p.id && (!a.warning.is_empty() || cut is .Some(_)) {
-            v.col("alerts", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(14.0) }) }) { mut v =>
-                v.row("alert", ui.Box { w: .Fixed { pt: std.num.min(p.width - 30.0, 480.0) }, h: .Fixed { pt: 42.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(t.selected), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), border: .Some(t.edge), border_w: p.hairline() }) }) { mut v =>
+        if a.alert_bounds(p) is .Some(alert) {
+            let cut = a.visible_cut_notice()
+            v.col("alerts", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { pad: ui.Insets.all(ALERT_MARGIN) }) }) { mut v =>
+                v.row("alert", ui.Box { w: .Fixed { pt: alert.w }, h: .Fixed { pt: alert.h }, align: .Center, gap: 8.0, style: v.style(ui.Style { bg: .Some(t.selected), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), border: .Some(t.edge), border_w: p.hairline() }) }) { mut v =>
                     let text = if cut is .Some(n) { if n.too_large { CUT_LIMIT_WARNING } else { "Clipboard unavailable." } } else { a.warning }
                     label(mut v, "warning", text, t.fg, 13.0, true)
                     // A held press belongs only to the notice it began on.

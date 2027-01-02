@@ -172,6 +172,105 @@ test "Cut respects the clipboard read limit in bytes" {
     assert !b.dirty && b.caret == 0 && b.anchor == data.len() && text(b) == data
 }
 
+priv fn full_draft(line: str) -> str {
+    let data = ""
+    for _ in 0..65_536 { data.push(line) }
+    assert data.len() == 1_048_576
+    move data
+}
+
+priv fn check_replacement_history(draft: str, replacement: str) {
+    let b = open("main", "", "a")
+    let cmd = ui.Mods { cmd: true }
+    paste(mut b, draft)
+    let _ = key_press(mut b, .Char { ch: 'a' }, cmd)
+    assert b.dirty && b.anchor == 0 && b.caret == draft.len()
+    let version = edit_version(b)
+    paste(mut b, replacement)
+    assert !b.edit_blocked && text(b) == replacement && edit_version(b) == version + 1
+    let _ = key_press(mut b, .Char { ch: 'z' }, cmd)
+    assert text(b) == draft && b.dirty && edit_version(b) == version + 2
+    assert b.anchor == draft.len() && b.caret == b.anchor
+    let _ = key_press(mut b, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+    assert text(b) == replacement && b.dirty && edit_version(b) == version + 3
+    assert b.anchor == replacement.len() && b.caret == b.anchor && b.revision == "a"
+}
+
+test "Undo and Redo preserve large UTF-8 replacements up to the editor save limit" {
+    let replacement = full_draft("let price = 200\n")
+    check_replacement_history("é", replacement[0..replacement.len() - 1])
+    check_replacement_history(full_draft("let price = 100\n"), replacement)
+}
+
+test "A paste one byte over the history limit preserves both stacks and a reversed selection" {
+    let data = full_draft("let price = 100\n")
+    let b = open("main", "", "a")
+    paste(mut b, data)
+    paste(mut b, "é")
+    paste(mut b, "!")
+    let cmd = ui.Mods { cmd: true }
+    let _ = key_press(mut b, .Char { ch: 'z' }, cmd)
+    let _ = key_press(mut b, .Home, ui.Mods { cmd: true, shift: true })
+    let version = edit_version(b)
+    paste(mut b, data[1..data.len()])
+    assert b.edit_blocked && b.dirty && b.revision == "a" && edit_version(b) == version
+    assert b.value == "${data}é" && b.anchor == data.len() + 2 && b.caret == 0
+    let _ = key_press(mut b, .Char { ch: 'y' }, cmd)
+    assert !b.edit_blocked && b.value == "${data}é!"
+    let _ = key_press(mut b, .Char { ch: 'z' }, cmd)
+    let _ = key_press(mut b, .Char { ch: 'z' }, cmd)
+    assert b.value == data && begin_save(mut b)
+    saved(mut b, "b")
+    assert b.revision == "b" && !b.dirty
+}
+
+test "Project search clears the blocked edit notice only when it finds a new selection" {
+    let b = open("main", "old word", "a")
+    let data = full_draft("let price = 100\n")
+    place(mut b, 4, true)
+    paste(mut b, data)
+    let _ = key_press(mut b, .Char { ch: 'a' }, ui.Mods { cmd: true })
+    let version = edit_version(b)
+    paste(mut b, data)
+    assert b.edit_blocked && !goto_result(mut b, 1, 0, "old")
+    assert b.edit_blocked && b.anchor == 0 && b.caret == b.value.len()
+    assert goto_result(mut b, 1, 4, "word") && !b.edit_blocked
+    assert b.anchor == data.len() && b.caret == b.value.len() && b.dirty && edit_version(b) == version
+}
+
+test "The history guard counts whole CRLF spans and ignores read-only and identical edits" {
+    let data = full_draft("let price = 100\n")
+    let b = open("main", "${data}\r\n", "a")
+    // The raw span fits exactly, but Document expands it through the LF.
+    b.anchor = data.len() + 1
+    let replacement = data[1..data.len()]
+    b.truncated = true
+    paste(mut b, replacement)
+    assert !b.edit_blocked
+    b.truncated = false
+    b.compare = true
+    paste(mut b, replacement)
+    assert !b.edit_blocked
+    b.compare = false
+    assert grant(mut b, scoped())
+    paste(mut b, replacement)
+    assert b.edit_blocked && !b.dirty && edit_version(b) == 0 && has_grant(b, scoped())
+    insert(mut b, "${data}\r\n")
+    assert !b.edit_blocked && !b.dirty && edit_version(b) == 0 && has_grant(b, scoped())
+}
+
+test "A single grapheme too large to delete keeps a collapsed caret at either edge" {
+    let data = "e"
+    for _ in 0..1_048_576 { data.push("\u{301}") }
+    let b = open("main", data, "a")
+    let _ = key_press(mut b, .Delete, ui.Mods {})
+    assert b.edit_blocked && b.caret == 0 && b.anchor == 0
+    let _ = key_press(mut b, .End, ui.Mods { cmd: true })
+    let _ = key_press(mut b, .Backspace, ui.Mods {})
+    assert b.edit_blocked && b.caret == data.len() && b.anchor == b.caret
+    assert b.value == data && edit_version(b) == 0 && !b.dirty
+}
+
 test "Reload requires explicit discard and retains the last verified disk version until reply" {
     let b = open("main", "saved", "a")
     let cmds = ui.Cmds.new<Msg>()

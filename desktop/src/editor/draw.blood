@@ -135,7 +135,7 @@ pub fn draw(b: Buffer, mut v: ui.View<Msg>, dark: bool) {
     draw_in(b, mut v, dark, w, h)
 }
 
-pub fn draw_in(b: Buffer, mut v: ui.View<Msg>, dark: bool, width: f32, height: f32, access: str = "") {
+pub fn draw_in(b: Buffer, mut v: ui.View<Msg>, dark: bool, width: f32, height: f32, access: str = "", covered: f32 = 0.0) {
     let root = v.scope_id()
     let p = colors(dark)
     let measure = v.measure_text("00000000", ui.Font.sized(13.0, MONO)) / 8.0
@@ -178,6 +178,18 @@ pub fn draw_in(b: Buffer, mut v: ui.View<Msg>, dark: bool, width: f32, height: f
                 }
             }
             v.on_input { move e => route(b, move e, root, cell) }
+            if b.edit_blocked {
+                // Keep the viewport and hit targets fixed, and leave the caret visible.
+                let top = if b.finding { 44.0f32 } else { 0.0f32 }
+                let caret = (line_at(b, b.caret).saturating_sub(b.first).to_f32() + 0.5) * LINE
+                let below = caret < (b.rows.to_f32() * LINE + top - covered) / 2.0
+                v.col("edit-limit", ui.Box { w: .Fill, h: .Fill, justify: if below { .End } else { .Start },
+                    pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: covered } }) { mut v =>
+                    v.row("notice", panel) { mut v =>
+                        v.text_box("note", "Edit canceled. Select less text so you can undo it.", .Fill, .Hug, label)
+                    }
+                }
+            }
             if b.finding && !b.compare { find_bar(b, mut v, p, root, width) }
         }
     }

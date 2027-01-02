@@ -2,6 +2,10 @@
 /// draft sent by Save. A later keystroke must never be cleared by a late reply.
 namespace desktop.editor
 
+// ui.doc retains both sides of each splice. Allow one full replacement
+// between two drafts at the host's 1 MiB save limit.
+priv const HISTORY_BYTES: u64 = 2 * 1_048_576
+
 pub struct Buffer {
     pub path: str
     pub revision: str
@@ -21,6 +25,7 @@ pub struct Buffer {
     priv lines: Vec<u64>
     priv anchor: u64 = 0
     priv caret: u64 = 0
+    priv edit_blocked: bool = false
     priv first: u64 = 0
     priv left: u64 = 0
     priv rows: u64 = 16
@@ -39,7 +44,7 @@ priv struct Snapshot { value: str, revision: str, lines: Vec<u64> }
 pub fn open(path: str, text: str, revision: str) -> Buffer {
     Buffer {
         path: path.clone(), revision: revision.clone(), base: text.clone(),
-        doc: ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit {}),
+        doc: ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit { bytes: HISTORY_BYTES }),
         value: text.clone(), lines: starts(text)
     }
 }
@@ -192,6 +197,8 @@ fn hit(b: Buffer, row: u64, col: u64) -> u64 {
 }
 
 fn reveal(mut b: Buffer) {
+    // A new selection supersedes the warning, including project search jumps.
+    b.edit_blocked = false
     let row = line_at(b, b.caret)
     let col = column(b.value, b.lines[row], b.caret)
     if row < b.first { b.first = row }
@@ -220,8 +227,21 @@ fn change(mut b: Buffer, move edit: ui.doc.Edit) {
     place(mut b, at, false)
 }
 
-fn insert(mut b: Buffer, value: str) {
-    let sel = ui.doc.Selection { anchor: b.anchor, caret: b.caret }
+// Larger local drafts can still be edited in parts. Match Document.apply's
+// grapheme expansion before it commits an edit that would erase all history.
+fn exceeds_history(b: Buffer, anchor: u64, value: str) -> bool {
+    if b.value.len() <= HISTORY_BYTES && value.len() <= HISTORY_BYTES - b.value.len() { return false }
+    let lo = ui.doc.boundary(b.value, smaller(anchor, b.caret), .Before)
+    let hi = if anchor == b.caret { lo } else { ui.doc.boundary(b.value, larger(anchor, b.caret), .After) }
+    let removed = hi - lo
+    (removed > HISTORY_BYTES || value.len() > HISTORY_BYTES - removed) && b.value[lo..hi] != value
+}
+
+fn insert(mut b: Buffer, value: str, anchor: Option<u64> = .None) {
+    if b.truncated || b.compare { return }
+    let sel = ui.doc.Selection { anchor: anchor ?? b.anchor, caret: b.caret }
+    b.edit_blocked = exceeds_history(b, sel.anchor, value)
+    if b.edit_blocked { return }
     change(mut b, .Replace { selection: sel, text: value.clone() })
 }
 

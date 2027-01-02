@@ -18,13 +18,13 @@ pub fn cut_current(b: Buffer, cut: Cut) -> bool {
         || b.anchor != cut.anchor || b.caret != cut.caret { return false }
     let lo = smaller(b.anchor, b.caret)
     let hi = larger(b.anchor, b.caret)
-    lo < hi && b.value[lo..hi] == cut.data
+    lo < hi && !exceeds_history(b, b.anchor, "") && b.value[lo..hi] == cut.data
 }
 
 pub fn finish_cut(mut b: Buffer, cut: Cut, copied: bool) -> bool {
     if !copied || !cut_current(b, cut) { return false }
     insert(mut b, "")
-    true
+    edit_version(b) != cut.edit
 }
 
 @derive(Copy, Eq)
@@ -88,7 +88,7 @@ fn route(b: Buffer, move e: ui.InputEvent, root: ui.Id, cell: f32) -> ui.Reply<M
         }
         .Key { key: .Tab, .. } if e.mods.cmd || e.mods.ctrl => return .Pass
         .Key { key: .Hotkey { .. }, .. } | .Key { key: .F { .. }, .. } => return .Pass
-        .Key { key: .Escape, .. } if !b.finding => return .Pass
+        .Key { key: .Escape, .. } if !b.finding && !b.edit_blocked => return .Pass
         .Key { .. } => {}
         _ => return .Pass
     }
@@ -97,6 +97,7 @@ fn route(b: Buffer, move e: ui.InputEvent, root: ui.Id, cell: f32) -> ui.Reply<M
 
 pub fn on(mut b: Buffer, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> Action {
     if !reload_current(b, msg) { return .None }
+    if !(msg is .Input { .. }) { b.edit_blocked = false }
     match msg {
         .Input { event, root, cell } => return input(mut b, event, root, cell, mut cmds)
         .QueryFocus(focused) => {
@@ -224,6 +225,7 @@ priv fn adjacent_grapheme(value: str, at: u64, back: bool) -> u64 {
 }
 
 fn key_press(mut b: Buffer, key: ui.KeyIn, mods: ui.Mods) -> Action {
+    b.edit_blocked = false
     let cmd = mods.cmd || mods.ctrl
     let lo = smaller(b.anchor, b.caret)
     let hi = larger(b.anchor, b.caret)
@@ -260,8 +262,8 @@ fn key_press(mut b: Buffer, key: ui.KeyIn, mods: ui.Mods) -> Action {
         .Space => insert(mut b, " ")
         .Escape => { b.finding = false; b.query_focused = false }
         .Backspace | .Delete if !b.truncated => {
-            if lo == hi { b.anchor = adjacent_grapheme(b.value, at, key is .Backspace) }
-            if b.anchor != at { insert(mut b, "") }
+            let anchor = if lo == hi { adjacent_grapheme(b.value, at, key is .Backspace) } else { b.anchor }
+            if anchor != at { insert(mut b, "", .Some(anchor)) }
         }
         .Home => place(mut b, if cmd { 0u64 } else { start }, mods.shift)
         .End => {

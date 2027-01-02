@@ -1583,6 +1583,100 @@ test "editor paste cannot target a hidden tab or a modal and can undo offline" {
     assert desktop.editor.text(a.files[0].buffer) == "keep" && !a.sessions.rows[0].dirty
 }
 
+priv fn stacked_edit_notice(height: f32) {
+    let a = fixture()
+    a.width = 800.0
+    a.height = height
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "a.txt", false)
+    a.files.push(File { id, buffer: desktop.editor.open("a.txt", "", "base") })
+    let data = ""
+    for _ in 0..65_536 { data.push("let price = 100\n") }
+    a.accept_paste(id, false, data.clone())
+    a.accept_paste(id, false, "x")
+    a.start(.Chat)
+    desktop.sessions.tile(mut a.sessions, id, true)
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let field = input_id(a, id)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let .Some(box) = w.rect_of(field) else { assert false; return }
+    w.input_with(mut a, .Focus { id: field }, test_stage, test_route)
+    w.input_with(mut a, .Key { key: .Home, mods: ui.Mods { cmd: true, shift: true } }, test_stage, test_route)
+    w.input_with(mut a, .Key { key: .Char { ch: 'x' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    assert a.warning == CUT_LIMIT_WARNING
+    a.accept_paste(id, false, move data)
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let root = ui.key("window").child("root")
+    let pane = root.child("desktop").child("body").child("tiles").child("pane-$id")
+    let notice = pane.child("file").child("editor").child("viewer").child("edit-limit").child("notice")
+    let .Some(bar) = w.rect_of(notice) else { assert false; return }
+    let .Some(alert) = w.rect_of(root.child("alerts").child("alert")) else { assert false; return }
+    assert w.rect_of(field) == .Some(box) && w.focused() == field
+    assert bar.y >= box.y + 24.0 && bar.bottom() < alert.y
+    w.input_with(mut a, .Key { key: .Escape }, test_stage, test_route)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    assert w.rect_of(notice) is .None && w.focused() == field && a.warning == CUT_LIMIT_WARNING
+    assert w.rect_of(root.child("alerts").child("alert")) == .Some(alert)
+}
+
+test "A rejected paste stays visible above a Cut warning in the lower editor tile" {
+    stacked_edit_notice(780.0)
+    stacked_edit_notice(600.0)
+}
+
+test "A rejected editor change keeps focus and the recovered draft in its own tile" {
+    let a = fixture()
+    a.width = 864.0
+    a.start(.Chat)
+    a.move_window(1, 0)
+    a.enter(1)
+    let data = "!"
+    for _ in 0..131_072 { data.push("let price = 10\r\n") }
+    let id = desktop.sessions.add(mut a.sessions, .Editor, "a.txt", false)
+    let buffer = desktop.editor.recover("a.txt", "base", true, data, ui.FieldSelection {})
+    assert desktop.editor.refresh_recovery(mut buffer, "", "base", false)
+    a.files.push(File { id, buffer })
+    let other = desktop.sessions.add(mut a.sessions, .Editor, "b.txt", false)
+    a.files.push(File { id: other, buffer: desktop.editor.open("b.txt", "other", "base") })
+    desktop.sessions.tile(mut a.sessions, id, false)
+    let field = input_id(a, id)
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Focus { id: field }, test_stage, test_route)
+    let .Some(box) = w.rect_of(field) else { assert false; return }
+    let pane = ui.key("window").child("root").child("desktop").child("body").child("tiles").child("pane-$id")
+    let notice = pane.child("file").child("editor").child("viewer").child("edit-limit").child("notice")
+    a.enter(2)
+    w.clipboard = "sentinel"
+    w.input_with(mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    for key in [ui.KeyIn.Delete, .Backspace, .Enter, .Char { ch: 'x' }] {
+        w.input_with(mut a, .Key { key }, test_stage, test_route)
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+        let .Some(bar) = w.rect_of(notice) else { assert false; return }
+        let .Some(note) = w.rect_of(notice.child("note")) else { assert false; return }
+        assert bar.x == box.x && bar.y == box.y && bar.w == 420.0
+        assert note.h > 0.0 && note.h <= bar.h
+        assert w.focused() == field && a.window == 1 && a.sessions.active == id
+        assert desktop.editor.edit_version(a.files[0].buffer) == 0 && a.sessions.rows[1].dirty
+    }
+    let .Some(s) = a.snapshot() else { assert false; return }
+    assert s.tabs.any(|t| t.id == id && t.draft == data && t.anchor == 0 && t.caret == data.len())
+    assert a.warning.is_empty() && a.out.is_empty() && a.effects.is_empty() && w.clipboard == "sentinel"
+    w.input_with(mut a, .Key { key: .Escape }, test_stage, test_route)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    assert w.rect_of(notice) is .None && w.focused() == field
+    w.input_with(mut a, .Commit { text: "é" }, test_stage, test_route)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    assert w.rect_of(notice) is .Some(_) && desktop.editor.edit_version(a.files[0].buffer) == 0
+    w.input_with(mut a, .Key { key: .Left }, test_stage, test_route)
+    w.input_with(mut a, .Key { key: .Delete }, test_stage, test_route)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    assert w.rect_of(notice) is .None && w.focused() == field
+    assert desktop.editor.text(a.files[0].buffer) == data[1..data.len()]
+    assert desktop.editor.text(a.files[1].buffer) == "other" && a.profile(2).active == 1
+}
+
 priv fn hold_frame(mut w: ui.Scene<Routed>, mut a: App, now: u64) -> bool needs { ui.WindowHost } {
     w.input_with(mut a, .Tick { now_ns: now }, test_stage, test_route)
     a.prepare_drafts(1, 0)

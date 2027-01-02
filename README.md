@@ -62,6 +62,10 @@ In chat, `Ctrl+X` leaves the draft and clipboard unchanged if the selection exce
 
 In BloodEdit, `Ctrl+X` removes the selection only after the clipboard accepts it. If the clipboard rejects the write or the selection exceeds 1 MiB of UTF-8 text, BloodEdit warns you and leaves the text in place. In a truncated preview, `Ctrl+X` only copies. If another app cannot paste a cut, press `Ctrl+Z` in BloodEdit to undo it.
 
+Each BloodEdit tab keeps up to 64 changes for Undo and Redo. Removed and inserted UTF-8 text count together toward a 2 MiB limit. Replacing one 1 MiB draft with another leaves room to undo only that change. Restarting clears history.
+
+If a single edit would exceed 2 MiB, BloodEdit warns you and keeps the draft and selection intact. Select less text and edit in smaller steps. Each cut or paste has a separate 1 MiB limit. You can edit larger drafts locally, but the host only saves files up to 1 MiB.
+
 Terminal handles many shortcuts itself. Use the command palette for desktop actions. Closing a terminal tab detaches its view. **Reopen a session** restores it while the shell is running. **End terminal process** stops the shell. To exit all workspaces, choose **Quit BloodOS** in the palette or workspace menu.
 
 ## Work with an agent

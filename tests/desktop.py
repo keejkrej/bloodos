@@ -326,6 +326,37 @@ def cut_and_undo(w):
     wait("clean editor after undo", lambda: screen(w).crop(row) == clean)
 
 
+def large_replacement_undo():
+    # Together the removed and inserted UTF-8 bytes exceed 1 MiB by one.
+    original = MODULE.read_bytes()
+    draft = 'rows.push({ item: "Cafe", count: 25, price: 100, source: "A" })\n' * 8192
+    replacement = draft.replace("100", "125").replace("Cafe", "Café", 1)
+    assert len(draft.encode()) + len(replacement.encode()) == 1024 * 1024 + 1
+
+    def verify(action, text):
+        data = text.encode()
+        dirty = data != original
+        wait(f"{action} large edit checkpoint", lambda: any(
+            t["path"] == MODULE.name and t["dirty"] == dirty
+            and t["draft"] == (text if dirty else "")
+            and t["anchor"] == t["caret"] == len(data) for t in saved_tabs()))
+        set_clipboard(b"sentinel")
+        key("ctrl+a")
+        key("ctrl+c")
+        wait(f"{action} large edit copy", lambda: clipboard() == data)
+        assert MODULE.read_bytes() == original
+
+    for text in (draft, replacement):
+        set_clipboard(text.encode())
+        key("ctrl+a")
+        key("ctrl+v")
+        verify("paste", text)
+    for shortcut, text in (("ctrl+z", draft), ("ctrl+shift+z", replacement),
+                           ("ctrl+z", draft), ("ctrl+z", original.decode())):
+        key(shortcut)
+        verify(shortcut, text)
+
+
 def command(name):
     key("ctrl+shift+p")
     time.sleep(0.16)
@@ -510,6 +541,7 @@ def scenario(pid, start, port):
     time.sleep(0.5)
     paste_and_undo(pid, started, first)
     cut_and_undo(first)
+    large_replacement_undo()
     key("ctrl+Home")
     key("shift+End")
     type_text("const PREVIEW_LIMIT = 50")

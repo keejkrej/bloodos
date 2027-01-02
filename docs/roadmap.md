@@ -55,6 +55,10 @@ The same desktop reconnected read-only, then regained write access. An active Br
 
 [BloodEdit](../desktop/src/editor/input.blood) checks the active session, document revision and selection before cutting. A rejected clipboard write or a selection over the 1 MiB paste limit leaves the text intact. On private X11 the [desktop test](../tests/desktop.py) read the cut line with `xclip` and verified that one Undo restored the text and cleared the modified indicator. Clipboard acceptance cannot guarantee delivery to another app.
 
+On private X11, replacing 524,288 bytes with 524,289 bytes in BloodEdit cleared Undo in build `d165cfb7`. The [desktop test](../tests/desktop.py) now verifies both drafts byte for byte through Undo and Redo, then undoes both edits to restore the clean original. The file on disk stays unchanged.
+
+[Native tests](../desktop/src/editor/buffer_tests.blood) verified Undo and Redo after replacing one 1 MiB draft with another. When the two texts exceeded 2 MiB by one byte, BloodEdit refused the edit and preserved the selection and prior Undo and Redo history. Older changes can still expire, and checkpoints omit history.
+
 On private X11, build `9448fe54` passed eight BloodEdit [clipboard sequences](../desktop/src/clipboard.blood) with and without a pause between shortcuts. After Ctrl+V, Ctrl+A selected the updated draft, Ctrl+S saved the pasted text and Ctrl+W prompted before closing. Both detached editors kept their own drafts. Arrow and deletion keys at either end of empty and edited files no longer crashed the desktop.
 
 Editing a draft dismisses BloodEdit’s [Reload prompt](../tests/recovery.py). On private X11, typing, pasting, undoing or pressing Backspace was followed by a click at the original **Discard** position, with and without a pause. Build `c6379ef1` lost the updated draft in all eight cases. Build `e41a90ca` preserved all eight drafts in the editor and checkpoint and left the file untouched. Choosing **Discard** in a fresh prompt loaded the latest changes from disk.
@@ -87,7 +91,7 @@ On the Linux test machine, `雪` copied correctly but appeared as a missing glyp
 
 Build `9448fe54` passed 34 isolated chat checks. In seven paste cases the draft stayed unsent. The clipboard and checkpoint preserved tabs, Unicode and line breaks, with CRLF converted to LF. Undo restored the previous text in all seven cases.
 
-On private X11, cutting a 1,048,577-byte chat selection in build `2324e9b3` left an empty draft after restart. Neither Undo nor Paste restored it. Build `30f44d7a` [preserved the draft and clipboard](../tests/desktop.py), and the selection survived restart. Cut still worked at exactly 1 MiB. Undo cannot restore a draft larger than 1 MiB.
+On private X11, cutting a 1,048,577-byte chat selection in build `2324e9b3` left an empty draft after restart. Neither Undo nor Paste restored it. Build `30f44d7a` [preserved the draft and clipboard](../tests/desktop.py), and the selection survived restart. Cut still worked at exactly 1 MiB. Undo cannot restore a chat draft larger than 1 MiB.
 
 Pressing Home and immediately dismissing the Cut warning kept the caret at the start of the line. Switching chats from the sidebar preserved the selection on return. All 108 keyboard checks gave the same result with and without a pause. In a tiled workspace, Alt+Left and Alt+Right still navigated the active Browser after Tab moved focus into chat.
 
