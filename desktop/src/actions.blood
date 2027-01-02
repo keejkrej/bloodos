@@ -259,7 +259,7 @@ fn pane_input_id(a: App, id: u64, p: Layout) -> ui.Id {
     if a.term(id) is .Some(_) { return pane.child("pty").child("terminal") }
     if a.file(id) is .Some(_) { return desktop.editor.focus_id(pane.child("file")) }
     if a.page(id) is .Some(_) { return pane.child("nav").child("address-box").child("address") }
-    pane.child("column").child("composer").child("dock").child("draft")
+    draft_id(pane.child("column").child("composer").child("dock"))
 }
 
 // Check the source before routing can activate another window, dismiss a
@@ -292,6 +292,7 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match msg {
         .Size { w, h, scale } => a.window_changed(a.window, w, h, scale)
         .CloseWindow => a.close_window(mut cmds)
+        .CloseActive => a.act(.Close(a.sessions.active), mut cmds)
         .News => a.news = true
         .WebNews => a.web_news = true
         .Clear => a.warning = ""
@@ -423,8 +424,29 @@ fn update(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ChatInput { id, change } => {
             let i = a.chat(id) ?? return
             apply_draft(mut a.chats[i].draft, change)
+            a.chats[i].selecting = .None
+            if a.chats[i].metrics.widths.rev != .Some(a.chats[i].draft.rev) { a.chats[i].metrics.lines.clear() }
             desktop.sessions.select(mut a.sessions, id)
         }
+        .ChatJump { id, step, target } => {
+            let live = target ?? return
+            let i = a.chat(id) ?? return
+            let pane = a.placement(id) ?? return
+            let before = a.chats[i].draft.selection
+            if a.chats[i].jump(step, live.selection, pane) {
+                // As with typing, navigation activates the focused tile
+                // and supersedes any delayed Quick Open result.
+                desktop.sessions.select(mut a.sessions, id)
+            } else if before.anchor != live.selection.anchor || before.caret != live.selection.caret {
+                // At a boundary the arrow can consume a prior native
+                // movement without moving again. No later sync sees it.
+                a.cancel_open_from(a.window, id)
+            }
+            // Equal local offsets can refer to different visual rows. Bind
+            // the new line even after a caret-only key in the same batch.
+            cmds.focus(input_id(a, id))
+        }
+        .ChatSelect(hit) => a.select_draft(hit)
         // A valid shortcut was already converted to ChatInput by the
         // turn driver. Never apply an unresolved one at the model caret.
         .ChatNewline(_) => ()

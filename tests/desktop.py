@@ -1,5 +1,6 @@
 """Integration smoke for scripts/test-desktop. All keyboard input goes to its private X server."""
 from contextlib import contextmanager, ExitStack
+import ctypes as C
 import json
 import os
 from pathlib import Path
@@ -81,8 +82,9 @@ def check_clipboard(expected):
         )
 
 
-def key_batch(pid, started, w, *chords):
-    # Deliver shortcuts in one batch to the verified fixture only.
+@contextmanager
+def input_batch(pid, started, w):
+    # Deliver pointer and keyboard input in one batch to the verified fixture only.
     proc = Path(f"/proc/{pid}")
     fd = os.pidfd_open(pid)
     try:
@@ -95,11 +97,33 @@ def key_batch(pid, started, w, *chords):
         signal.pidfd_send_signal(fd, signal.SIGSTOP)
         try:
             wait("paused desktop", lambda: process_fields(pid)[0] == "T", timeout=3)
-            x("key", "--clearmodifiers", *chords)
+            yield
         finally:
             signal.pidfd_send_signal(fd, signal.SIGCONT)
     finally:
         os.close(fd)
+
+
+def key_batch(pid, started, w, *chords):
+    with input_batch(pid, started, w):
+        x("key", "--clearmodifiers", *chords)
+
+
+def released_at(w, point):
+    # Openbox can hold a pointer event while X11 dispatches a later key.
+    # Check the server's window-relative position and Button1Mask first.
+    x11 = C.CDLL("libX11.so.6")
+    x11.XOpenDisplay.restype = C.c_void_p
+    display = C.c_void_p(x11.XOpenDisplay(None))
+    assert display, "Cannot open the private X11 display"
+    try:
+        root, child, state = C.c_ulong(), C.c_ulong(), C.c_uint()
+        rx, ry, px, py = (C.c_int() for _ in range(4))
+        ok = x11.XQueryPointer(display, C.c_ulong(int(w)), C.byref(root), C.byref(child),
+                               C.byref(rx), C.byref(ry), C.byref(px), C.byref(py), C.byref(state))
+        return ok and (px.value, py.value) == point and not (state.value & 0x100)
+    finally:
+        x11.XCloseDisplay(display)
 
 
 def draft_newlines(pid, started, w):
@@ -123,25 +147,74 @@ def draft_newlines(pid, started, w):
 
     # Calibrate the click with an ordinary insertion instead of assuming glyph widths.
     word = "abcdefghijklmnop"
+    point = (430, 292)
+    beyond = (600, 292)
 
     def click_selected():
         type_text(word)
         check_clipboard(word.encode())
-        x("mousemove", "--window", w, 430, 292, "click", 1)
+        x("mousemove", "--window", w, *point, "click", 1)
 
     click_selected()
     type_text("X")
     marked = copy_all()
-    assert 0 < marked.find(b"X") < len(word) and marked.replace(b"X", b"", 1) == word.encode()
+    at = marked.find(b"X")
+    assert 0 < at < len(word) and marked.replace(b"X", b"", 1) == word.encode()
     click_selected()
     key("shift+Return")
     check_clipboard(marked.replace(b"X", b"\n"))
 
-    def saved_draft(text):
+    def saved_draft(text, selection=None):
         store = Path.home() / ".local/state/bloodos/device"
+        if selection is None:
+            selection = (len(text.encode()),) * 2
         return any(tab["draft"] == text and not tab["started"]
-                   and tab["anchor"] == tab["caret"] == len(text.encode())
+                   and (tab["anchor"], tab["caret"]) == selection
                    for path in store.glob("*.json") for tab in json.loads(path.read_text())["tabs"])
+
+    def copy_drag(text, start, destination, anchor, caret):
+        wait("draft before drag", lambda: saved_draft(text))
+        drag(w, *start, *destination)
+        wait(f"drag selection {anchor} to {caret}", lambda: saved_draft(text, (anchor, caret)))
+        set_clipboard(b"sentinel")
+        key("ctrl+c")
+        wait(f"copy bytes {anchor} to {caret}", lambda: clipboard() == text.encode()[anchor:caret])
+
+    # Drag past the last glyph, then reverse and type before the next frame.
+    type_text(word)
+    copy_drag(word, point, beyond, at, len(word))
+    key("Right")
+    wait("collapsed chat selection", lambda: saved_draft(word))
+    with input_batch(pid, started, w):
+        x("mousemove", "--window", w, *beyond, "mousedown", 1,
+          "mousemove", "--window", w, *point, "mouseup", 1)
+        wait("mouse release before typing", lambda: released_at(w, point), timeout=3)
+        key("x")
+    wait("replace backward selection", lambda: saved_draft(word[:at] + "x"))
+    check_clipboard((word[:at] + "x").encode())
+
+    # Start on the inactive first row and cross the newline at the same x.
+    pair = f"{word}\n{word}"
+    set_clipboard(pair.encode())
+    key("ctrl+v")
+    copy_drag(pair, point, (point[0], point[1] + 21), at, len(word) + 1 + at)
+    key("ctrl+a")
+
+    # At 1x the bundled 14 pt Inter draws all four narrow letters before x=390.
+    type_text("iiiiWWWW")
+    copy_drag("iiiiWWWW", (376, 292), (390, 292), 0, 4)
+    key("ctrl+a")
+
+    # Up returns to the first row's start. Backspace must spare its first
+    # letter even when Right moved the native caret in the same batch.
+    set_clipboard(b"abc\ndef")
+    key("ctrl+v")
+    wait("two-line draft", lambda: saved_draft("abc\ndef"))
+    key("Home")
+    wait("start of second row", lambda: saved_draft("abc\ndef", (4, 4)))
+    key_batch(pid, started, w, "Right", "Up", "BackSpace", "x")
+    wait("insertion at draft start", lambda: saved_draft("xabc\ndef", (1, 1)))
+    check_clipboard(b"xabc\ndef")
 
     # Start with a collapsed caret. Select All and Paste share one frame.
     type_text("replace me")
@@ -232,7 +305,7 @@ def screenshot_on_error():
 
 
 def drag(w, sx, sy, dx, dy):
-    # Deliver a real X11 pointer grab and release outside the client window.
+    # Deliver a real X11 pointer grab, including motion across frames.
     x("mousemove", "--window", w, sx, sy, "mousedown", "1")
     for step in range(1, 13):
         x("mousemove", "--window", w, sx + (dx - sx) * step // 12, sy + (dy - sy) * step // 12)

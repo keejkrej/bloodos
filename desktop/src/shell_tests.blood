@@ -141,6 +141,24 @@ test "untiled launch and explicit split keep distinct views" {
 priv fn test_stage(a: App, mut v: ui.View<Routed>) { draw_main(1, a, mut v) }
 
 priv fn test_route(mut a: App, move msg: Routed, move cmds: ui.Cmds<Routed>) -> ui.Cmds<Routed> {
+    if msg.msg is .ChatJump { id, step, target: .None } {
+        let i = a.chat(id) ?? return cmds
+        let draft = a.chats[i].draft
+        msg.msg = .ChatJump { id, step, target: .Some(DraftTarget { id, rev: draft.rev, selection: draft.selection }) }
+    }
+    if msg.msg is .ChatSelect(hit) && hit.kind != .Cancel && hit.point is .Pointer { start, end, x, .. } {
+        // Scene.input_with has no window host. Use OutlineText's 0.6em
+        // stops at the same dispatch boundary as the live turn driver.
+        let i = a.chat(hit.id) ?? return cmds
+        let at = start
+        let count = std.f32.clamp(x / 8.4 + 0.5, 0.0, (end - start).to_f32()).to_u64()
+        for _ in 0..count {
+            if at >= end { break }
+            at = std.text.next_grapheme(a.chats[i].draft.value, at)
+        }
+        hit.point = .Offset { row: start, at, dx: 0.0 }
+        msg.msg = .ChatSelect(hit)
+    }
     route(mut a, move msg, mut cmds)
     cmds
 }
@@ -163,6 +181,547 @@ priv fn chat_break(mut w: ui.Scene<Routed>, mut a: App) {
             if event.msg is .ChatNewline(1) && target is .Some(t) { event.msg = t.newline() }
             test_route(mut state, move event, move cmds)
         })
+}
+
+test "chat mouse drag captures both directions and the release position before a frame" {
+    for reverse in [false, true] {
+        let a = fixture()
+        let w = chat_scene(mut a, "abcdef")
+        let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+        let (from, to) = if reverse { (5u64, 1u64) } else { (1u64, 5u64) }
+        let y = box.y + 10.0
+        let x = box.x + 8.0
+        let rev = a.chats[0].draft.rev
+        w.input_with(mut a, .Down { x: x + from.to_f32() * 8.4, y }, test_stage, test_route)
+        if reverse { w.input_with(mut a, .Move { x: x + 25.0, y }, test_stage, test_route) }
+        w.input_with(mut a, .Up { x: x + to.to_f32() * 8.4, y }, test_stage, test_route)
+        let sel = a.chats[0].draft.selection
+        assert sel.anchor == from && sel.caret == to && a.chats[0].draft.rev == rev
+        assert !a.sync_draft(mut w, 1) && w.focused() == input_id(a, 1)
+        w.input_with(mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+        assert w.clipboard == "bcde"
+        w.input_with(mut a, .Commit { text: "!" }, test_stage, test_route)
+        assert a.chats[0].draft.value == "a!f" && a.out.is_empty()
+    }
+}
+
+test "chat mouse drag starts on an inactive row and preserves a multiline selection through redraw" {
+    let a = fixture()
+    let w = chat_scene(mut a, "aébc\n4567\nzzzz")
+    let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+    let x = box.x + 8.0
+    let y = box.y + 52.0
+    w.input_with(mut a, .Down { x: x + 8.4, y: y - 42.0 }, test_stage, test_route)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Move { x: x + 17.0, y: y - 21.0 }, test_stage, test_route)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    assert a.chats[0].draft.selected() == "ébc\n45"
+    w.input_with(mut a, .Up { x: x + 8.4, y }, test_stage, test_route)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    assert !a.sync_draft(mut w, 1)
+    w.input_with(mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    assert w.clipboard == "ébc\n4567\nz"
+    w.input_with(mut a, .Commit { text: "!" }, test_stage, test_route)
+    assert a.chats[0].draft.value == "a!zzz"
+    w.input_with(mut a, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    assert a.chats[0].draft.selected() == "ébc\n4567\nz" && a.out.is_empty()
+}
+
+test "chat mouse drag releases at the original caret or returns to the anchor" {
+    let a = fixture()
+    let w = chat_scene(mut a, "abcdef")
+    let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+    let y = box.y + 10.0
+    let x = box.x + 8.0
+    w.input_with(mut a, .Down { x: x + 17.0, y }, test_stage, test_route)
+    w.input_with(mut a, .Up { x: x + 60.0, y }, test_stage, test_route)
+    assert a.chats[0].draft.selected() == "cdef"
+    w.input_with(mut a, .Down { x: x + 60.0, y }, test_stage, test_route)
+    w.input_with(mut a, .Move { x, y }, test_stage, test_route)
+    assert a.chats[0].draft.selected() == "abcdef"
+    w.input_with(mut a, .Up { x: x + 60.0, y }, test_stage, test_route)
+    assert a.chats[0].draft.selection.empty() && a.chats[0].draft.selection.caret == 6
+    w.input_with(mut a, .Down { x, y }, test_stage, test_route)
+    w.input_with(mut a, .Move { x: x + 17.0, y }, test_stage, test_route)
+    w.input_with(mut a, .Commit { text: "B" }, test_stage, test_route)
+    w.input_with(mut a, .Up { x: x + 60.0, y }, test_stage, test_route)
+    assert a.chats[0].draft.value == "Bcdef" && a.chats[0].draft.selection.caret == 1
+}
+
+test "chat mouse drag preserves queued typing and the next visible Tab stop" {
+    let a = fixture()
+    let w = chat_scene(mut a, "abcdef")
+    let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+    let y = box.y + 10.0
+    let x = box.x + 8.0 + 17.0
+    w.input_with(mut a, .Commit { text: "Y" }, test_stage, test_route)
+    w.input_with(mut a, .Down { x, y }, test_stage, test_route)
+    w.input_with(mut a, .Up { x, y }, test_stage, test_route)
+    w.input_with(mut a, .Commit { text: "X" }, test_stage, test_route)
+    assert a.chats[0].draft.value == "abXcdefY" && w.focused() == input_id(a, 1)
+    w.input_with(mut a, .Key { key: .Tab }, test_stage, test_route)
+    let pane = ui.key("window").child("root").child("desktop").child("body").child("pane-1")
+    let dock = pane.child("column").child("composer").child("dock")
+    assert w.focused() == dock.child("actions").child("add").child("hit")
+}
+
+test "chat mouse drag leaves inactive tile hover alone and honors a focused Left" {
+    let a = fixture()
+    a.start(.Chat)
+    a.start(.Chat)
+    apply_draft(mut a.chats[0].draft, ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "abc\ndef" })
+    a.chats[1].draft.set("other")
+    desktop.sessions.tile(mut a.sessions, 1, false)
+    desktop.sessions.select(mut a.sessions, 2)
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    let id = input_id(a, 1)
+    w.input_with(mut a, .Focus { id }, test_stage, test_route)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    let .Some(box) = w.rect_of(id) else { assert false; return }
+    let x = box.x + 8.0
+    let y = box.y + 10.0
+    w.input_with(mut a, .Move { x, y }, test_stage, test_route)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    assert a.sessions.active == 2 && w.focused() == id && a.chats[0].draft.selection.caret == 7
+    chat_navigation(mut w, mut a, .Left)
+    assert a.sessions.active == 1 && w.focused() == id
+    let .Some(snapshot) = newline_target(a, w, 1, 1) else { assert false; return }
+    assert snapshot.selection.caret == 6
+    assert !a.sync_draft(mut w, 1)
+    assert a.chats[0].draft.selection.caret == 6 && a.chats[1].draft.value == "other"
+    w.input_with(mut a, .Down { x, y }, test_stage, test_route)
+    w.input_with(mut a, .Move { x: x + 17.0, y }, test_stage, test_route)
+    w.input_with(mut a, .Cancel, test_stage, test_route)
+    w.input_with(mut a, .Move { x: x + 60.0, y }, test_stage, test_route)
+    assert a.sessions.active == 1 && a.chats[0].draft.selected() == "ab"
+    assert a.chats[0].selecting is .None && a.chats[1].draft.value == "other"
+}
+
+test "chat mouse drag row navigation follows Tab focus into the other tile" {
+    let a = fixture()
+    a.sidebar = false
+    a.start(.Chat)
+    a.start(.Chat)
+    apply_draft(mut a.chats[0].draft, ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "abc\ndef" })
+    a.chats[0].draft.select(4, 4)
+    a.chats[1].draft.set("other")
+    desktop.sessions.tile(mut a.sessions, 1, false)
+    desktop.sessions.select(mut a.sessions, 2)
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Focus { id: input_id(a, 2) }, test_stage, test_route)
+    for _ in 0..64 {
+        if w.focused() == input_id(a, 1) { break }
+        w.input_with(mut a, .Key { key: .Tab }, test_stage, test_route)
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
+    }
+    assert w.focused() == input_id(a, 1) && a.sessions.active == 2 && a.chats[0].draft.value == "abc\ndef"
+    chat_navigation(mut w, mut a, .Up)
+    assert a.sessions.active == 1 && w.focused() == input_id(a, 1)
+    w.input_with(mut a, .Key { key: .Backspace }, test_stage, test_route)
+    assert a.chats[0].draft.value == "abc\ndef" && a.chats[0].draft.selection.caret == 0
+    assert a.chats[1].draft.value == "other"
+    w.input_with(mut a, .Key { key: .Char { ch: 'w' }, mods: ui.Mods { ctrl: true } }, test_stage, test_route)
+    assert !a.sessions.rows[0].open && a.sessions.rows[1].open && a.sessions.active == 2
+}
+
+test "chat mouse drag on a whole row stays local and navigates before repaint" {
+    for direction in [ui.KeyIn.Up, ui.KeyIn.Down] {
+        let a = fixture()
+        let w = chat_scene(mut a, "abc\ndef\nghi")
+        let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+        let y = box.y + 31.0
+        let x = box.x + 8.0
+        w.input_with(mut a, .Down { x, y }, test_stage, test_route)
+        w.input_with(mut a, .Up { x: x + 60.0, y }, test_stage, test_route)
+        assert a.chats[0].draft.selected() == "def"
+        w.input_with(mut a, .Key { key: direction }, test_stage, test_route)
+        w.input_with(mut a, .Key { key: .Backspace }, test_stage, test_route)
+        if direction is .Up { assert a.chats[0].draft.value == "abc\ndef\nghi" && a.chats[0].draft.selection.caret == 0 }
+        else { assert a.chats[0].draft.value == "abc\ndefghi" }
+    }
+}
+
+test "chat mouse drag row jumps replace stale local carets even on identical rows" {
+    for pair in [
+        ("abc\ndef", 4u64, ui.KeyIn.Right, ui.KeyIn.Up, ui.KeyIn.Backspace, "abc\ndef"),
+        ("abc\nabc", 4u64, ui.KeyIn.End, ui.KeyIn.Up, ui.KeyIn.Delete, "bc\nabc"),
+        ("abc\nabc", 0u64, ui.KeyIn.Right, ui.KeyIn.Down, ui.KeyIn.Backspace, "abcabc"),
+        ("abc\nabc", 0u64, ui.KeyIn.End, ui.KeyIn.Down, ui.KeyIn.Delete, "abc\nbc"),
+        ("a\na", 2u64, ui.KeyIn.Right, ui.KeyIn.Up, ui.KeyIn.Backspace, "a\na")
+    ] {
+        let (text, at, horizontal, vertical, edit, expected) = pair
+        let a = fixture()
+        let w = chat_scene(mut a, text.clone())
+        a.chats[0].draft.select(at, at)
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        let rev = a.chats[0].draft.rev
+        for key in [horizontal, vertical] { w.input_with(mut a, .Key { key }, test_stage, test_route) }
+        assert a.chats[0].draft.rev == rev && !a.sync_draft(mut w, 1)
+        w.input_with(mut a, .Key { key: edit }, test_stage, test_route)
+        assert a.chats[0].draft.value == expected
+    }
+}
+
+// The live runner syncs at message dispatch, after the key probe.
+// Capture the same native caret without presenting another frame.
+priv fn chat_navigation(mut w: ui.Scene<Routed>, mut a: App, key: ui.KeyIn) {
+    let prior = newline_target(a, w, 1, 1)
+    a.probe_preedit = w.eph.preedit is .Some(_)
+    defer { a.probe_preedit = false }
+    w.input_with(mut a, .Key { key }, test_stage, |mut state, move event, move cmds| {
+        if event.msg is .ChatJump { id, step, .. } {
+            event.msg = .ChatJump { id, step, target: prior }
+        }
+        route(mut state, move event, mut cmds)
+        cmds
+    })
+}
+
+priv fn collapsed_draft_jump(all: bool, edge: ui.KeyIn) -> str {
+    let a = fixture()
+    let w = chat_scene(mut a, "abc\ndef\nghi")
+    if all {
+        w.input_with(mut a, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    } else {
+        let .Some(box) = w.rect_of(input_id(a, 1)) else { return "" }
+        let x = box.x + 16.4
+        w.input_with(mut a, .Down { x, y: box.y + 10.0 }, test_stage, test_route)
+        w.input_with(mut a, .Up { x, y: box.y + 31.0 }, test_stage, test_route)
+    }
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let before = a.chats[0].draft.selection
+    let arrow = if edge is .Home { ui.KeyIn.Down } else { ui.KeyIn.Up }
+    chat_navigation(mut w, mut a, arrow)
+    let after = a.chats[0].draft.selection
+    if after.anchor != before.anchor || after.caret != before.caret || !a.chats[0].draft.selected().contains("\n") { return "" }
+    w.input_with(mut a, .Key { key: edge }, test_stage, test_route)
+    chat_navigation(mut w, mut a, arrow)
+    w.input_with(mut a, .Key { key: if edge is .Home { .Delete } else { .Backspace } }, test_stage, test_route)
+    a.chats[0].draft.value.clone()
+}
+
+test "chat mouse drag Home then Down uses the collapsed selection before Delete" {
+    for all in [false, true] { assert collapsed_draft_jump(all, .Home) == "abc\nef\nghi" }
+}
+
+test "chat mouse drag End then Up uses the collapsed selection before Backspace" {
+    for all in [false, true] { assert collapsed_draft_jump(all, .End) == "abcdef\nghi" }
+}
+
+test "chat mouse drag Escape then Up uses the collapsed selection before Backspace" {
+    assert collapsed_draft_jump(false, .Escape) == "abc\ndef\nghi"
+}
+
+test "chat mouse drag navigation supersedes a pending Quick Open after refocus" {
+    for action in ["automatic", "Up", "Shift+Left", "Home"] {
+        let a = fixture()
+        let w = chat_scene(mut a, "abc\ndef")
+        a.show(.File)
+        a.receive(std.json.encode(Reply { id: a.seq, op: "file.search", ok: true, paths: ["file"] }))
+        a.search_submit()
+        let read = a.seq
+        assert a.modal == .None && a.pending.len() == 1 && a.pending[0].op == "file.read"
+        w.input_with(mut a, .Focus { id: input_id(a, 1) }, test_stage, test_route)
+        assert !a.sync_draft(mut w, 1)
+        if action == "Up" {
+            chat_navigation(mut w, mut a, .Up)
+            assert a.chats[0].draft.selection.caret == 0
+        } else if action != "automatic" {
+            let shift = action == "Shift+Left"
+            w.input_with(mut a, .Key { key: if shift { .Left } else { .Home }, mods: ui.Mods { shift } }, test_stage, test_route)
+            assert a.sync_draft(mut w, 1) && !a.sync_draft(mut w, 1)
+            assert a.chats[0].draft.selection.caret == if shift { 6u64 } else { 4u64 }
+        }
+        a.receive(std.json.encode(Reply { id: read, op: "file.read", path: "file", text: .Some("saved"), revision: "r1", ok: true }))
+        if action != "automatic" { assert a.files.is_empty() && a.sessions.active == 1 }
+        else { assert a.files.len() == 1 && a.sessions.active == 2 }
+    }
+}
+
+priv fn pending_at_edge(start: u64, edge: ui.KeyIn, arrow: ui.KeyIn, expected: u64) -> bool {
+    let a = fixture()
+    let w = chat_scene(mut a, "abc\ndef")
+    a.chats[0].draft.select(start, start)
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    a.show(.File)
+    a.receive(std.json.encode(Reply { id: a.seq, op: "file.search", ok: true, paths: ["file"] }))
+    a.search_submit()
+    let read = a.seq
+    w.input_with(mut a, .Focus { id: input_id(a, 1) }, test_stage, test_route)
+    w.input_with(mut a, .Key { key: edge }, test_stage, test_route)
+    let .Some(target) = newline_target(a, w, 1, 1) else { return false }
+    if target.selection.caret != expected || a.chats[0].draft.selection.caret != start { return false }
+    chat_navigation(mut w, mut a, arrow)
+    if a.chats[0].draft.selection.caret != expected || a.sync_draft(mut w, 1) { return false }
+    a.receive(std.json.encode(Reply { id: read, op: "file.read", path: "file", text: .Some("saved"), revision: "r1", ok: true }))
+    if start == expected { a.files.len() == 1 && a.sessions.active == 2 }
+    else { a.files.is_empty() && a.sessions.active == 1 }
+}
+
+test "chat mouse drag queued vertical arrows preserve earlier native navigation at a boundary" {
+    assert pending_at_edge(7, .Home, .Down, 4)
+    assert pending_at_edge(0, .End, .Up, 3)
+    assert pending_at_edge(4, .Home, .Down, 4)
+}
+
+test "chat mouse drag queued horizontal arrows preserve earlier native navigation at a boundary" {
+    assert pending_at_edge(2, .Home, .Left, 0)
+    assert pending_at_edge(4, .End, .Right, 7)
+    assert pending_at_edge(7, .End, .Right, 7)
+}
+
+test "chat mouse drag native selection leaves peer and other window reads alone" {
+    let a = fixture()
+    let w = chat_scene(mut a, "abc\ndef")
+    a.start(.Chat)
+    a.start(.Chat)
+    a.move_window(3, 0)
+    a.read_path("other")
+    let other = a.seq
+    a.enter(1)
+    desktop.sessions.select(mut a.sessions, 2)
+    desktop.sessions.tile(mut a.sessions, 1, false)
+    desktop.sessions.select(mut a.sessions, 2)
+    a.read_path("peer")
+    let peer = a.seq
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Focus { id: input_id(a, 1) }, test_stage, test_route)
+    w.input_with(mut a, .Key { key: .Left, mods: ui.Mods { shift: true } }, test_stage, test_route)
+    a.enter(2)
+    assert a.sync_draft(mut w, 1) && a.chats[0].draft.selection.caret == 6
+    assert a.window == 2 && a.sessions.active == 3 && a.profile(1).active == 2
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Key { key: .Home }, test_stage, test_route)
+    chat_navigation(mut w, mut a, .Down)
+    assert a.profile(1).active == 2 && a.chats[0].draft.selection.caret == 4
+    for pair in [(peer, "peer"), (other, "other")] {
+        let (id, path) = pair
+        a.receive(std.json.encode(Reply { id, op: "file.read", path: path.clone(), text: .Some("saved"), revision: "r1", ok: true }))
+    }
+    assert a.files.len() == 2 && a.window_of(4) == 1 && a.window_of(5) == 2
+}
+
+test "chat mouse drag row navigation honors the focused field after returning to another window" {
+    let a = fixture()
+    let w = chat_scene(mut a, "abc\ndef")
+    let id = input_id(a, 1)
+    a.chats[0].draft.select(4, 4)
+    a.start(.Chat)
+    a.move_window(2, 0)
+    assert a.window == 2 && a.profile(1).active == 1
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Focus { id }, test_stage, test_route)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    assert w.focused() == id
+    chat_navigation(mut w, mut a, .Up)
+    w.input_with(mut a, .Key { key: .Backspace }, test_stage, test_route)
+    assert a.chats[0].draft.value == "abc\ndef" && a.chats[0].draft.selection.caret == 0
+    assert a.window == 1 && a.sessions.active == 1 && a.profile(2).active == 2
+}
+
+test "chat mouse drag Down follows a soft-wrap End before another frame" {
+    let a = fixture()
+    let text = ""
+    for _ in 0..300 { text.push("x") }
+    let w = chat_scene(mut a, text.clone())
+    a.chats[0].draft.select(0, 0)
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Key { key: .End }, test_stage, test_route)
+    let .Some(end) = newline_target(a, w, 1, 1) else { assert false; return }
+    let at = end.selection.caret * 2
+    assert at > 0 && at < text.len()
+    chat_navigation(mut w, mut a, .Down)
+    w.input_with(mut a, .Commit { text: "!" }, test_stage, test_route)
+    assert a.chats[0].draft.value.byte(at) == '!'
+}
+
+test "chat mouse drag followed immediately by Ctrl+W closes the selected tile" {
+    let a = fixture()
+    a.sidebar = false
+    a.start(.Chat)
+    a.start(.Chat)
+    a.chats[0].draft.set("abc")
+    a.chats[1].draft.set("other")
+    desktop.sessions.tile(mut a.sessions, 1, false)
+    desktop.sessions.select(mut a.sessions, 2)
+    let w = ui.Scene.open<Routed>(2048, a.width, a.height)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+    let x = box.x + 8.0
+    let y = box.y + 10.0
+    w.input_with(mut a, .Down { x, y }, test_stage, test_route)
+    w.input_with(mut a, .Up { x: x + 17.0, y }, test_stage, test_route)
+    assert a.sessions.active == 1 && a.chats[0].draft.selected() == "ab"
+    w.input_with(mut a, .Key { key: .Char { ch: 'w' }, mods: ui.Mods { ctrl: true } }, test_stage, test_route)
+    assert !a.sessions.rows[0].open && a.sessions.rows[1].open && a.sessions.active == 2
+    assert a.chats[0].draft.value == "abc" && a.chats[1].draft.value == "other"
+}
+
+test "chat mouse drag horizontal navigation uses the live caret at each hard break" {
+    for pair in [
+        (4u64, ui.KeyIn.Right, false, ui.KeyIn.Left, ui.KeyIn.Backspace, "abcdef"),
+        (4u64, ui.KeyIn.Right, true, ui.KeyIn.Left, ui.KeyIn.Backspace, "abcdef"),
+        (4u64, ui.KeyIn.End, false, ui.KeyIn.Left, ui.KeyIn.Delete, "abc\nde"),
+        (7u64, ui.KeyIn.Home, false, ui.KeyIn.Left, ui.KeyIn.Backspace, "ab\ndef"),
+        (5u64, ui.KeyIn.Left, false, ui.KeyIn.Left, ui.KeyIn.Backspace, "ab\ndef"),
+        (2u64, ui.KeyIn.Right, false, ui.KeyIn.Right, ui.KeyIn.Delete, "abc\nef")
+    ] {
+        let (at, first, shift, key, edit, expected) = pair
+        let a = fixture()
+        let w = chat_scene(mut a, "abc\ndef")
+        a.chats[0].draft.select(at, at)
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        w.input_with(mut a, .Key { key: first, mods: ui.Mods { shift } }, test_stage, test_route)
+        chat_navigation(mut w, mut a, key)
+        w.input_with(mut a, .Key { key: edit }, test_stage, test_route)
+        assert a.chats[0].draft.value == expected
+    }
+}
+
+test "chat mouse drag plain arrows step one complete grapheme across rows" {
+    let a = fixture()
+    let w = chat_scene(mut a, "é\n🧑‍💻")
+    for item in [(ui.KeyIn.Left, "é\n"), (.Left, "é"), (.Left, ""), (.Right, "é"), (.Right, "é\n"), (.Right, "é\n🧑‍💻")] {
+        let (key, prefix) = item
+        w.input_with(mut a, .Key { key }, test_stage, test_route)
+        assert a.chats[0].draft.selection.caret == prefix.len()
+    }
+    assert a.chats[0].draft.value == "é\n🧑‍💻"
+}
+
+test "chat mouse drag pins a soft-wrap endpoint in a two-row viewport" {
+    let a = fixture()
+    a.height = 380.0
+    let text = ""
+    for _ in 0..300 { text.push("b") }
+    let w = chat_scene(mut a, text)
+    a.chats[0].draft.select(0, 0)
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+    assert box.h == 42.0
+    let y = box.y + 31.0
+    let x = box.x + 8.0
+    let right = box.x + box.w - 2.0
+    let top = box.y + 10.0
+    w.input_with(mut a, .Down { x, y: top }, test_stage, test_route)
+    w.input_with(mut a, .Move { x: right, y }, test_stage, test_route)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let held = a.chats[0].draft.selection
+    w.input_with(mut a, .Up { x: right, y }, test_stage, test_route)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    assert held.anchor == 0 && held.caret > 0 && a.chats[0].draft.selection.caret == held.caret
+    // Both selected rows must still be visible. Hit the first byte
+    // after release to distinguish row one from the wrapped continuation.
+    w.input_with(mut a, .Down { x, y: top }, test_stage, test_route)
+    assert a.chats[0].draft.selection.caret == 0
+    w.input_with(mut a, .Up { x, y: top }, test_stage, test_route)
+    w.input_with(mut a, .Down { x: right, y }, test_stage, test_route)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    let end = a.chats[0].draft.selection.caret
+    assert end == held.caret && end < a.chats[0].draft.value.len()
+    w.input_with(mut a, .Move { x, y }, test_stage, test_route)
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Up { x, y }, test_stage, test_route)
+    assert a.chats[0].draft.selection.anchor == end && a.chats[0].draft.selection.caret * 2 == end
+    w.input_with(mut a, .Commit { text: "X" }, test_stage, test_route)
+    assert a.chats[0].draft.value.byte(end / 2) == 'X' && a.chats[0].draft.value.len() == 301 - end / 2
+}
+
+priv fn draft_after_preedit(commit: bool) -> str {
+    let a = fixture()
+    let w = chat_scene(mut a, "abc\ndef")
+    a.chats[0].draft.select(4, 4)
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    w.input_with(mut a, .Preedit { text: "é", cursor_start: 2u32, cursor_end: 2u32 }, test_stage, test_route)
+    // Before even the first preedit repaint, horizontal arrows remain
+    // native. The live field moves locally without moving the draft.
+    chat_navigation(mut w, mut a, .Right)
+    let .Some(caret) = w.eph.caret else { return "" }
+    if caret.at != 1 || a.chats[0].draft.selection.caret != 4 { return "" }
+    chat_navigation(mut w, mut a, .Left)
+    if !a.sync_preedit(w, 1) { return "" }
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    chat_navigation(mut w, mut a, .Up)
+    if w.eph.preedit is .None || a.chats[0].draft.selection.caret != 4 { return "" }
+    if commit {
+        w.input_with(mut a, .Commit { text: "é", composed: true }, test_stage, test_route)
+    } else {
+        w.input_with(mut a, .Preedit { text: "", cursor_start: 0u32, cursor_end: 0u32 }, test_stage, test_route)
+    }
+    if w.eph.preedit is .Some(_) { return "" }
+    chat_navigation(mut w, mut a, .Up)
+    w.input_with(mut a, .Key { key: .Backspace }, test_stage, test_route)
+    a.chats[0].draft.value.clone()
+}
+
+test "chat mouse drag navigation immediately after preedit cancellation preserves the newline" {
+    assert draft_after_preedit(false) == "abc\ndef"
+}
+
+test "chat mouse drag navigation immediately after preedit commit preserves the text" {
+    assert draft_after_preedit(true) == "abc\nédef"
+}
+
+test "chat mouse drag across Send or Stop keeps a contrasting hover and press in both themes" {
+    let pane = ui.key("window").child("root").child("desktop").child("body").child("pane-1")
+    let submit = pane.child("column").child("composer").child("dock").child("actions").child("submit")
+    for dark in [true, false] {
+        let a = fixture()
+        a.dark = dark
+        let w = chat_scene(mut a, "ready")
+        for status in ["idle", "running"] {
+            a.chats[0].status = status.clone()
+            w.invalidate()
+            let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+            let .Some(index) = w.slab.v.decl.find(submit.child("action")) else { assert false; return }
+            let style = w.slab.v.decl.style_of(index.to_u64())
+            assert style.bg == .Some(ui.Color.clear())
+            assert style.hover_bg == .Some(ui.Color.from_rgb(if dark { 0xa7a7a7 } else { 0x3f3f3f }, 1.0))
+            assert style.pressed_bg == .Some(ui.Color.from_rgb(if dark { 0x838383 } else { 0x585858 }, 1.0))
+        }
+        a.connected = false
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+        assert w.slab.v.decl.find(submit.child("action")) is .None
+    }
+}
+
+test "chat mouse drag does not cover cross-row preedit or lose composition undo" {
+    let a = fixture()
+    let w = chat_scene(mut a, "abc\ndef")
+    let .Some(box) = w.rect_of(input_id(a, 1)) else { assert false; return }
+    let x = box.x + 8.0 + 8.4
+    w.input_with(mut a, .Down { x, y: box.y + 10.0 }, test_stage, test_route)
+    w.input_with(mut a, .Up { x, y: box.y + 31.0 }, test_stage, test_route)
+    assert a.chats[0].draft.selected() == "bc\nd"
+    let pane = ui.key("window").child("root").child("desktop").child("body").child("pane-1")
+    let ink = pane.child("column").child("composer").child("dock").child("input").child("ink")
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    assert w.rect_of(ink) is .Some(_)
+    w.input_with(mut a, .Preedit { text: "é", cursor_start: 2u32, cursor_end: 2u32 }, test_stage, test_route)
+    assert a.sync_preedit(w, 1) && a.chats[0].composing && !a.sync_preedit(w, 1)
+    w.invalidate()
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, test_stage)
+    assert w.slab.shown.field_preedit_node != ui.NO_NODE && w.rect_of(ink) is .None
+    w.input_with(mut a, .Commit { text: "é", composed: true }, test_stage, test_route)
+    assert a.sync_preedit(w, 1) && !a.chats[0].composing
+    assert a.chats[0].draft.value == "aéef"
+    w.input_with(mut a, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, test_stage, test_route)
+    assert a.chats[0].draft.selected() == "bc\nd"
 }
 
 test "chat selection persists across repeated caret moves without editing the draft" {
@@ -495,7 +1054,8 @@ test "chat Shift+Enter reads a visual line in the correct tile even from another
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
     w.input_with(mut a, .Focus { id: input_id(a, 1) }, test_stage, test_route)
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, test_stage)
-    w.input_with(mut a, .Key { key: .Left }, test_stage, test_route)
+    // Shift movement stays native until the runner observes the scene.
+    w.input_with(mut a, .Key { key: .Left, mods: ui.Mods { shift: true } }, test_stage, test_route)
     assert newline_target(a, w, 1, 2) is .None
     let before = a.chats[0].draft.value.clone()
     let caret = before.len() - 1
@@ -503,12 +1063,12 @@ test "chat Shift+Enter reads a visual line in the correct tile even from another
     a.move_window(3, 0)
     assert a.window != 1
     let .Some(snapshot) = newline_target(a, w, 1, 1) else { assert false; return }
-    assert snapshot.selection.caret == caret && snapshot.selection.anchor == caret
+    assert snapshot.selection.caret == caret && snapshot.selection.anchor == before.len()
     assert !a.sync_draft(mut w, 2)
     assert a.sync_draft(mut w, 1)
     assert a.window == 2 && a.sessions.active == 3 && a.chats[0].draft.selection.caret == caret
     route(mut a, Routed { id: 1, msg: snapshot.newline() }, mut ui.Cmds.new<Routed>())
-    assert a.chats[0].draft.value == "${before[0..caret]}\n."
+    assert a.chats[0].draft.value == "${before[0..caret]}\n"
     assert a.window == 1 && a.chats[1].draft.value == "other"
 }
 

@@ -65,7 +65,17 @@ Twelve confirmation checks covered local multiline text, local tabs and plain te
 
 The [chat composer](../desktop/src/chat.blood) reads the focused field’s caret or selection when Shift+Enter arrives. If it cannot verify the field, draft revision or selection, it leaves the draft unchanged. On each Blood upgrade, compare the [desktop event loop](../desktop/src/turn.blood) with `Runner.next` and rerun the [window and workspace tests](../desktop/src/shell_tests.blood).
 
-On private X11, narrowing a full chat selection to the last letter and switching tabs in build `ae1cd9c9` left the entire draft selected on return. In build `8945bb01`, the [recovery test](../tests/recovery.py) replaced only that letter. A caret moved without typing survived Quit, and a forward selection survived a forced stop. Separate checks covered selecting `é` in a multiline draft and clicking before Shift+Right. Dragging to select text still needs work.
+On private X11, narrowing a full chat selection to the last letter and switching tabs in build `ae1cd9c9` left the entire draft selected on return. In build `8945bb01`, the [recovery test](../tests/recovery.py) replaced only that letter. A caret moved without typing survived Quit, and a forward selection survived a forced stop. Separate checks covered selecting `é` in a multiline draft and clicking before Shift+Right.
+
+In build `8945bb01`, dragging in either direction left the caret where the mouse went down. On private X11, the [desktop test](../tests/desktop.py) copied exactly `iiii` from `iiiiWWWW` in build `2324e9b3`. Typing immediately after a backward drag replaced only the selected text. Separate checks covered wrapped lines, combining marks and a selection ending on a Hebrew line. A backward selection survived a tab switch and a forced restart without sending the draft. Dragging past the composer stops at the first or last visible row without scrolling.
+
+With the caret before `d` in `abc\ndef`, build `8945bb01` deleted the first `a` when Right, Up and Backspace arrived before the next redraw. In `2324e9b3`, typing `x` next left `xabc\ndef` in both the checkpoint and clipboard.
+
+After switching back to the chat window with Alt+Tab, Up moved the caret to the first line. On wrapped text, End then Down landed at the same position with or without a pause. With the sidebar hidden, Ctrl+W immediately after a click or drag in one tile closed only that chat.
+
+In [native tests](../desktop/src/shell_tests.blood), Tab moved focus to a neighboring chat and Up activated that tile. When Home, End or Escape collapsed a multiline selection, arrow keys and deletion used the new caret position before the next redraw. A delayed Quick Open result left the chat active if the caret had moved. Otherwise the file opened as requested. In both themes, the enabled **Send** and **Stop** icons stayed visible on hover and press.
+
+On the Linux test machine, `雪` copied correctly but appeared as a missing glyph. The fallback font lacks both `雪` and `界`. Native tests simulate composition. Repeat the selection checks on a physical display with a live input method.
 
 Build `9448fe54` passed 34 isolated chat checks. In seven paste cases the draft stayed unsent. The clipboard and checkpoint preserved tabs, Unicode and line breaks, with CRLF converted to LF. Undo restored the previous text in all seven cases.
 

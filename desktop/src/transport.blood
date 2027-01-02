@@ -278,6 +278,14 @@ fn App.cancel_open(mut a: App, new_search: bool = false) {
     }
 }
 
+// A native caret move can arrive from a different visible tile or
+// window. Retire only a read started from the field's own session.
+fn App.cancel_open_from(mut a: App, window: u64, session: u64) {
+    for p in mut a.pending {
+        if p.window == window && p.origin is .Some(origin) && origin.active == session { p.origin = .None }
+    }
+}
+
 fn App.read_path(mut a: App, path: str, move jump: Option<SearchHit> = .None) {
     if path == "" || a.modal != .None { return }
     a.cancel_open()
@@ -625,7 +633,11 @@ priv fn App.reply(mut a: App, r: Reply) {
         "chat.approve" => if a.chat(id) is .Some(i) { a.chats[i].answered.push(p.sent.clone()) }
         "chat.send" => if a.chat(id) is .Some(i) {
             a.chats[i].started = true
-            if p.draft_rev == .Some(a.chats[i].draft.rev) { a.chats[i].draft.set("") }
+            if p.draft_rev == .Some(a.chats[i].draft.rev) {
+                a.chats[i].draft.set("")
+                a.chats[i].metrics = DraftMetrics {}
+                a.chats[i].selecting = .None
+            }
             a.detach_idle(id)
         }
         "file.read" => {

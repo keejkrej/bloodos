@@ -19,6 +19,10 @@ struct Chat {
     last_attach: u64 = 0
     full_only: bool = false
     draft: ui.TextField = ui.TextField {}
+    draft_top: u64 = 0
+    selecting: Option<DraftGrip> = .None
+    metrics: DraftMetrics = DraftMetrics {}
+    composing: bool = false
     messages: Vec<Line> = []
     approvals: Vec<Approval> = []
     answered: Vec<str> = []
@@ -135,6 +139,7 @@ enum Fx {
 
 enum Msg {
     CloseWindow
+    CloseActive
     Size { w: f32, h: f32, scale: f32 }
     News
     WebNews
@@ -172,6 +177,8 @@ enum Msg {
     EditPath(str)
     Approval { id: u64, request: str, allow: bool }
     ChatInput { id: u64, change: ui.FieldChange }
+    ChatSelect(DraftHit)
+    ChatJump { id: u64, step: DraftStep, target: Option<DraftTarget> = .None }
     ChatNewline(u64)
     WebInput { id: u64, change: ui.FieldChange }
     Region(i32)
@@ -242,6 +249,7 @@ struct App {
     host_fd: i32 = -1
     web_fd: i32 = -1
     web_focused: u64 = 0
+    probe_preedit: bool = false
     region_step: i32 = 0
     news: bool = false
     web_news: bool = false

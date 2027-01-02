@@ -342,6 +342,17 @@ fn route(mut a: App, move r: Routed, mut cmds: ui.Cmds<Routed>) {
     if r.msg is .Size { w, h, scale } { a.window_changed(id, w, h, scale); return }
     let p = a.profile(id)
     if p.id == 0 || p.workspace != a.workspace { return }
+    if r.msg is .ChatJump { id: chat, target, .. } {
+        let live = target ?? return
+        let i = a.chat(chat) ?? return
+        // Tab can focus the other tile before it becomes active. Only
+        // the originating scene's focused field can supply a live target.
+        if a.modal_visible(id) || live.id != chat || live.rev != a.chats[i].draft.rev
+            || a.window_of(chat) != id || a.placement_in(chat, p) is .None { return }
+    }
+    if r.msg is .CloseActive && (p.active == 0 || a.modal_visible(id)
+        || a.window_of(p.active) != id || a.placement_in(p.active, p) is .None) { return }
+    if r.msg is .ChatSelect(hit) && ((hit.kind != .Cancel && hit.point is .Pointer { .. }) || !a.accepts_hit(p, hit)) { return }
     let passive = r.msg is .Terminal { msg: .Tick(_), .. }
     if r.msg is .DecideClose { .. } && id != a.window { return }
     if r.msg is .Editor { id: file, msg } && !a.accepts_reload(id, file, msg) { return }

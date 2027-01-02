@@ -7,13 +7,20 @@
 /// the same input batch can move the caret or edit the field.
 namespace desktop
 
-priv fn resolve_input(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, mut a: App, mut event: Routed) {
+priv fn resolve_input(mut r: ui.app.Runner<u64, Routed>, slot: Option<u64>, mut a: App, mut event: Routed) needs { ui.WindowHost } {
     if event.msg is .ChatInput { change, .. } && !(change.operation is .Paste) { return }
     let ix = slot ?? return
     if r.slot_id(ix) != event.id { return }
+    let handle = r.window_handle(event.id)
     let win = r.take_slot(ix) ?? return
     defer r.restore_slot(ix, move win)
-    if event.msg is .ChatNewline(id) {
+    if event.msg is .ChatSelect(hit) {
+        a.resolve_hit(event.id, handle, mut win.session.scene, mut hit)
+        event.msg = .ChatSelect(hit)
+    } else if event.msg is .ChatJump { id, step, .. } {
+        let target = newline_target(a, win.session.scene, event.id, id)
+        event.msg = .ChatJump { id, step, target }
+    } else if event.msg is .ChatNewline(id) {
         let edit = newline_target(a, win.session.scene, event.id, id) ?? return
         event.msg = edit.newline()
     } else if event.msg is .ChatInput { .. } {
@@ -39,8 +46,14 @@ priv fn drain_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App, move start: ui
             }
             .Draw { slot } => {
                 let id = r.slot_id(slot)
+                let handle = r.window_handle(id)
                 if r.take_slot(slot) is .Some(win) {
+                    if !win.session.scene.draft.is_probe { a.prepare_drafts(id, handle) }
                     defer r.restore_slot(slot, move win)
+                    // Composition can start or end between two keys in
+                    // one batch. The per-chat paint flag updates later.
+                    a.probe_preedit = win.session.scene.draft.is_probe && win.session.scene.eph.preedit is .Some(_)
+                    defer { a.probe_preedit = false }
                     draw_main(id, a, mut win.session.scene.draft)
                 }
                 work = r.after_draw()
@@ -108,7 +121,8 @@ fn next_turn(mut r: ui.app.Runner<u64, Routed>, mut a: App) -> bool needs { ui.W
     for ix in 0..r.open_count() {
         let win = r.take_slot(ix) ?? continue
         defer r.restore_slot(ix, move win)
-        if a.sync_draft(mut win.session.scene, win.id) { win.session.invalidate() }
+        let composing = a.sync_preedit(win.session.scene, win.id)
+        if a.sync_draft(mut win.session.scene, win.id) || composing { win.session.invalidate() }
     }
     done = true
     !r.should_exit()

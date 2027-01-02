@@ -26,7 +26,8 @@ priv fn keys(a: App, mut v: ui.View<Msg>, p: Profile) {
         v.key(.Char { ch: 't' }, shift, .Do(.Start(.Terminal)))
         v.key(.Char { ch: 'b' }, shift, .Do(.Sidebar))
         if a.file(p.active) is .Some(_) { v.key(.Char { ch: 's' }, m, .Editor { id: p.active, msg: .Save }) }
-        if p.active != 0 { v.key(.Char { ch: 'w' }, m, .Do(.Close(p.active))) }
+        // The last presented frame can predate a tile click in this batch.
+        if p.active != 0 { v.key(.Char { ch: 'w' }, m, .CloseActive) }
     }
 }
 
